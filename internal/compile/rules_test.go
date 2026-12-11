@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/BudEcosystem/dc-twin/internal/model"
 	"github.com/BudEcosystem/dc-twin/internal/schema"
 )
 
@@ -331,4 +332,88 @@ func TestClos3TierParams(t *testing.T) {
 		f.Params["cores"] = 17
 	})
 	wantProblem(t, err, "parameter cores=17 out of range")
+}
+
+// Racks are numbered across halls (rackOrdinal): a rack at position 1 of hall-b's first row takes
+// spine and OOB-aggregation ports of its own, not those of the rack at position 1 of hall-a's,
+// and a one-hall estate's ports are as they were.
+func TestFabricPortsAcrossHalls(t *testing.T) {
+	const two = `apiVersion: dc-twin/v1alpha1
+kind: Estate
+metadata: { name: two-halls }
+spec:
+  seed: 7
+  packs: [generic@0.1.0, nvidia@0.1.0, oem-supermicro@0.1.0]
+  fidelity: { default: model }
+  sites:
+    - name: site-1
+      halls:
+        - name: hall-a
+          rows:
+            - name: a
+              positions: 4
+              racks:
+                - { name: a01, position: 1, format: generic/hgx-8gpu, params: { server: oem-supermicro/sys-821ge-tnhr-bf3, servers: 1 } }
+                - { name: n01, position: 4, format: generic/network-rack }
+        - name: hall-b
+          rows:
+            - name: b
+              positions: 4
+              racks:
+                - { name: b01, position: 1, format: generic/hgx-8gpu, params: { server: oem-supermicro/sys-821ge-tnhr-bf3, servers: 1 } }
+  networks:
+    oob:      { role: management, dhcp: twin, cidr: 10.30.0.0/16, fabric: oob }
+    frontend: { role: frontend,   dhcp: none, cidr: 10.50.0.0/16, fabric: frontend }
+  fabrics:
+    - { name: oob,      template: oob-flat,   nos: none }
+    - { name: frontend, template: clos-2tier, nos: none, params: { leafsPerRack: 1, spines: 1 }, placeIn: n01 }
+  facility:
+    power: { feeds: [{ name: A, capacityW: 100000 }, { name: B, capacityW: 100000 }] }
+`
+	reg, err := Registry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var est schema.Estate
+	if err := schema.Decode([]byte(two), &est); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Compile(&est, reg, Options{HostArch: "x86_64"})
+	if err != nil {
+		t.Fatalf("two halls with a rack at position 1 each: %v", err)
+	}
+	// each rack's uplink on the spine and on the OOB aggregation switch
+	uplinks := func(m *model.Model, to string) map[string]string {
+		out := map[string]string{}
+		for _, l := range m.Links {
+			a, b := l.A, l.B
+			if a.Device.Name == to {
+				a, b = b, a
+			}
+			if b.Device.Name == to && a.Device.RackOf() != nil {
+				out[a.Device.RackOf().Name+"/"+a.Device.Name] = b.Name
+			}
+		}
+		return out
+	}
+	spine, agg := uplinks(res.Model, "spine-1"), uplinks(res.Model, "oob-agg-1")
+	// hall-a's a01 is ordinal 0; hall-b's b01 follows hall-a's one row: ordinal 16
+	if spine["a01/leaf-a01-1"] != "eth1" || spine["b01/leaf-b01-1"] != "eth17" {
+		t.Errorf("spine ports: %v", spine)
+	}
+	if agg["a01/mgmt-switch"] != "eth1" || agg["b01/mgmt-switch"] != "eth33" {
+		t.Errorf("OOB aggregation ports: %v", agg)
+	}
+	// one hall: the ports are row×16 + position − 1, as before
+	est.Spec.Sites[0].Halls = est.Spec.Sites[0].Halls[:1]
+	res, err = Compile(&est, reg, Options{HostArch: "x86_64"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spine := uplinks(res.Model, "spine-1"); spine["a01/leaf-a01-1"] != "eth1" {
+		t.Errorf("one hall: spine ports %v", spine)
+	}
+	if agg := uplinks(res.Model, "oob-agg-1"); agg["a01/mgmt-switch"] != "eth1" {
+		t.Errorf("one hall: OOB aggregation ports %v", agg)
+	}
 }

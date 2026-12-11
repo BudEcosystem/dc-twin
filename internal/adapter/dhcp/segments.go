@@ -14,7 +14,7 @@ import (
 )
 
 // ordinalStride is the fabric generator's row stride: compile's rackOrdinal is
-// row.Index*16 + position - 1, a pure function of where a rack stands, so adding a rack never
+// (rows of earlier halls + row.Index)*16 + position - 1, a pure function of where a rack stands, so adding a rack never
 // moves another rack's cables. Segment addressing uses the same function, for the same reason:
 // adding a rack never renumbers another rack's subnet.
 const ordinalStride = 16

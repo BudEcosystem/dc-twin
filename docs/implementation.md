@@ -491,3 +491,8 @@ nico.machine`).
 30. **`clos-3tier` was an alias of `clos-2tier`**, with no core tier for NVIDIA's AI Cloud
     Validation (NET01-01) to name. It is a template of its own now (D83; `TestClos3Tier`,
     `TestPlanClos3TierNVUE`).
+31. **Racks in two halls took the same fabric ports.** The fabric generator's rack ordinal was
+    row × 16 + position − 1 within a hall, so a rack at position 1 of each hall's first row
+    cabled to the same spine and OOB aggregation ports (`port …/oob-agg-1:eth1 has two cables`).
+    Halls are now numbered one after another, as DHCP segment addressing already numbered them;
+    a one-hall estate's ports are unchanged (`TestFabricPortsAcrossHalls`).

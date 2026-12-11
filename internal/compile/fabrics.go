@@ -12,9 +12,22 @@ import (
 	"github.com/BudEcosystem/dc-twin/internal/selector"
 )
 
-// rackOrdinal is a pure function of a rack's place in the hall (row and position), so adding
-// or removing a rack never moves another rack's links (03 — Changing a running estate).
-func rackOrdinal(r *model.Rack) int { return r.Row.Index*maxPositions + r.Position - 1 }
+// rackOrdinal is a pure function of a rack's place in the estate (its hall, row and position), so
+// adding or removing a rack never moves another rack's links (03 — Changing a running estate).
+// Halls are numbered one after another, each taking maxPositions per declared row, as the DHCP
+// segment addressing numbers them (internal/adapter/dhcp, hallBase): a rack at position 1 of
+// hall-b's first row does not take the ports of the rack at position 1 of hall-a's. In a one-hall
+// estate the ordinal is row×16 + position − 1, as it always was.
+func (c *compiler) rackOrdinal(r *model.Rack) int {
+	rows := 0
+	for _, h := range c.m.Halls {
+		if h == r.Hall {
+			break
+		}
+		rows += len(h.Rows)
+	}
+	return (rows+r.Row.Index)*maxPositions + r.Position - 1
+}
 
 // maxPositions is the widest a row may be: rackOrdinal gives each row this many positions.
 const maxPositions = 16
@@ -362,7 +375,7 @@ func (c *compiler) genOOB(f *model.Fabric, place *model.Rack, factory bool) {
 				per = 63
 			}
 			for i, m := range mgmt {
-				n := rackOrdinal(r)*2 + i
+				n := c.rackOrdinal(r)*2 + i
 				k := n / per
 				for len(aggs) <= k {
 					aggs = append(aggs, c.generated(f, place, fmt.Sprintf("oob-agg-%d", len(aggs)+1), aggProfile))
@@ -506,8 +519,8 @@ func (c *compiler) closLeaves(f *model.Fabric, place *model.Rack, spines []*mode
 				if sp == nil {
 					continue
 				}
-				sport := fmt.Sprintf("eth%d", rackOrdinal(r)*L+li+1)
-				if sp.PortBy[sport] == nil || (reserved > 0 && rackOrdinal(r)*L+li+1 > len(ethPorts(sp))-reserved) {
+				sport := fmt.Sprintf("eth%d", c.rackOrdinal(r)*L+li+1)
+				if sp.PortBy[sport] == nil || (reserved > 0 && c.rackOrdinal(r)*L+li+1 > len(ethPorts(sp))-reserved) {
 					c.errf("rack %s: spine %s has no port %s", r.Name, sp.Name, sport)
 					continue
 				}
