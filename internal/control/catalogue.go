@@ -147,7 +147,7 @@ func (s *Server) catalogueFull() map[string]any {
 		packs = append(packs, map[string]any{"id": id, "version": p.Version, "title": p.Manifest.Spec.Title, "dependsOn": p.Manifest.Spec.DependsOn, "pinned": pin})
 	}
 	return map[string]any{"formats": formats, "profiles": profiles, "templates": templates, "nos": noses, "topics": topics, "mibs": mibs,
-		"stacks": stacks, "packs": packs, "templateAliases": map[string]string{"clos-2tier": "generic/clos-2tier", "clos-3tier": "generic/clos-2tier",
+		"stacks": stacks, "packs": packs, "templateAliases": map[string]string{"clos-2tier": "generic/clos-2tier", "clos-3tier": "generic/clos-3tier",
 			"rail-optimised": "generic/rail-optimised", "oob-flat": "generic/oob-flat"}}
 }
 

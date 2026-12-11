@@ -618,3 +618,80 @@ func TestPlanSiteGateway(t *testing.T) {
 		t.Fatalf("two hosts: %v", err)
 	}
 }
+
+// A clos-3tier frontend on generic/nvue-frr (D83): the cores are real switches with a loopback
+// and an AS of their own (the spines keep 65000), numbered eBGP to every spine, and NVUE renders
+// their FRR configuration; the day-0 design names them super-spines.
+func TestPlanClos3TierNVUE(t *testing.T) {
+	est := loadEstate(t, "tap-vm-nos.yaml")
+	for i := range est.Spec.Fabrics {
+		if f := &est.Spec.Fabrics[i]; f.Name == "frontend" {
+			f.Template = "clos-3tier"
+			f.Params = map[string]any{"leafsPerRack": 1, "spines": 2, "cores": 2}
+		}
+	}
+	m := compileModelFor(t, est, "x86_64")
+	p, err := BuildPlan(m, est, nil, "x86_64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tiers := map[string][]*SwitchPlan{}
+	loopbacks := map[netip.Addr]bool{}
+	for _, sp := range p.Switches {
+		tiers[strings.SplitN(sp.Device.Name, "-", 2)[0]] = append(tiers[strings.SplitN(sp.Device.Name, "-", 2)[0]], sp)
+		if !sp.Config.Loopback.IsValid() || loopbacks[sp.Config.Loopback] {
+			t.Errorf("%s: loopback %s", sp.Config.Hostname, sp.Config.Loopback)
+		}
+		loopbacks[sp.Config.Loopback] = true
+	}
+	if len(tiers["core"]) != 2 || len(tiers["spine"]) != 2 || len(tiers["leaf"]) != 2 {
+		t.Fatalf("tiers: core %d, spine %d, leaf %d", len(tiers["core"]), len(tiers["spine"]), len(tiers["leaf"]))
+	}
+	for _, sp := range tiers["core"] {
+		c := sp.Config
+		if c.ASN != coreASN || len(c.Routed) != 2 {
+			t.Errorf("%s: AS %d, %d routed links, want %d and 2", c.Hostname, c.ASN, len(c.Routed), coreASN)
+		}
+		for _, r := range c.Routed {
+			if r.PeerASN != 65000 || !strings.Contains(r.PeerName, "-spine-") {
+				t.Errorf("%s: %+v", c.Hostname, r)
+			}
+		}
+		tree, err := nvue.Startup(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := nvue.Render(tree, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{fmt.Sprintf("router bgp %d", coreASN), "bgp router-id " + c.Loopback.String(), "remote-as 65000", "redistribute connected"} {
+			if !strings.Contains(f.FRR, want) {
+				t.Errorf("%s frr.conf lacks %q:\n%s", c.Hostname, want, f.FRR)
+			}
+		}
+	}
+	for _, sp := range tiers["spine"] {
+		up, down := 0, 0
+		for _, r := range sp.Config.Routed {
+			switch r.PeerASN {
+			case coreASN:
+				up++
+			case 65000:
+				t.Errorf("%s: an iBGP link %+v", sp.Config.Hostname, r)
+			default:
+				down++
+			}
+		}
+		if sp.Config.ASN != 65000 || up != 2 || down != 2 {
+			t.Errorf("%s: AS %d, %d core and %d leaf links", sp.Config.Hostname, sp.Config.ASN, up, down)
+		}
+	}
+	roles := map[string]string{}
+	for _, s := range p.Day0Design(m).Switches {
+		roles[s.Hostname] = s.Role
+	}
+	if roles["n01-core-1"] != "super-spine" || roles["n01-spine-1"] != "spine" || roles["n01-leaf-r01-1"] != "leaf" {
+		t.Errorf("design roles: %v", roles)
+	}
+}

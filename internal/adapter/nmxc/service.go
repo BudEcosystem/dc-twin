@@ -192,7 +192,7 @@ func (s *trayServer) log(c *call, canonical string, err error, rc string) {
 		}
 		data["returnCode"] = rc
 	}
-	s.a.rt.Engine.Commit(schema.Event{Kind: "request", Path: s.dev.Path, Data: data,
+	s.a.rt.Engine.Commit(schema.Event{Kind: "request", Path: s.path, Data: data,
 		Source:  schema.EventSource{Class: "stack", Principal: c.gateway, Address: c.peer},
 		Request: &schema.EventRequest{Protocol: Protocol, Method: string(c.method.Name()), Target: "/" + ServiceName + "/" + string(c.method.Name()), Canonical: canonical, Status: st}})
 }
@@ -245,7 +245,11 @@ func (c *call) hello() (obj, error) {
 	for _, p := range components {
 		kv = append(kv, obj{"key": p[0], "value": p[1]})
 	}
-	body := obj{"components_ver": kv, "capabilities": caps, "host_os_details": "NVOS " + c.s.nvos() + " (dc-twin model of " + c.s.dev.Path + ")",
+	host := "NVOS " + c.s.nvos() + " (dc-twin model of " + c.s.path + ")"
+	if c.s.dev == nil {
+		host = "dc-twin NMX-C service endpoint of " + c.s.path + " (no NVLink switch trays)"
+	}
+	body := obj{"components_ver": kv, "capabilities": caps, "host_os_details": host,
 		"major_version": "PROTO_MSG_MAJOR_VERSION", "minor_version": "PROTO_MSG_MINOR_VERSION"}
 	if req.Major.set() && req.Major != "PROTO_MSG_MAJOR_VERSION" {
 		return body, st("NMX_ST_VERSION_MISMATCH", "protocol major version %s is not supported", req.Major)
@@ -313,6 +317,10 @@ func (c *call) domainStateInfo() (obj, error) {
 // partition's multicast limit caps what it may allocate and reserves nothing.
 func (d *domain) stateInfo(sn *snapshot) obj {
 	state, health, why := sn.controlPlane()
+	if len(d.trays) == 0 {
+		// the site's own endpoint (D84): nothing to configure, and nothing wrong
+		state, health, why = "NMX_CONTROL_PLANE_STATE_UNCONFIGURED", "NMX_CONTROLLER_HEALTH_HEALTHY", "no NVLink domain: the site has no NVLink switch trays"
+	}
 	return obj{"control_plane_state": state, "available_multicast_groups": multicastGroups, "config_status_description": why, "nmx_controller_health": health}
 }
 

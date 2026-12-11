@@ -266,6 +266,7 @@ Schema files are generated.
 | `spec.adapters.network.nos.{runtime, image, underlay, memory}` | O | Where real NOS instances run (`docker`, D: the Engine's unix socket); an image replacing the registry's switch image for every switch (a NOS's relay container, SONiC's `dhcp_relay`, keeps the registry's); the IPv4 prefix fabric links' /31s are numbered from (D `10.255.0.0/16`); every NOS container's memory limit, with no swap beyond it (`512m`; D none) (D44) |
 | `spec.adapters.network.nos.registry` | O | Where a switch image the Docker host lacks is pulled from: the twin's own images (named with no registry, `dctwin-nos-nvue-frr:bookworm`) as `<registry>/<name>:<tag>`, then tagged as the twin names them (`registry.bud.studio/gpu-foundry`; a host with an optional port and path, no scheme). D: the `DCTWIN_REGISTRY` environment variable, else none, and a missing own image is an error. An image named with a registry of its own (SONiC's switch image, by digest) is pulled from that whether or not this is set |
 | `spec.adapters.network.attach[]` | O | `{container \| netns, port, address, gateway, interface, routes?, serves?, siteGateway?}`: cable a host outside the twin (a running container, or a namespace under `/var/run/netns`) to a real switch's unused port (`<switch path>:<port>`) with an address and a default route via `gateway`, which the switch holds on that port; how a stack's DHCP server reaches the segments a real NOS relays (D45). `routes`: prefixes routed through the port in place of the default route. `serves`: prefixes the host answers for, which the switch routes to it. `siteGateway`: the site gateway reaches the host's subnet and `routes` from the host's namespace (a real switch's SSH, NVUE or gNMI, a tool's API); at most one host (D82) |
+| `spec.adapters.nmxc.service` | O | The site's own NMX-C endpoint, on no switch tray (D84): an IPv4 address on the service network, or `auto` (its twenty-first address); served at `:9370` over TLS, at that address and at `nmx-c`, `nmx-c.<site>` through the site gateway, answering for no NVLink domain. Refused in an estate with NVLink switch trays |
 | `spec.adapters.vm.{memoryMB, cpus}` | O | Replace every `vm` guest's size from its profile's `fidelity.vm.cost`; printed in the fidelity report |
 | `spec.adapters.vm.{qemu, guest, tpm}` | O | A directory searched for `qemu-system-<arch>` before `PATH`; the directory of the `os: twin` guest image (D: the pinned image `dctwin assets fetch` obtains); `auto` (D: swtpm when installed and the profile has a TPM) or `off` |
 | `networks.<n>.server` | O | `host:port` the twin relay forwards to when `dhcp: stack`; normally a stack output |
@@ -297,7 +298,7 @@ definition such as NMX-C's `nmx_c.proto`, which may be obtained but not redistri
 | `power.inputs[].sources` | O | Slot pattern of the devices that feed the input (shelves, PDUs) |
 | `power.inputs[].feeds` | O | Sides (`[A, B]`) the sources draw from, in order, bound to `racks[].feeds` |
 
-**Fabric template**: `spec.generator` (`oob`, `clos`, `rail`, `nvlink-spine`, `node-mesh`) names
+**Fabric template**: `spec.generator` (`oob`, `clos`, `clos3`, `rail`, `nvlink-spine`, `node-mesh`) names
 the core generator; `spec.provides` is keyed by `none` and `vm` (the fabric's `nos` level).
 
 **Dialects** (kinds the draft named but did not define)

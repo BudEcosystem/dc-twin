@@ -189,11 +189,21 @@ var kernelProbes = []struct{ feature, add string }{
 
 const defaultUnderlay = "10.255.0.0/16"
 
+// coreASN is the AS a clos-3tier fabric's core switches share (D83): one of their own, so a spine
+// (AS 65000) and a core speak eBGP, and a leaf's routes cross the core with each tier's AS once on
+// the path (RFC 7938's super-spine tier).
+const coreASN = 65001
+
 var unsafeName = regexp.MustCompile(`[^a-zA-Z0-9_.-]+`)
 
-// Hostname is a switch's hostname: "<rack>-<name>" for a switch in a rack, as the twin relay
-// names a model switch, else its name.
+// Hostname is a device's hostname: "<rack>-<name>" for a device in a rack, as the twin relay
+// names a model switch, else its name. A sub-device (a server's BlueField) is named after its
+// parent, "<rack>-<parent>-<name>", as UFM names it (internal/adapter/ufm), so every BlueField
+// of a rack has a name of its own (cabling.csv, the NetBox export, HBN, LLDP).
 func Hostname(d *model.Device) string {
+	if d.Parent != nil {
+		return Hostname(d.Parent) + "-" + d.Name
+	}
 	if r := d.RackOf(); r != nil {
 		return r.Name + "-" + d.Name
 	}
@@ -283,7 +293,7 @@ func BuildPlan(m *model.Model, est *schema.Estate, outputs map[string]string, ho
 	sort.Slice(hbnDevs, func(i, j int) bool { return hbnDevs[i].Path < hbnDevs[j].Path })
 	for _, d := range hbnDevs {
 		e, _ := nos.Lookup(nos.HBN)
-		host := Hostname(d.Parent) + "-" + d.Name
+		host := Hostname(d)
 		sp := &SwitchPlan{Device: d, NOS: e, Image: e.Image,
 			Container: unsafeName.ReplaceAllString("dctwin-"+est.Metadata.Name+"-"+host, "-"),
 			Config:    nvue.HBNSwitch(d.Path, host)}
@@ -424,6 +434,8 @@ func BuildPlan(m *model.Model, est *schema.Estate, outputs map[string]string, ho
 		if len(sp.Config.Vlans) > 0 || facesDPU[sp] || strings.HasPrefix(sp.Device.Name, "leaf-") {
 			asn[sp] = 65101 + leaf // a leaf: its own AS (RFC 7938)
 			leaf++
+		} else if strings.HasPrefix(sp.Device.Name, "core-") {
+			asn[sp] = coreASN // clos-3tier's core tier shares one, not the spines' (D83)
 		} else {
 			asn[sp] = 65000 // the aggregation or spine tier shares one
 		}

@@ -62,6 +62,18 @@ type AdapterOptions struct {
 	Redfish RedfishOptions `json:"redfish,omitempty"`
 	Network NetworkOptions `json:"network,omitempty"`
 	VM      VMOptions      `json:"vm,omitempty"`
+	NMXC    NMXCOptions    `json:"nmxc,omitempty"`
+}
+
+// NMXCOptions configure the NMX-C adapter.
+type NMXCOptions struct {
+	// Service declares the site's own NMX-C endpoint, apart from any switch tray (D84): its IPv4
+	// address on the service network, or `auto` for the service network's twenty-first address.
+	// It is served on port 9370 over TLS, at that address and at the names `nmx-c` and
+	// `nmx-c.<site>` through the site gateway, and answers for no NVLink domain: no compute
+	// nodes, GPUs, switches or partitions, as on a site of HGX servers with no NVLink switch
+	// trays. An estate with NVLink switch trays is refused one (their NMX-C is on the trays).
+	Service string `json:"service,omitempty"`
 }
 
 // VMOptions size and boot the `vm` substrate's machines (QEMU). The fidelity report prints
@@ -757,7 +769,7 @@ type FabricTemplate struct {
 }
 
 type TemplateSpec struct {
-	// Generator names the core generator that implements the template (clos, rail, oob, spine).
+	// Generator names the core generator that implements the template (clos, clos3, rail, oob, spine).
 	Generator string                 `json:"generator"`
 	Params    map[string]FormatParam `json:"params,omitempty"`
 	Switch    map[string]string      `json:"switch,omitempty"`

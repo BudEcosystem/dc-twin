@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -245,4 +246,89 @@ func TestStorageSystems(t *testing.T) {
 	bad(func(s *schema.StorageSystem) { s.Select = "n01" }, "hold no server")
 	bad(func(s *schema.StorageSystem) { s.Protocols = []string{"smb"} }, `protocol "smb"`)
 	bad(func(s *schema.StorageSystem) { s.Fidelity = "vm" }, "its nodes must be vm hosts with os twin")
+}
+
+// clos-3tier is clos-2tier with a core tier (D83): `cores` core switches in the placement rack,
+// every spine cabled to every core on its last ports, the leaves and their uplinks unchanged.
+func TestClos3Tier(t *testing.T) {
+	res, err := compileMixed(t, func(e *schema.Estate) {
+		f := fabric(e, "frontend")
+		f.Template = "clos-3tier"
+		f.Params["cores"] = 3
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := res.Model.Fabrics["frontend"]
+	if f.Template != "generic/clos-3tier" {
+		t.Fatalf("template %s", f.Template)
+	}
+	byTier := map[string][]string{}
+	for _, d := range f.Devices {
+		tier := strings.SplitN(d.Name, "-", 2)[0]
+		byTier[tier] = append(byTier[tier], d.Name)
+	}
+	if len(byTier["core"]) != 3 || len(byTier["spine"]) != 4 || len(byTier["leaf"]) == 0 {
+		t.Fatalf("tiers: %v", byTier)
+	}
+	coreLinks := map[string]map[string]bool{} // core -> spines
+	leafToCore := 0
+	for _, l := range res.Model.Links {
+		if l.Fabric != "frontend" {
+			continue
+		}
+		a, b := l.A, l.B
+		if strings.HasPrefix(a.Device.Name, "core-") {
+			a, b = b, a
+		}
+		if !strings.HasPrefix(b.Device.Name, "core-") {
+			continue
+		}
+		if !strings.HasPrefix(a.Device.Name, "spine-") {
+			leafToCore++
+			continue
+		}
+		if coreLinks[b.Device.Name] == nil {
+			coreLinks[b.Device.Name] = map[string]bool{}
+		}
+		coreLinks[b.Device.Name][a.Device.Name] = true
+		// spine s's uplink to core k is its eth(129-k); core k's port is eth<s>
+		var s, k int
+		fmt.Sscanf(a.Device.Name, "spine-%d", &s)
+		fmt.Sscanf(b.Device.Name, "core-%d", &k)
+		if a.Name != fmt.Sprintf("eth%d", 129-k) || b.Name != fmt.Sprintf("eth%d", s) {
+			t.Errorf("%s:%s to %s:%s", a.Device.Name, a.Name, b.Device.Name, b.Name)
+		}
+	}
+	if leafToCore != 0 || len(coreLinks) != 3 {
+		t.Fatalf("%d leaf-to-core cables, cores cabled: %v", leafToCore, coreLinks)
+	}
+	for c, sp := range coreLinks {
+		if len(sp) != 4 {
+			t.Errorf("%s reaches %d of 4 spines", c, len(sp))
+		}
+	}
+	// clos-2tier is unchanged: no core tier
+	res2, err := compileMixed(t, func(e *schema.Estate) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range res2.Model.Fabrics["frontend"].Devices {
+		if strings.HasPrefix(d.Name, "core-") {
+			t.Fatalf("clos-2tier made %s", d.Path)
+		}
+	}
+	if res2.Model.Fabrics["frontend"].Template != "generic/clos-2tier" {
+		t.Fatalf("clos-2tier is %s", res2.Model.Fabrics["frontend"].Template)
+	}
+}
+
+// A clos-3tier fabric's cores are a parameter like the spines, and are range-checked.
+func TestClos3TierParams(t *testing.T) {
+	_, err := compileMixed(t, func(e *schema.Estate) {
+		f := fabric(e, "frontend")
+		f.Template = "clos-3tier"
+		f.Params["cores"] = 17
+	})
+	wantProblem(t, err, "parameter cores=17 out of range")
 }

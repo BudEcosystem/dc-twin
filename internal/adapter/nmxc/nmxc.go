@@ -9,6 +9,11 @@
 // (bufbuild/protocompile) and serves the service from them with dynamic messages, and without it
 // the adapter refuses to start and says how to obtain it.
 //
+// A site with no NVLink switch trays (HGX servers) has no controller on a tray, yet software that
+// expects one (GPU Foundry's dsx site type) needs an endpoint. `spec.adapters.nmxc.service`
+// declares the site's own (D84): one controller on the service network that answers for no NVLink
+// domain, at the address the estate names and at `nmx-c` through the site gateway.
+//
 // Its scope is what NICo calls (D25): Hello, the GFM SDK reads (domain properties and state,
 // compute nodes, GPUs, switch nodes and switches, connections, topology, state reports),
 // partitions (count, ids, info, create, delete, add and remove GPUs), FactoryReset, and
@@ -35,6 +40,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -77,7 +83,12 @@ type Endpoint struct {
 	Authority  string `json:"authority"`         // a name the certificate carries
 	CA         string `json:"ca"`                // the estate CA that issued it
 	Manager    bool   `json:"manager"`           // the domain's manager tray
+	Service    bool   `json:"service,omitempty"` // the site's own endpoint (D84), on no tray
 }
+
+// ServiceHost is the host name the site's own NMX-C endpoint is routed at (D84), with
+// ServiceHost.<site>.
+const ServiceHost = "nmx-c"
 
 type config struct {
 	authority        string
@@ -130,11 +141,13 @@ func (d *domain) saveLocked() error { return d.tab.save(d.file) }
 
 func (d *domain) observe() *snapshot { return d.shape.observe(d.a.rt.Engine) }
 
-// trayServer is one switch tray's NMX-C.
+// trayServer is one switch tray's NMX-C, or the site's own endpoint (D84), which has no device.
 type trayServer struct {
 	a       *Adapter
 	d       *domain
-	dev     *model.Device
+	dev     *model.Device // nil for the site's own endpoint
+	path    string        // where its requests are logged: the tray, or the site
+	names   []string      // the site's own endpoint's host names
 	appUUID string
 	addr    string
 	gs      *grpc.Server
@@ -162,7 +175,14 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 		a.seed = m.Seed
 		doms = nvl.ScaleUpDomains(m)
 	})
-	if len(doms) == 0 {
+	svc, err := a.serviceAddress()
+	if err != nil {
+		return err
+	}
+	if svc != "" && len(doms) > 0 {
+		return fmt.Errorf("spec.adapters.nmxc.service: the estate has %d NVLink domains with switch trays, whose NMX-C is on the trays; the service endpoint is for a site without them", len(doms))
+	}
+	if len(doms) == 0 && svc == "" {
 		return nil
 	}
 	ps, err := LoadProto(rt.Reg)
@@ -196,6 +216,12 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 			a.servers = append(a.servers, s)
 		}
 	}
+	if svc != "" {
+		if err := a.startService(svc); err != nil {
+			a.Stop()
+			return err
+		}
+	}
 	a.wg.Add(1)
 	go func() { defer a.wg.Done(); a.watch(ctx) }()
 	if err := a.writeEndpoints(); err != nil {
@@ -204,17 +230,95 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 	return nil
 }
 
+// serviceAddress is the site's own endpoint's address (D84), from spec.adapters.nmxc.service: an
+// IPv4 address, or `auto` for the service network's twenty-first; "" when none is declared.
+func (a *Adapter) serviceAddress() (string, error) {
+	var opt, out string
+	var problem error
+	a.rt.Engine.Read(func(m *model.Model) {
+		opt = strings.TrimSpace(m.Estate.Spec.Adapters.NMXC.Service)
+		if opt != "auto" {
+			return
+		}
+		var names []string
+		for n := range m.Networks {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		for _, n := range names {
+			nw := m.Networks[n]
+			if nw.Role != "service" || nw.CIDR == "" {
+				continue
+			}
+			pfx, err := netip.ParsePrefix(nw.CIDR)
+			if err != nil || !pfx.Addr().Is4() {
+				continue
+			}
+			b := pfx.Masked().Addr().As4()
+			b[3] += 21
+			if ip := netip.AddrFrom4(b); pfx.Contains(ip) {
+				out = ip.String()
+				return
+			}
+		}
+		problem = fmt.Errorf("spec.adapters.nmxc.service: auto takes the service network's twenty-first address, and the estate has no IPv4 service network holding one")
+	})
+	switch {
+	case problem != nil:
+		return "", problem
+	case opt == "" || opt == "auto":
+		return out, nil
+	}
+	ip, err := netip.ParseAddr(opt)
+	if err != nil || !ip.Is4() {
+		return "", fmt.Errorf("spec.adapters.nmxc.service %q: an IPv4 address or auto", opt)
+	}
+	return ip.String(), nil
+}
+
+// startService serves the site's own NMX-C (D84): a controller of no NVLink domain, at the
+// declared address and at its host names through the site gateway.
+func (a *Adapter) startService(ip string) error {
+	var site string
+	var sh *shape
+	a.rt.Engine.Read(func(m *model.Model) {
+		site = m.Site
+		sh = newShape(m, a.seed, &model.Domain{Path: m.Site + "/" + ServiceHost, Kind: "nvlink"})
+	})
+	ids := identity.New(a.seed)
+	d := &domain{shape: sh, a: a, subs: map[*subscriber]bool{}, topoChanged: a.rt.Engine.Now(), app: ids.UUID(sh.dom.Path, "nmx-c", 0),
+		tab: newTable(nil, false)}
+	d.last = d.observe()
+	a.domains = append(a.domains, d)
+	s := &trayServer{a: a, d: d, path: site, siteIP: ip, certs: map[string]*tls.Certificate{}, appUUID: d.app,
+		names: []string{ServiceHost, ServiceHost + "." + strings.ToLower(site)}}
+	if err := s.start(); err != nil {
+		return err
+	}
+	a.servers = append(a.servers, s)
+	return nil
+}
+
 func (s *trayServer) start() error {
 	a := s.a
-	ln, err := a.rt.Net.Listen(s.dev.Path, "nmx-c")
+	if s.dev != nil {
+		s.path = s.dev.Path
+	}
+	ln, err := a.rt.Net.Listen(s.path, "nmx-c")
 	if err != nil {
 		return err
 	}
 	s.addr = ln.Addr().String()
 	s.gate = &gate{Listener: ln, open: s.powered, conns: map[*trackedConn]bool{}}
-	a.rt.Engine.Read(func(*model.Model) { s.siteIP = s.dev.Endpoint.SiteIP })
+	if s.dev != nil {
+		a.rt.Engine.Read(func(*model.Model) { s.siteIP = s.dev.Endpoint.SiteIP })
+	}
 	s.route("", s.siteIP)
-	if ps := twin.NVOSPorts(s.dev); len(ps) > 0 {
+	if s.dev == nil {
+		for _, n := range s.names {
+			a.rt.Net.Route(fmt.Sprintf("%s:%d", n, Port), s.addr)
+		}
+	} else if ps := twin.NVOSPorts(s.dev); len(ps) > 0 {
 		s.nvosPort = ps[0].Ref
 		a.rt.Engine.Read(func(m *model.Model) { s.leasedName = twin.StackLeased(m, ps[0]) })
 		for _, ev := range a.rt.Engine.Events(0, func(e schema.Event) bool {
@@ -223,7 +327,9 @@ func (s *trayServer) start() error {
 			s.setNVOS(fmt.Sprint(ev.State.To))
 		}
 	}
-	s.routeName()
+	if s.dev != nil {
+		s.routeName()
+	}
 	creds := credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: s.certificate})
 	s.gs = grpc.NewServer(grpc.Creds(creds),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 5 * time.Second, PermitWithoutStream: true}))
@@ -237,12 +343,18 @@ func (s *trayServer) start() error {
 // powered reports whether the tray runs NVOS: NMX-C runs on the tray's CPU, so with the tray off
 // nothing answers on its address.
 func (s *trayServer) powered() bool {
+	if s.dev == nil {
+		return true // the site's own endpoint is on no tray
+	}
 	on := false
 	s.a.rt.Engine.Read(func(*model.Model) { on = s.dev.State.AC && s.dev.State.Power == model.On })
 	return on
 }
 
 func (s *trayServer) nvos() string {
+	if s.dev == nil {
+		return ""
+	}
 	v := ""
 	s.a.rt.Engine.Read(func(*model.Model) {
 		if fw := s.dev.State.Firmware["nvos"]; fw != nil {
@@ -270,11 +382,17 @@ func (s *trayServer) certificate(*tls.ClientHelloInfo) (*tls.Certificate, error)
 	if c != nil {
 		return c, nil
 	}
-	names := []string{hostname(s.dev), "nmx-c", "localhost"}
+	cn := ServiceHost
+	names := append([]string{}, s.names...)
+	if s.dev != nil {
+		cn = hostname(s.dev)
+		names = []string{hostname(s.dev), "nmx-c"}
+	}
+	names = append(names, "localhost")
 	if s.a.cfg.authority != "" {
 		names = append(names, s.a.cfg.authority)
 	}
-	cert, err := s.a.rt.Net.Certificate(hostname(s.dev), names, ips)
+	cert, err := s.a.rt.Net.Certificate(cn, names, ips)
 	if err != nil {
 		return nil, err
 	}
@@ -354,6 +472,12 @@ func (a *Adapter) Stop() error {
 			a.rt.Net.Unroute(fmt.Sprintf("%s:%d", s.nvosIP, Port))
 		}
 		s.mu.Unlock()
+		if s.dev == nil {
+			for _, n := range s.names {
+				a.rt.Net.Unroute(fmt.Sprintf("%s:%d", n, Port))
+			}
+			continue
+		}
 		a.rt.Net.Unroute(hostname(s.dev) + fmt.Sprintf(":%d", Port))
 	}
 	a.wg.Wait()
@@ -374,8 +498,13 @@ func (a *Adapter) Endpoints() []Endpoint {
 	}
 	for _, s := range a.servers {
 		s.mu.Lock()
-		e := Endpoint{Domain: s.d.dom.Path, DomainUUID: s.d.uuid, Device: s.dev.Path, URL: "https://" + s.addr, Authority: hostname(s.dev), CA: ca,
-			Manager: s.dev.Path == s.d.dom.Manager}
+		var e Endpoint
+		if s.dev == nil {
+			e = Endpoint{DomainUUID: s.d.uuid, URL: "https://" + s.addr, Authority: ServiceHost, CA: ca, Manager: true, Service: true}
+		} else {
+			e = Endpoint{Domain: s.d.dom.Path, DomainUUID: s.d.uuid, Device: s.dev.Path, URL: "https://" + s.addr, Authority: hostname(s.dev), CA: ca,
+				Manager: s.dev.Path == s.d.dom.Manager}
+		}
 		if s.siteIP != "" {
 			e.SiteURL = fmt.Sprintf("https://%s:%d", s.siteIP, Port)
 		}
@@ -406,7 +535,16 @@ func ReadEndpoints(stateDir string) ([]Endpoint, error) {
 // Report is the adapter's fidelity-report contribution.
 func (a *Adapter) Report() adapter.Report {
 	r := adapter.Report{Adapter: Name, Served: len(a.servers)}
+	for _, s := range a.servers {
+		if s.dev == nil {
+			r.Lines = append(r.Lines, fmt.Sprintf("the site's own NMX-C (D84, spec.adapters.nmxc.service) at %s:%d and %s:%d with TLS: no NVLink domain (no compute nodes, GPUs, switches or partitions), control plane UNCONFIGURED",
+				s.siteIP, Port, ServiceHost, Port))
+		}
+	}
 	for _, d := range a.domains {
+		if len(d.trays) == 0 {
+			continue
+		}
 		d.mu.Lock()
 		parts := len(d.tab.Partitions)
 		subs := len(d.subs)
@@ -509,6 +647,9 @@ func (a *Adapter) watch(ctx context.Context) {
 	trays := map[string]*trayServer{}
 	nvos := map[string]*trayServer{}
 	for _, s := range a.servers {
+		if s.dev == nil {
+			continue
+		}
 		trays[s.dev.Path] = s
 		if s.nvosPort != "" {
 			nvos[s.nvosPort] = s

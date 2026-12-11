@@ -325,7 +325,9 @@ each BMC's MAC, serial, factory credentials and rack, as a site hands a lifecycl
 expected-machines list. Nothing else of the twin's state is handed over. **Why:** a stack cannot
 log in to a BMC whose credentials it was never given, and inventing them in the stack would be
 reading the twin. **Reversed if:** never. *Amended by D46:* a switch tray's entry also carries its
-NVOS management MACs (`nvosMACs`).
+NVOS management MACs (`nvosMACs`). *Amended (2026-12-11):* the file is written whenever the model
+has a device with a BMC, whether or not the estate lists a stack: software installed by other
+tooling (GPU Foundry's `foundryctl site install`, its estate `stacks: []`) needs the same list.
 
 ### D39 — A reference stack for protocol-level end-to-end runs
 `cmd/refstack` is the twin's own stand-in for software under test: relayed DHCP, Redfish through
@@ -1418,3 +1420,35 @@ twin at a URL; day 0 was otherwise only on a Linux host with the e2e script. **A
 loopback substrate is the chart's default, no longer its only one). **Reversed if:** a cluster
 network can put a pod on a switch's management segment (Multus or a CNI the twin drives), so the
 day-0 servers run as their own pods; or the engine is replaced by the node's containerd.
+
+### D83 — clos-3tier is clos-2tier with a core tier, whose switches share an AS of their own
+*Built (2026-12-11).* `generic/clos-3tier` (generator `clos3`, `layout.tiers: [core, spine,
+leaf]`) builds clos-2tier's leaves and spines and `cores` core switches (`core-<n>`, default 2,
+profile `core`) in the placement rack, every spine cabled to every core: spine *s*'s uplink to
+core *k* is its last port counted down (`eth128` to `core-1`), core *k*'s port is `eth<s>`. One
+pod: there are no pods of spines. On a real NOS the cores have loopbacks like every switch and
+share AS 65001, the spines keeping 65000 and each leaf its own from 65101, so every tier boundary
+is eBGP and a leaf's routes cross the core with each tier's AS once on the path (RFC 7938's
+super-spine tier); eBGP's loop check keeps a core from another core's loopback as it does a spine
+from another spine's, which the oracle already allows for. The day-0 design names a core's role
+`super-spine` (the role 18 defines), and NetBox and NVCM take it as they take that role. `clos-2tier`
+is unchanged; the alias `clos-3tier` no longer names it. **Why:** NVIDIA's AI Cloud Validation
+(NET01-01, `BackendSwitchFabricCheck`) asks for each node's leaf, spine and core switch, and a
+2-tier fabric has no core to name. **Reversed if:** a site needs pods of spines under the core
+(then spines are per pod, sharing an AS per pod).
+
+### D84 — A site without NVLink switch trays can declare an NMX-C endpoint of its own
+*Built (2026-12-11).* `spec.adapters.nmxc.service` (an IPv4 address, or `auto` for the service
+network's twenty-first; RMS takes the twentieth) declares an NMX-C on no tray: the same
+`nmx_c.NMX_Controller` over TLS at `:9370`, routed by the site gateway at that address and at
+`nmx-c` and `nmx-c.<site>`, with a certificate from the estate CA naming them. It answers for no
+NVLink domain: Hello, no compute nodes, GPUs, switch nodes, switches, connections or partitions,
+the control plane `UNCONFIGURED` and the controller `HEALTHY`, Subscribe with heartbeats. Its
+requests are logged at the site, as RMS's are, and it is in `nmxc-endpoints.json` with
+`service: true`. An estate with NVLink switch trays is refused one, since their NMX-C is on the
+trays (D46). **Why:** GPU Foundry's `dsx` site type requires an NMX-C endpoint and its Secret on
+every site, and an HGX site has no switch tray to serve one; an address on the service network is
+how a site names a management service that is no device's (RMS), and declaring it in the
+estate keeps it stable without a stack's outputs, which an estate with `stacks: []` has none of.
+**Reversed if:** NMX-C is modelled as a device (an appliance profile) with its own BMC and
+management port, or Foundry stops requiring the endpoint on sites without NVLink.

@@ -37,7 +37,7 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("estate refused (%d problems):\n  - %s", len(e.Problems), strings.Join(e.Problems, "\n  - "))
 }
 
-var coreTemplates = map[string]string{"clos-2tier": "generic/clos-2tier", "clos-3tier": "generic/clos-2tier", "rail-optimised": "generic/rail-optimised", "oob-flat": "generic/oob-flat"}
+var coreTemplates = map[string]string{"clos-2tier": "generic/clos-2tier", "clos-3tier": "generic/clos-3tier", "rail-optimised": "generic/rail-optimised", "oob-flat": "generic/oob-flat"}
 
 type compiler struct {
 	est      *schema.Estate

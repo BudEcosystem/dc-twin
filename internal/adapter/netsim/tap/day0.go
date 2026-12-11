@@ -176,13 +176,13 @@ func (p *Plan) Day0Design(m *model.Model) day0.Design {
 }
 
 // role is a switch's role in the design, from its place in its fabric: the OOB fabric's switches
-// are oob, a Clos fabric's spines and super-spines by name, the rest leaves.
+// are oob, a Clos fabric's spines and super-spines (clos-3tier's cores) by name, the rest leaves.
 func role(d *model.Device) string {
 	switch {
 	case strings.HasPrefix(d.Name, "mgmt-switch"), strings.HasPrefix(d.Name, "oob-"):
 		return "oob"
-	case strings.HasPrefix(d.Name, "super-spine"):
-		return "super-spine"
+	case strings.HasPrefix(d.Name, "super-spine"), strings.HasPrefix(d.Name, "core-"):
+		return "super-spine" // clos-3tier's core tier (D83)
 	case strings.HasPrefix(d.Name, "spine"):
 		return "spine"
 	}

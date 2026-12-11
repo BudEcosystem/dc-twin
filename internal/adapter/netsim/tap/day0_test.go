@@ -365,3 +365,73 @@ func TestPlanDSXDay0(t *testing.T) {
 		t.Logf("leaf:\n%s", leaf)
 	}
 }
+
+// Every BlueField has a hostname of its own: a sub-device is named after its parent
+// ("<rack>-<server>-bf3-0"), so a rack of servers with BlueFields writes one cabling.csv row
+// name per BlueField, and a switch keeps "<rack>-<name>".
+func TestDay0DesignNamesEachBlueField(t *testing.T) {
+	b, err := os.ReadFile("../../../../examples/estates/supermicro-nico-dpu.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = []byte(strings.NewReplacer("servers: 1", "servers: 3", "HBN_BINARIES", "/opt/hbn", "SVC_NS", "dctwin-svc-test").Replace(string(b)))
+	var est schema.Estate
+	if err := schema.Decode(b, &est); err != nil {
+		t.Fatal(err)
+	}
+	m := compileModelFor(t, &est, "x86_64")
+	p, err := BuildPlan(m, &est, nil, "x86_64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := p.Day0Design(m)
+	bf := map[string]bool{}
+	for _, c := range d.Cables {
+		for _, n := range []string{c.ADevice, c.BDevice} {
+			if strings.Contains(n, "bf3") {
+				bf[n] = true
+			}
+		}
+	}
+	var got []string
+	for n := range bf {
+		got = append(got, n)
+	}
+	sort.Strings(got)
+	if want := "b01-server-01-bf3-0 b01-server-02-bf3-0 b01-server-03-bf3-0"; strings.Join(got, " ") != want {
+		t.Errorf("BlueFields in the cabling: %v, want %s", got, want)
+	}
+	hosts := map[string]bool{}
+	for _, s := range d.Switches {
+		hosts[s.Hostname] = true
+	}
+	if !hosts["a10-spine-1"] || !hosts["b01-leaf-b01-1"] {
+		t.Errorf("switch hostnames changed: %v", hosts)
+	}
+	for _, sp := range p.Switches {
+		if sp.NOS.Name == nos.HBN && sp.Config.Hostname != "b01-server-01-bf3-0" {
+			t.Errorf("HBN of %s is named %s", sp.Device.Path, sp.Config.Hostname)
+		}
+	}
+	// cabling.csv and the NetBox export name the same BlueFields
+	dir := t.TempDir()
+	if err := day0.WriteInputs(dir, d); err != nil {
+		t.Fatal(err)
+	}
+	// (the NetBox export describes a switch port by its peer where the peer is a NOS: here the
+	// one BlueField whose HBN is emulated, under the vm server)
+	for f, names := range map[string][]string{"cabling.csv": got, "netbox/interfaces.csv": {"b01-server-01-bf3-0"}} {
+		data, err := os.ReadFile(filepath.Join(dir, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range names {
+			if !strings.Contains(string(data), n) {
+				t.Errorf("%s does not name %s:\n%s", f, n, data)
+			}
+		}
+		if strings.Contains(string(data), "b01-bf3-0") {
+			t.Errorf("%s names a BlueField by its rack alone:\n%s", f, data)
+		}
+	}
+}
