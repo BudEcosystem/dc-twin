@@ -51,6 +51,9 @@ func (e *Engine) addLog(d *model.Device, severity, msg, id, service string, caus
 	d.State.Log = append(d.State.Log, model.LogEntry{ID: n, Created: e.now, Severity: severity, Message: msg, MessageID: id, Service: service})
 	e.commit(schema.Event{Kind: "state", Source: behaviourSrc, Path: d.Path, Cause: cause, Severity: severity,
 		State: &schema.EventState{Field: "log." + service, To: msg}})
+	if d.State.LogSeq > d.State.LogKept {
+		e.nvramChanged()
+	}
 }
 
 // powerLog writes the SEL entry a BMC writes for each power transition and reset it sees:
@@ -339,6 +342,7 @@ func (e *Engine) SetBoot(r Request, p BootPatch) error {
 		b.Order = append([]string{}, p.Order...)
 		e.stateEvent(d.Path, "boot.order", old, b.Order, r.Source, c, "")
 	}
+	e.nvramChanged()
 	return nil
 }
 
@@ -355,6 +359,7 @@ func (e *Engine) SetBiosPending(r Request, attrs map[string]any) error {
 		d.State.BiosPending[k] = v
 	}
 	e.stateEvent(d.Path, "bios.pending", nil, len(d.State.BiosPending), r.Source, c, "")
+	e.nvramChanged()
 	return nil
 }
 
@@ -369,6 +374,7 @@ func (e *Engine) ResetBios(r Request) error {
 	c := e.logRequest(r, httpStatus(r, 200))
 	d.State.BiosPending = map[string]any{"__reset__": true}
 	e.stateEvent(d.Path, "bios.pending", nil, "reset to defaults", r.Source, c, "")
+	e.nvramChanged()
 	return nil
 }
 
@@ -381,6 +387,7 @@ func (e *Engine) ClearBiosPending(r Request) error {
 	}
 	e.logRequest(r, httpStatus(r, 200))
 	d.State.BiosPending = map[string]any{}
+	e.nvramChanged()
 	return nil
 }
 
@@ -403,9 +410,7 @@ func (e *Engine) SetFlag(r Request, flag string, on bool) error {
 		return ErrUnsupported
 	}
 	e.stateEvent(d.Path, flag, old, on, r.Source, c, "")
-	if flag == "lockdown" {
-		e.nvramChanged()
-	}
+	e.nvramChanged()
 	return nil
 }
 
@@ -689,6 +694,7 @@ func (e *Engine) applyPendingOnBoot(d *model.Device, cause uint64) {
 		}
 		e.stateEvent(d.Path, "bios", nil, "pending settings applied", behaviourSrc, cause, "")
 		d.State.BiosPending = map[string]any{}
+		e.nvramChanged()
 	}
 	e.applyStaged(d, "reset", cause)
 	e.applyVolumes(d, cause) // a RAID controller applies its pending configuration on reset
@@ -707,6 +713,7 @@ func (e *Engine) boot(d *model.Device, cause uint64) {
 		if b.OverrideEnabled == "Once" {
 			b.OverrideEnabled = "Disabled"
 			e.stateEvent(d.Path, "boot.overrideEnabled", "Once", "Disabled", behaviourSrc, cause, "")
+			e.nvramChanged()
 		}
 	}
 	d.State.BootedSince = e.now

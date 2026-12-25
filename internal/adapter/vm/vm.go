@@ -1004,7 +1004,7 @@ func (a *Adapter) Report() adapter.Report {
 		"Redfish and IPMI are still the model's BMC: power, boot stage and the firmware's boot options are observed from QEMU and its NVRAM, and a boot order set through Redfish is written to NVRAM before the next start (a restart with one pending is a cold start); boot overrides (BootSourceOverride), BIOS settings and Secure Boot set through Redfish are recorded in the model and not written to the guest's firmware.",
 		"os: twin boots the twin's pinned Alpine Linux image through the firmware's QEMU kernel loader (fw_cfg), not over PXE; no in-host agent or accelerator shim (Mokka) runs, and InfiniBand ports are absent from the guest's PCI tree (its GPUs are present: D92).",
 		"os: stack hosts boot from their firmware's boot order: a network boot is the firmware's own PXE or HTTP boot through the twin's segment, to whatever the stack serves; Redfish boot overrides are not applied to the firmware (above).",
-		"The serial console is a stand-in for Serial over LAN: the guest's serial port logged to a file and served by the control API; IPMI SOL is not served.",
+		"The serial console is the guest's serial port, logged to a file and served by the control API; an os: stack host's is also served over IPMI Serial over LAN by the ipmi adapter (D105).",
 		"SMBIOS type 0 carries the profile's manufacturer and the model's uefi firmware version, but the firmware that runs is QEMU's edk2 build; the type 1 version string is QEMU's machine type (virt-<version>), which a guest can read.",
 		"No x86_64 os: twin guest image is pinned: x86_64 vm hosts can run os: stack only.",
 	}

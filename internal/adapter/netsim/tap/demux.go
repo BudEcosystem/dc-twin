@@ -50,7 +50,7 @@ func (n *nic) startDemux(link *channel.Endpoint) {
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &demux{n: n, f: os.NewFile(uintptr(n.fd), n.ifname), link: link, stop: cancel}
 	n.dm = d
-	go d.fromTAP()
+	go d.fromTAP(ctx)
 	go d.toTAP(ctx)
 }
 
@@ -66,11 +66,15 @@ func deliverTo(f []byte, own, shared net.HardwareAddr) (toOwn, toShare bool) {
 	return bytes.Equal(dst, own), len(shared) == 6 && bytes.Equal(dst, shared)
 }
 
-func (d *demux) fromTAP() {
+func (d *demux) fromTAP(ctx context.Context) {
 	buf := make([]byte, 65536)
 	for {
 		k, err := d.f.Read(buf)
 		if err != nil {
+			if s := d.n.s; ctx.Err() == nil && !s.closed.Load() {
+				s.log.Error("tap: a NIC stopped reading its TAP", "tap", d.n.ifname, "err", err)
+				s.eng.Incident("tap", fmt.Sprintf("the NIC on TAP %s stopped reading it: %v", d.n.ifname, err))
+			}
 			return
 		}
 		f := buf[:k]

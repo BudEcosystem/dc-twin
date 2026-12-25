@@ -72,7 +72,8 @@ type NMXCOptions struct {
 	// It is served on port 9370 over TLS, at that address and at the names `nmx-c` and
 	// `nmx-c.<site>` through the site gateway, and answers for no NVLink domain: no compute
 	// nodes, GPUs, switches or partitions, as on a site of HGX servers with no NVLink switch
-	// trays. An estate with NVLink switch trays is refused one (their NMX-C is on the trays).
+	// trays. An estate with NVLink switch trays may declare one too: it is served beside the
+	// trays' own, each of which answers for its rack's domain (D104).
 	Service string `json:"service,omitempty"`
 }
 

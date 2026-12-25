@@ -410,15 +410,10 @@ func (b *bmc) post(w http.ResponseWriter, r *http.Request, path string, src sche
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
-	case strings.HasSuffix(path, "/Actions/Processor.Reset"):
+	case b.gpuOfReset(path) != nil:
 		// a model GPU a captured tree does not list (accel.go): its reset clears what a GPU
-		// reset recovers (D109)
-		res := strings.TrimSuffix(path, "/Actions/Processor.Reset")
-		c := b.gpuByID(res[strings.LastIndex(res, "/")+1:])
-		if c == nil {
-			writeError(w, http.StatusNotFound, "Base.1.8.ResourceMissingAtURI", "The resource at the URI "+path+" was not found.")
-			return
-		}
+		// reset recovers (D109). A processor the tree lists is the default case's
+		c := b.gpuOfReset(path)
 		if rt, ok := body["ResetType"]; ok && rt != "ForceRestart" {
 			writeError(w, http.StatusBadRequest, "Base.1.8.ActionParameterValueNotInList", fmt.Sprintf("ResetType %v is not supported.", rt))
 			return

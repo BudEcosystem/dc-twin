@@ -1445,8 +1445,8 @@ network's twenty-first; RMS takes the twentieth) declares an NMX-C on no tray: t
 NVLink domain: Hello, no compute nodes, GPUs, switch nodes, switches, connections or partitions,
 the control plane `UNCONFIGURED` and the controller `HEALTHY`, Subscribe with heartbeats. Its
 requests are logged at the site, as RMS's are, and it is in `nmxc-endpoints.json` with
-`service: true`. An estate with NVLink switch trays is refused one, since their NMX-C is on the
-trays (D46). **Why:** GPU Foundry's `dsx` site type requires an NMX-C endpoint and its Secret on
+`service: true`. An estate with NVLink switch trays was refused one, since their NMX-C is on the
+trays (D46); D104 allows it. **Why:** GPU Foundry's `dsx` site type requires an NMX-C endpoint and its Secret on
 every site, and an HGX site has no switch tray to serve one; an address on the service network is
 how a site names a management service that is no device's (RMS), and declaring it in the
 estate keeps it stable without a stack's outputs, which an estate with `stacks: []` has none of.
@@ -1801,8 +1801,8 @@ stacks it serves dial BMCs by name.
 
 **Decision:** the BMC NVRAM record (D96) also keeps the settings a stack PATCHed on the BMC's
 Redfish resources: its manager's OEM attributes (NICo's SysLockdown, KCS privilege and host
-interface on a Supermicro BMC), BIOS settings and the boot override. They are saved at every
-PATCH and put back on the same device when the twin starts on the same state directory, as a
+interface on a Supermicro BMC), BIOS settings (applied and staged), Secure Boot, and the boot
+override and order. They are saved at every change and put back on the same device when the twin starts on the same state directory, as a
 real BMC keeps them across a power cycle. Sessions start empty (not absent), so the first login
 after a restart opens one.
 
@@ -1948,8 +1948,8 @@ the tray is on, routed with its NVUE. Every NVLink port has one series per famil
 (Effective_BER, Symbol_Errors, Link_Down, recovery events, tx_los, rx_los), labelled Port_Number,
 Node_GUID (NMX-C's switch_uid), link_partner_node_guid, the tray's serial and NVOS release. A port
 whose lane is down counts a link-down and loss of signal; other error counters are 0. dcgm-exporter
-adds the NVLink CRC, replay and recovery error totals per GPU; the recovery total is the number of the
-GPU's lanes that are down. NMX-C reserves a partition's multicast limit from the domain's 1024
+adds the NVLink CRC, replay and recovery error totals per GPU; the recovery total counts the
+GPU's lane-down faults and a repair leaves it. NMX-C reserves a partition's multicast limit from the domain's 1024
 groups (the factory default partition reserves none, as NICo's sizing of 56 for 18 partitions
 assumes), reports what is left as `available_multicast_groups`, and refuses a create past it with
 `NMX_ST_RESOURCE_EXHAUSTED`.
@@ -2010,7 +2010,9 @@ A power cycle writes off then on. An AC loss writes nothing while the BMC is dow
 IPMI's SEL maps these to power unit (0x09) offset 0 asserted and deasserted, and to system restart
 (sensor type 0x1D, offset 7).
 
-Log ids never repeat, a clear included. A Redfish dialect may name its `eventLog` Entries
+Log ids never repeat, a clear or a twin restart included: the NVRAM record (D96) reserves them in
+blocks of 64, so a restart skips up to that many. The entries themselves don't survive a twin
+restart. A Redfish dialect may name its `eventLog` Entries
 collection. Supermicro's is Log1. The twin's entries are served there after the captured ones,
 with numeric ids following the capture's highest, as Supermicro's own entries are numbered.
 Clearing another log, such as the manager's maintenance log, leaves the twin's entries in place.

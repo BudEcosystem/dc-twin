@@ -1050,10 +1050,18 @@ func splitSharedGateways(p *Plan, m *model.Model, vlans vlanSet) error {
 			if v.Purpose == "bmc" {
 				id = 2000 + seg.Index
 			}
-			for used[fmt.Sprintf("Vlan%d", id)] {
+			// the segment is at the top of its CIDR: a wide network's index is past the last VLAN
+			// id, and the segment then takes the highest one free
+			id = min(id, 4094)
+			for id <= 4094 && used[fmt.Sprintf("Vlan%d", id)] {
 				id++
 			}
 			if id > 4094 {
+				for id = 4094; id > 1 && used[fmt.Sprintf("Vlan%d", id)]; {
+					id--
+				}
+			}
+			if id <= 1 {
 				return fmt.Errorf("switch %s: no VLAN id is free for its uplink segment of %s", sp.Device.Path, network)
 			}
 			v.Name = fmt.Sprintf("Vlan%d", id)

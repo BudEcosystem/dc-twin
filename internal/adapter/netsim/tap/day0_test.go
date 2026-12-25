@@ -669,3 +669,35 @@ func TestServicePortsNameWhatIsBehindThem(t *testing.T) {
 		}
 	}
 }
+
+// A management network wider than the VLAN id space still plans: its uplink segment, at the top of
+// the CIDR, takes a free id rather than one past 4094 (D97).
+func TestUplinkSegmentOfAWideNetworkHasAVlan(t *testing.T) {
+	b, err := os.ReadFile("../../../../examples/estates/dsx-ncp-hgx.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := strings.ReplaceAll(string(b), "HBN_BINARIES", t.TempDir())
+	s = strings.Replace(s, "cidr: 10.30.0.0/16", "cidr: 172.16.0.0/12", 1)
+	var est schema.Estate
+	if err := schema.Decode([]byte(s), &est); err != nil {
+		t.Fatal(err)
+	}
+	m := compileModel(t, &est)
+	p, err := BuildPlan(m, &est, nil, "x86_64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, sw := range p.Day0Design(m).Switches {
+		for _, v := range sw.Vlans {
+			if v.ID < 2 || v.ID > 4094 {
+				t.Errorf("%s: %s has id %d", sw.Hostname, v.Name, v.ID)
+			}
+			found = found || v.Gateway == "172.31.255.1/24"
+		}
+	}
+	if !found {
+		t.Fatal("no uplink segment at the top of 172.16.0.0/12")
+	}
+}

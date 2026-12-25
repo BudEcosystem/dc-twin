@@ -33,15 +33,15 @@ func (b *bmc) modelGPUs() []*model.Component {
 		if b.generated() {
 			return
 		}
-		coll, ok := b.tree.get(b.systemPath() + "/Processors")
-		if !ok {
+		if _, ok := b.tree.get(b.systemPath() + "/Processors"); !ok {
 			return
 		}
-		ms, _ := coll["Members"].([]any)
-		for _, m := range ms {
-			ref, _ := m.(map[string]any)
-			id, _ := ref["@odata.id"].(string)
-			if doc, ok := b.tree.get(id); ok && doc["ProcessorType"] == "GPU" {
+		// under any system: a DGX's or a GB tray's capture lists its GPUs under HGX_Baseboard_0
+		for p := range b.tree.docs {
+			if ok, _ := matchPath("/redfish/v1/Systems/*/Processors/*", p); !ok {
+				continue
+			}
+			if doc, ok := b.tree.get(p); ok && doc["ProcessorType"] == "GPU" {
 				return
 			}
 		}
@@ -68,6 +68,19 @@ func (b *bmc) gpuByID(id string) *model.Component {
 		}
 	}
 	return nil
+}
+
+// gpuOfReset is the model GPU whose Processor.Reset action path is, nil for any other path.
+func (b *bmc) gpuOfReset(path string) *model.Component {
+	res, ok := strings.CutSuffix(path, "/Actions/Processor.Reset")
+	if !ok {
+		return nil
+	}
+	id, ok := strings.CutPrefix(res, b.systemPath()+"/Processors/")
+	if !ok {
+		return nil
+	}
+	return b.gpuByID(id)
 }
 
 // gpuReadings are a GPU's temperature and power, ok false while it has none (host off, GPU

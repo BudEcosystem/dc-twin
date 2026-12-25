@@ -24,6 +24,10 @@ import (
 
 const nvramFile = "bmc-nvram.json"
 
+// logIDBlock is how many log entry ids a save reserves, so that not every entry is a write; a
+// restart skips what is left of the block.
+const logIDBlock = 64
+
 type nvramRecord struct {
 	Serial    string          `json:"serial"`
 	BMCMAC    string          `json:"bmcMAC"`
@@ -33,6 +37,15 @@ type nvramRecord struct {
 	// Patches are the settings a stack PATCHed on the BMC's resources (its manager's OEM
 	// attributes, KCS privilege, host interface, BIOS settings, boot override), by resource
 	Patches map[string]map[string]any `json:"patches,omitempty"`
+	// Boot, SecureBoot and the BIOS attributes, applied and staged; absent from a record written
+	// before they were kept, which leaves the factory's (D101)
+	Boot        *model.BootState `json:"boot,omitempty"`
+	SecureBoot  *bool            `json:"secureBoot,omitempty"`
+	Bios        map[string]any   `json:"bios,omitempty"`
+	BiosPending map[string]any   `json:"biosPending,omitempty"`
+	// LogSeq is a log entry id no entry has passed (DeviceState.LogKept): the next run numbers
+	// its entries after it (D110)
+	LogSeq int `json:"logSeq,omitempty"`
 }
 
 var nvramSrc = schema.EventSource{Class: "twin", Principal: "nvram"}
@@ -79,6 +92,24 @@ func (e *Engine) KeepNVRAM(dir string) ([]string, error) {
 		for res, props := range rec.Patches {
 			d.State.Patches[res] = props
 		}
+		if rec.Boot != nil {
+			d.State.Boot = *rec.Boot
+		}
+		if rec.SecureBoot != nil {
+			d.State.SecureBoot = *rec.SecureBoot
+		}
+		if rec.Bios != nil {
+			d.State.Bios = rec.Bios
+		}
+		if rec.BiosPending != nil {
+			d.State.BiosPending = rec.BiosPending
+		}
+		// entries logged since the start are numbered after the previous run's too
+		for i := range d.State.Log {
+			d.State.Log[i].ID += rec.LogSeq
+		}
+		d.State.LogSeq += rec.LogSeq
+		d.State.LogKept = rec.LogSeq
 		restored = append(restored, p)
 		e.stateEvent(p, "nvram", nil, "restored", nvramSrc, 0, "")
 	}
@@ -108,8 +139,12 @@ func (e *Engine) saveNVRAMLocked() error {
 				prot[k] = v
 			}
 		}
+		if d.State.LogSeq > d.State.LogKept {
+			d.State.LogKept = d.State.LogSeq + logIDBlock
+		}
+		boot, secureBoot := d.State.Boot, d.State.SecureBoot
 		out[d.Path] = nvramRecord{Serial: d.Identity.Serial, BMCMAC: d.Identity.BMCMAC, Accounts: accts, Lockdown: d.State.Lockdown, Protocols: prot,
-			Patches: d.State.Patches}
+			Patches: d.State.Patches, Boot: &boot, SecureBoot: &secureBoot, Bios: d.State.Bios, BiosPending: d.State.BiosPending, LogSeq: d.State.LogKept}
 	}
 	b, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {

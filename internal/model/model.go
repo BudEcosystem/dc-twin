@@ -421,6 +421,7 @@ type DeviceState struct {
 	Firmware    map[string]*FirmwareState
 	Log         []LogEntry
 	LogSeq      int // the last log entry id given; ids never repeat, across a clear too
+	LogKept     int // the id the BMC's NVRAM record reserves up to, which LogSeq may reach before it is saved again
 	Tasks       []Task
 	Subscribers []Subscription
 	// Patches is the PATCH store of a protocol projection, kept in the model so it is owned

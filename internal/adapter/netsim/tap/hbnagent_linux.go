@@ -38,8 +38,8 @@ type hbnAgent struct {
 	mu   sync.Mutex
 	lns  []io.Closer
 	dial func(ctx context.Context, network, addr string) (net.Conn, error)
-	// stop ends the agent's metadata loop (D87)
-	stop chan struct{}
+	// stop ends the agent's metadata loop (D87); done is closed when it has returned
+	stop, done chan struct{}
 }
 
 func (h *hbnAgent) close() {
@@ -138,9 +138,12 @@ func (s *Substrate) StartHBNAgent(path string, a netsim.HBNAgent) error {
 		s.agents = map[string]*hbnAgent{}
 	}
 	s.agents[path] = h
-	h.stop = make(chan struct{})
+	h.stop, h.done = make(chan struct{}), make(chan struct{})
 	s.wg.Add(1)
-	go s.metadataLoop(s.ctx, path, sw.ns, h.stop)
+	go func(stop <-chan struct{}, done chan<- struct{}) {
+		defer close(done)
+		s.metadataLoop(s.ctx, path, sw.ns, stop)
+	}(h.stop, h.done)
 	s.mu.Unlock()
 	s.log.Info("tap: NICo's DPU agent runs in the emulated HBN (D71)", "dpu", path, "api", a.APIURL)
 	return nil
@@ -155,6 +158,7 @@ func (s *Substrate) StopHBNAgent(path string) {
 	s.mu.Unlock()
 	if h != nil {
 		h.close()
+		<-h.done // a pass under way would put back what removeMetadata takes away
 	}
 	if sw != nil {
 		_, _, _ = s.docker.Exec(s.ctx, sw.c.ID, "sh", "-c", "rm -f "+hbnSupervisor+"; supervisorctl -c /etc/supervisor/supervisord.conf update")

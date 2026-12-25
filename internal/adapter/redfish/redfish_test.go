@@ -1088,3 +1088,63 @@ func TestSupermicroLogsPowerInLog1(t *testing.T) {
 		t.Fatalf("clearing the manager's log changed the system's: %d entries, was %d", n, len(got))
 	}
 }
+
+// A capture that lists its GPUs, under whichever system, keeps them: the twin adds none of its
+// own, and a reset the captured GPU advertises is accepted, as before D109.
+func TestCapturedGPUsAreNotServedTwice(t *testing.T) {
+	reg, err := compile.Registry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ estate, device, profile, gpu string }{
+		{"dgx-nico-ready.yaml", "", "nvidia/dgx-h100", "GPU_SXM_1"},
+		{"lab-model.yaml", "site-1/hall-a/a01/compute-tray-07", "", "GPU_0"},
+	} {
+		est, _, err := compile.LoadEstate("../../../examples/estates/" + c.estate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		est.Spec.Stacks, est.Spec.Fidelity = nil, schema.FidelitySpec{Default: "model"}
+		tw, err := twin.UpEstate(est, "", reg, twin.Options{StateDir: t.TempDir(), Adapters: []string{"redfish"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tw.Down)
+		a := tw.Adapter("redfish").(*rfa.Adapter)
+		var d *model.Device
+		for _, x := range tw.Engine.M.Devices {
+			if x.Path == c.device || (c.profile != "" && x.ProfileName == c.profile) {
+				d = x
+			}
+		}
+		if d == nil {
+			t.Fatalf("%s: no device", c.estate)
+		}
+		var systems, chassis struct{ Members []map[string]string }
+		getJSON(t, a, d, "/redfish/v1/Systems", &systems)
+		for _, s := range systems.Members {
+			if strings.HasSuffix(s["@odata.id"], "/HGX_Baseboard_0") {
+				continue
+			}
+			var procs struct{ Members []map[string]string }
+			getJSON(t, a, d, s["@odata.id"]+"/Processors", &procs)
+			for _, m := range procs.Members {
+				if strings.Contains(m["@odata.id"], "/GPU_") {
+					t.Errorf("%s: the twin added %s beside the captured GPUs", d.ProfileName, m["@odata.id"])
+				}
+			}
+		}
+		getJSON(t, a, d, "/redfish/v1/Chassis", &chassis)
+		seen := map[string]bool{}
+		for _, m := range chassis.Members {
+			if seen[m["@odata.id"]] {
+				t.Errorf("%s: Chassis lists %s twice", d.ProfileName, m["@odata.id"])
+			}
+			seen[m["@odata.id"]] = true
+		}
+		gpu := "/redfish/v1/Systems/HGX_Baseboard_0/Processors/" + c.gpu
+		if st, _, _ := send(t, a, d, "POST", gpu+"/Actions/Processor.Reset", `{"ResetType":"ForceRestart"}`); st != 204 {
+			t.Errorf("%s: Processor.Reset on %s: %d, want 204", d.ProfileName, gpu, st)
+		}
+	}
+}
