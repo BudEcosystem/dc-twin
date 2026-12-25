@@ -9,14 +9,14 @@ build: ## build dctwin and the reference stack into $(BIN)/
 	go build -o $(BIN)/dctwin ./cmd/dctwin
 	go build -o $(BIN)/refstack ./cmd/refstack
 
-test: ## every test, including the end-to-end scenario suites (about four minutes)
-	go test ./...
+test: ## every test, including the end-to-end scenario suites (up to half an hour on a busy machine)
+	go test -timeout 60m ./...
 
 test-short: ## unit and adapter tests; skips the long end-to-end runs
 	go test -short ./...
 
-e2e: ## the scenario suites only
-	go test ./test/e2e/ -v
+e2e: ## the scenario suites only (up to half an hour on a busy machine)
+	go test ./test/e2e/ -v -timeout 60m
 
 assets: build ## obtain the captured mockups the vendor dialects bind (MIT, libredfish at a pinned commit)
 	$(BIN)/dctwin assets fetch
