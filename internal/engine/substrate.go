@@ -123,6 +123,7 @@ func (e *Engine) Observe(o Observation) error {
 		d.State.Power, d.State.PowerSince = o.To, e.now
 		c := e.commit(schema.Event{Kind: "state", Source: src, Path: d.Path, State: &schema.EventState{Field: "power", From: from, To: o.To},
 			Cause: o.Cause, Message: o.Message, Data: o.Data})
+		e.powerLog(d, o.To, c)
 		if o.To == model.On {
 			reset, _ := o.Data["reset"].(bool)
 			e.poweredOn(d, c, reset)
@@ -138,6 +139,7 @@ func (e *Engine) Observe(o Observation) error {
 		if d.State.Power != model.On {
 			return nil
 		}
+		e.powerLog(d, "reset", c)
 		e.applyPendingOnBoot(d, c)
 		e.fireTrigger(d, "device.reset", c)
 		e.setBootLocked(d, "firmware", src, c, "")

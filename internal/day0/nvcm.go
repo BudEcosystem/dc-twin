@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -70,11 +71,21 @@ func NVCMMgmtAddrs(d Design) map[string]string {
 		rack := path.Dir(s.Path)
 		byRack[rack] = append(byRack[rack], s)
 	}
+	// each switch on the management network it leases on (D97: the one that lists it, else its
+	// rack's), numbered within that network
+	byPfx := map[netip.Prefix][]Switch{}
 	for rack, sws := range byRack {
-		pfx := nvcmRackPrefix(d.Mgmt, rack, sws[0].Rack)
-		if !pfx.IsValid() {
-			continue
+		for _, s := range sws {
+			pfx := nvcmSwitchPrefix(d.Mgmt, s.Hostname)
+			if !pfx.IsValid() {
+				pfx = nvcmRackPrefix(d.Mgmt, rack, s.Rack)
+			}
+			if pfx.IsValid() {
+				byPfx[pfx] = append(byPfx[pfx], s)
+			}
 		}
+	}
+	for pfx, sws := range byPfx {
 		sort.Slice(sws, func(i, j int) bool { return sws[i].Path < sws[j].Path })
 		for i, s := range sws {
 			a := pfx.Masked().Addr()
@@ -87,6 +98,18 @@ func NVCMMgmtAddrs(d Design) map[string]string {
 		}
 	}
 	return out
+}
+
+// nvcmSwitchPrefix is the management network that names the switch among those leasing on it.
+func nvcmSwitchPrefix(nets []MgmtNet, hostname string) netip.Prefix {
+	for _, m := range nets {
+		if slices.Contains(m.Switches, hostname) {
+			if p, err := netip.ParsePrefix(m.Prefix); err == nil {
+				return p
+			}
+		}
+	}
+	return netip.Prefix{}
 }
 
 // nvcmRackPrefix is a rack's management network: the one whose rack is the rack's path, else the

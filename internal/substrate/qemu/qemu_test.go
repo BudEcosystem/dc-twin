@@ -129,3 +129,12 @@ func TestZeroBackingKeepsTheSize(t *testing.T) {
 		t.Fatalf("after ZeroBacking: %d bytes, err %v", len(b), err)
 	}
 }
+
+func TestDeviceName(t *testing.T) {
+	if n, ok := deviceName(`name "dctwin-gpu", bus PCI, desc "dc-twin modelled accelerator (identity only)"`); !ok || n != "dctwin-gpu" {
+		t.Errorf("%q %v", n, ok)
+	}
+	if _, ok := deviceName(`Misc devices:`); ok {
+		t.Error("a heading read as a device")
+	}
+}

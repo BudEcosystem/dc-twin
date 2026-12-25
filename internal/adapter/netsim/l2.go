@@ -38,6 +38,24 @@ type L2 interface {
 	Close() error
 }
 
+// PortSharer is a substrate on which a second NIC shares a modelled port with the port's own
+// endpoint, as a BlueField's Arm shares its out-of-band port with its BMC (D52), where a real
+// NOS serves the port (D95): the second NIC's frames leave the switch port as they are, and the
+// frames the switch sends to its MAC, or to a group address, are read from it. The switch relays
+// its DHCP and routes its traffic, as it does the port's own endpoint's.
+type PortSharer interface {
+	// SharePort gives client a share of the port ref's NIC. Only one client shares a port at a
+	// time; closing the share frees it.
+	SharePort(ref string, client net.HardwareAddr) (SharedCable, error)
+}
+
+// SharedCable is a second NIC's share of a port: frames written leave the switch port; Close
+// ends the share.
+type SharedCable interface {
+	Cable
+	Close() error
+}
+
 // SiteDialer is a substrate that reaches the site's own networks from a host on them (an attach
 // with siteGateway): the site gateway dials an address no estate endpoint answers through it.
 type SiteDialer interface {
@@ -75,6 +93,8 @@ type L2Port interface {
 	Address() netip.Prefix
 	// ListenTCP listens on the endpoint at a TCP port, on whatever address it holds.
 	ListenTCP(port uint16) (net.Listener, error)
+	// ListenUDP listens on the endpoint at a UDP port, on whatever address it holds.
+	ListenUDP(port uint16) (net.PacketConn, error)
 }
 
 // L2Gateway is a model switch segment's twin relay presence.
@@ -91,6 +111,11 @@ var ErrClosed = errors.New("netsim: endpoint closed")
 // l2Ports are the endpoint kinds served on a device's own L2 address as well as its loopback
 // port, and the TCP port each answers on there.
 var l2Ports = map[string]uint16{"redfish": 443}
+
+// l2UDPPorts are the UDP endpoint kinds served on a device's own L2 address as well as its
+// loopback port: IPMI over LAN on 623, which a site's own ipmitool (NICo's ssh-console's SOL)
+// sends to the BMC's address.
+var l2UDPPorts = map[string]uint16{"ipmi": 623}
 
 // multiListener accepts from several listeners: a device endpoint's loopback port (the site
 // gateway's route to it) and its own address on the L2 substrate. Addr is the first one's.

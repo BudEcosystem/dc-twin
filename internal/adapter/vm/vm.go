@@ -137,6 +137,7 @@ type machine struct {
 	path   string
 	slug   string
 	os     string
+	sized  bool // its fidelity override sizes it (D85)
 	plan   plan
 	inst   *qemu.Installation
 	guest  *GuestImage
@@ -158,6 +159,8 @@ type machine struct {
 	bootFloor int64         // console offset below which lines say nothing about this boot
 	tpm       *exec.Cmd
 	lastArgs  string
+	gpu       gpuStatus // the GPUs the last power-on presented (gpu.go)
+	hcas      int       // the InfiniBand HCA functions the last power-on presented (hca.go)
 	starts    int
 	nvram     *qemu.NVRAM
 	cpus, mem int
@@ -287,20 +290,34 @@ func (a *Adapter) plan(d *model.Device) (*machine, error) {
 		}
 		m.guest, m.initrd = &g, initrd
 	}
-	m.cpus, m.mem = int(p.vcpu), int(p.ramGB*1024)
-	if a.opts.CPUs > 0 {
-		m.cpus = a.opts.CPUs
-	}
-	if a.opts.MemoryMB > 0 {
-		m.mem = a.opts.MemoryMB
-	}
-	if m.cpus <= 0 {
-		m.cpus = 1
-	}
-	if m.mem <= 0 {
-		m.mem = 1024
-	}
+	m.cpus, m.mem, m.sized = guestSize(p, a.opts, d)
 	return m, nil
+}
+
+// guestSize is a vm host's vCPUs and memory: its fidelity override's (D85), else
+// spec.adapters.vm's, else its profile's fidelity.vm.cost; sized reports that the override set
+// either.
+func guestSize(p plan, opts schema.VMOptions, d *model.Device) (cpus, memMB int, sized bool) {
+	cpus, memMB = int(p.vcpu), int(p.ramGB*1024)
+	if opts.CPUs > 0 {
+		cpus = opts.CPUs
+	}
+	if opts.MemoryMB > 0 {
+		memMB = opts.MemoryMB
+	}
+	if d.VMCPUs > 0 {
+		cpus, sized = d.VMCPUs, true
+	}
+	if d.VMMemoryMB > 0 {
+		memMB, sized = d.VMMemoryMB, true
+	}
+	if cpus <= 0 {
+		cpus = 1
+	}
+	if memMB <= 0 {
+		memMB = 1024
+	}
+	return cpus, memMB, sized
 }
 
 // runDir is a directory for a machine's sockets short enough for a unix socket path.
@@ -347,6 +364,10 @@ func (m *machine) work() {
 			if err := m.handle(r); err != nil {
 				m.a.rt.Engine.Commit(schema.Event{Kind: "twin", Severity: "incident", Source: schema.EventSource{Class: "twin", Principal: "vm"},
 					Path: m.path, Cause: r.cause, Message: fmt.Sprintf("%s: %s: %v", m.path, r.canonical, err)})
+				if r.canonical != "power.off.force" && r.canonical != "power.off.graceful" && m.running() == nil {
+					// a start that did not happen is the BMC's to report, as a real one does
+					m.a.rt.Engine.PowerOnFailed(m.path, r.cause)
+				}
 			}
 		}
 	}
@@ -477,6 +498,11 @@ func (m *machine) config() qemu.Config {
 	if m.dpuEmu {
 		c.Extra = append(c.Extra, emulationArgs()...)
 	}
+	// the host's GPUs (gpu.go, D92), last: a -device without bus= after an expander bridge would
+	// land on the bridge's bus
+	// and its InfiniBand channel adapters (hca.go, D106), behind the GPUs' bridges, so after them
+	c.Extra = append(c.Extra, m.gpuConfig()...)
+	c.Extra = append(c.Extra, m.hcaConfig()...)
 	// each NIC's cable is the twin's switch port for it (D48)
 	for _, n := range m.nics {
 		c.NICs = append(c.NICs, qemu.NIC{MAC: n.port.MAC, Netdev: n.netdev()})
@@ -931,7 +957,10 @@ func (a *Adapter) Report() adapter.Report {
 	for _, mi := range a.Machines() {
 		m := a.machines[mi.Path]
 		size := fmt.Sprintf("%d vCPU, %d MB", mi.CPUs, mi.MemoryMB)
-		if a.opts.CPUs > 0 || a.opts.MemoryMB > 0 {
+		switch {
+		case m.sized:
+			size += fmt.Sprintf(" (sized by its fidelity override; the profile asks %g vCPU, %g GB)", m.plan.vcpu, m.plan.ramGB)
+		case a.opts.CPUs > 0 || a.opts.MemoryMB > 0:
 			size += fmt.Sprintf(" (scaled by spec.adapters.vm; the profile asks %g vCPU, %g GB)", m.plan.vcpu, m.plan.ramGB)
 		}
 		boot := "boots from its firmware's boot order"
@@ -973,7 +1002,7 @@ func (a *Adapter) Report() adapter.Report {
 	r.IsNot = []string{
 		"vm NICs are QEMU stream netdevs to the twin's switch port for each (D48), not TAPs on a bridge: the guest's DHCP enters its segment's twin relay at its port, and the segment gateway is a userspace router that terminates the guest's TCP and opens its own connection to the service (a service sees this host's loopback address, not the guest's lease); only stack services named by the stack's siteServices output and estate endpoints at their site addresses are reachable; the guest's unicast DHCP renewals are relayed like its broadcasts; the segment has no other host on it; IPv6, multicast and ICMP other than echo to the gateway are dropped.",
 		"Redfish and IPMI are still the model's BMC: power, boot stage and the firmware's boot options are observed from QEMU and its NVRAM, and a boot order set through Redfish is written to NVRAM before the next start (a restart with one pending is a cold start); boot overrides (BootSourceOverride), BIOS settings and Secure Boot set through Redfish are recorded in the model and not written to the guest's firmware.",
-		"os: twin boots the twin's pinned Alpine Linux image through the firmware's QEMU kernel loader (fw_cfg), not over PXE; no in-host agent or accelerator shim (Mokka) runs, and accelerators and InfiniBand ports are absent from the guest's PCI tree.",
+		"os: twin boots the twin's pinned Alpine Linux image through the firmware's QEMU kernel loader (fw_cfg), not over PXE; no in-host agent or accelerator shim (Mokka) runs, and InfiniBand ports are absent from the guest's PCI tree (its GPUs are present: D92).",
 		"os: stack hosts boot from their firmware's boot order: a network boot is the firmware's own PXE or HTTP boot through the twin's segment, to whatever the stack serves; Redfish boot overrides are not applied to the firmware (above).",
 		"The serial console is a stand-in for Serial over LAN: the guest's serial port logged to a file and served by the control API; IPMI SOL is not served.",
 		"SMBIOS type 0 carries the profile's manufacturer and the model's uefi firmware version, but the firmware that runs is QEMU's edk2 build; the type 1 version string is QEMU's machine type (virt-<version>), which a guest can read.",
@@ -987,6 +1016,12 @@ func (a *Adapter) Report() adapter.Report {
 	dl, dn := a.driveReport()
 	r.Lines = append(r.Lines, dl...)
 	r.IsNot = append(r.IsNot, dn...)
+	gl, gn := a.gpuReport()
+	r.Lines = append(r.Lines, gl...)
+	r.IsNot = append(r.IsNot, gn...)
+	hl, hn := a.hcaReport()
+	r.Lines = append(r.Lines, hl...)
+	r.IsNot = append(r.IsNot, hn...)
 	sort.Strings(r.TCG)
 	return r
 }

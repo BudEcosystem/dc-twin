@@ -682,7 +682,12 @@ func (a *Adapter) update(ctx context.Context, n *node, doc *sotDoc, comps []stri
 		}
 	}
 	j.done = func(j *job) error {
-		b, _ := json.Marshal(map[string]any{"node": n.dev.Path, "staged": staged, "note": "staged; applied as each component's applyOn says (reset or AC cycle)"})
+		// RMS owns activation: a job is Completed once what it flashed runs, and NICo resets
+		// nothing after it (preingestion-manager's rack_firmware marks the tray done on
+		// Completed), so the staged images are activated here rather than left for a reset
+		// nobody sends
+		activated := a.rt.Engine.ActivateFirmware(n.dev.Path, 0)
+		b, _ := json.Marshal(map[string]any{"node": n.dev.Path, "staged": staged, "activated": activated})
 		j.result = string(b)
 		return nil
 	}

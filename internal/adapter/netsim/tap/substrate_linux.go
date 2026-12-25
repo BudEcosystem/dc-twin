@@ -33,6 +33,8 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/link/ethernet"
 	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
 	"gvisor.dev/gvisor/pkg/tcpip/link/tun"
 	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
@@ -91,6 +93,10 @@ type Substrate struct {
 	docker      *nos.Docker
 	volumes     []string // the switches' shared volumes, removed after their containers
 	attached    []string
+	// egress is the fabric's internet egress (egress_linux.go, D91), and egressNS the namespace
+	// the twin made for it (removed when it stops), if it made one
+	egress   *egress
+	egressNS string
 	// the site gateway's way onto the site's networks (an attach with siteGateway): the host's
 	// namespace, and the prefixes it reaches through its port. siteMu, not mu, guards them: a
 	// dial holds it as long as it is in the namespace, which Close must not close under it
@@ -140,6 +146,9 @@ type nic struct {
 	mu   sync.Mutex
 	addr netip.Prefix
 	gw   netip.Addr
+
+	// dm is the NIC's own reading of its TAP when a second MAC may share it (demux.go)
+	dm *demux
 }
 
 // hostPort is a vm host's data port on a real NOS (D57): a TAP whose device is the switch's port,
@@ -451,7 +460,10 @@ func (s *Substrate) addEndpoint(ep *EndpointPlan) error {
 	if ep.Peer != nil && ep.Peer.MAC != "" {
 		devMAC, _ = net.ParseMAC(ep.Peer.MAC)
 	}
-	n, err := s.addNIC(ep.TapIf, ep.MAC, devMAC)
+	// a BlueField's BMC port on a real NOS is shared with the DPU's Arm (D52, D95): its NIC
+	// reads the TAP itself, so it can hand the Arm's frames to the stand-in that runs it
+	shared := ep.Switch != nil && ep.Dev != nil && ep.Dev.BaseClass == "dpu"
+	n, err := s.addNICOpts(ep.TapIf, ep.MAC, devMAC, shared)
 	if err != nil {
 		return err
 	}
@@ -564,6 +576,12 @@ func (s *Substrate) addHostPort(hp *HostPortPlan) error {
 // file descriptor a NIC of the userspace stack with the endpoint's MAC, with a packet endpoint
 // for raw frames.
 func (s *Substrate) addNIC(ifname string, mac, devMAC net.HardwareAddr) (*nic, error) {
+	return s.addNICOpts(ifname, mac, devMAC, false)
+}
+
+// addNICOpts is addNIC; with demux, the NIC reads and writes the TAP itself (demux.go) instead
+// of gVisor's fdbased link, so a second MAC can share the port (SharePort).
+func (s *Substrate) addNICOpts(ifname string, mac, devMAC net.HardwareAddr, demux bool) (*nic, error) {
 	fd := -1
 	if err := inNS(s.ns, func() error {
 		var err error
@@ -588,17 +606,25 @@ func (s *Substrate) addNIC(ifname string, mac, devMAC net.HardwareAddr) (*nic, e
 			return nil, err
 		}
 	}
-	link, err := fdbased.New(&fdbased.Options{FDs: []int{fd}, MTU: 1500, EthernetHeader: true, Address: tcpip.LinkAddress(mac),
-		RXChecksumOffload: true, ProcessorsPerChannel: 1,
-		ClosedFunc: func(terr tcpip.Error) {
-			if !s.closed.Load() {
-				s.log.Error("tap: a NIC stopped reading its TAP", "tap", ifname, "err", terr)
-				s.eng.Incident("tap", fmt.Sprintf("the NIC on TAP %s stopped reading it: %v", ifname, terr))
-			}
-		}})
-	if err != nil {
-		unix.Close(fd)
-		return nil, err
+	var link stack.LinkEndpoint
+	var dlink *channel.Endpoint
+	if demux {
+		dlink = channel.New(512, 1500, tcpip.LinkAddress(mac))
+		link = ethernet.New(dlink)
+	} else {
+		fl, err := fdbased.New(&fdbased.Options{FDs: []int{fd}, MTU: 1500, EthernetHeader: true, Address: tcpip.LinkAddress(mac),
+			RXChecksumOffload: true, ProcessorsPerChannel: 1,
+			ClosedFunc: func(terr tcpip.Error) {
+				if !s.closed.Load() {
+					s.log.Error("tap: a NIC stopped reading its TAP", "tap", ifname, "err", terr)
+					s.eng.Incident("tap", fmt.Sprintf("the NIC on TAP %s stopped reading it: %v", ifname, terr))
+				}
+			}})
+		if err != nil {
+			unix.Close(fd)
+			return nil, err
+		}
+		link = fl
 	}
 	s.mu.Lock()
 	id := s.nextNIC
@@ -609,6 +635,9 @@ func (s *Substrate) addNIC(ifname string, mac, devMAC net.HardwareAddr) (*nic, e
 		return nil, fmt.Errorf("NIC %s: %s", ifname, terr)
 	}
 	n := &nic{s: s, id: id, ifname: ifname, mac: mac, fd: fd, done: make(chan struct{}), carrier: 1}
+	if demux {
+		n.startDemux(dlink)
+	}
 	pe, terr := s.st.NewPacketEndpoint(false, 0, &n.wq)
 	if terr != nil {
 		n.close()
@@ -631,14 +660,18 @@ func (s *Substrate) addNIC(ifname string, mac, devMAC net.HardwareAddr) (*nic, e
 // flooding an unknown destination) is dropped in the kernel (TUNSETTXFILTER, TUN_FLT_ALLMULTI).
 // Besides being what a NIC does, it is load-bearing: gVisor's readv dispatcher, which a TAP's
 // descriptor gets, stops reading for good on the first frame not addressed to it.
-func macFilter(fd int, mac net.HardwareAddr) error {
-	if len(mac) != 6 {
-		return fmt.Errorf("MAC %s is not 48 bits", mac)
+//
+// A shared port's NIC (demux.go) passes its sharing client's MAC as well.
+func macFilter(fd int, macs ...net.HardwareAddr) error {
+	f := make([]byte, 4+6*len(macs)) // struct tun_filter: u16 flags, u16 count, then count addresses
+	for i, mac := range macs {
+		if len(mac) != 6 {
+			return fmt.Errorf("MAC %s is not 48 bits", mac)
+		}
+		copy(f[4+6*i:], mac)
 	}
-	var f [10]byte                           // struct tun_filter: u16 flags, u16 count, then count addresses
 	binary.NativeEndian.PutUint16(f[0:2], 1) // TUN_FLT_ALLMULTI
-	binary.NativeEndian.PutUint16(f[2:4], 1)
-	copy(f[4:], mac)
+	binary.NativeEndian.PutUint16(f[2:4], uint16(len(macs)))
 	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.TUNSETTXFILTER, uintptr(unsafe.Pointer(&f[0]))); errno != 0 {
 		return fmt.Errorf("MAC filter: %w", errno)
 	}
@@ -723,7 +756,9 @@ func (n *nic) close() {
 		e.Close()
 	}
 	_ = n.s.st.RemoveNIC(n.id)
-	if n.fd >= 0 {
+	if n.dm != nil {
+		n.dm.close()
+	} else if n.fd >= 0 {
 		unix.Close(n.fd)
 	}
 }
@@ -789,6 +824,26 @@ func (n *nic) ListenTCP(port uint16) (net.Listener, error) {
 		return nil, errors.New(terr.String())
 	}
 	return gonet.NewTCPListener(n.s.st, &wq, e), nil
+}
+
+// ListenUDP opens a UDP port on the endpoint's NIC (SO_BINDTODEVICE), on whatever address it
+// holds: a BMC's IPMI on 623 (D105).
+func (n *nic) ListenUDP(port uint16) (net.PacketConn, error) {
+	var wq waiter.Queue
+	e, terr := n.s.st.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if terr != nil {
+		return nil, errors.New(terr.String())
+	}
+	e.SocketOptions().SetReuseAddress(true)
+	if terr := e.SocketOptions().SetBindToDevice(int32(n.id)); terr != nil {
+		e.Close()
+		return nil, errors.New(terr.String())
+	}
+	if terr := e.Bind(tcpip.FullAddress{NIC: n.id, Port: port}); terr != nil {
+		e.Close()
+		return nil, fmt.Errorf("bind udp :%d on %s: %s", port, n.ifname, terr)
+	}
+	return gonet.NewUDPConn(&wq, e), nil
 }
 
 // ---------------------------------------------------------------- netsim.L2
@@ -1135,6 +1190,13 @@ func (s *Substrate) waitSidecars(deadline time.Time) error {
 	return nil
 }
 
+// nvueApplyTries and nvueApplyRetryWait bound startNVUE's attempts at a switch's first
+// configuration.
+const (
+	nvueApplyTries     = 3
+	nvueApplyRetryWait = 5 * time.Second
+)
+
 // startNVUE configures a switch whose NOS is configured through NVUE (D56): its NVUE applies the
 // startup configuration from the model (the switch's ifreload and frr-reload.py doing the work
 // in its container), then serves its REST API at the switch's Loopback0, port 8765, from a socket
@@ -1218,18 +1280,38 @@ func (s *Substrate) startNVUE(sw *nosSwitch) error {
 	})
 	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Minute)
 	defer cancel()
+	// retried: an FRR daemon can die as the switch boots (bfdd on a01-leaf-a01-1, T27), and
+	// frr-reload then fails on its vty; FRR starts again and the configuration is applied again,
+	// rather than the switch never coming up (and a factory switch never running its ZTP)
+	retry := func(what string, apply func(context.Context) error) error {
+		var err error
+		for try := 1; try <= nvueApplyTries; try++ {
+			if err = apply(ctx); err == nil || try == nvueApplyTries {
+				break
+			}
+			s.log.Warn("tap: NVUE could not apply; FRR restarts and it tries again", "switch", sw.plan.Device.Path,
+				"configuration", what, "try", try, "err", err)
+			_, _, _ = s.docker.Exec(ctx, id, "sh", "-c", "/usr/lib/frr/frrinit.sh restart >/dev/null 2>&1 || true")
+			select {
+			case <-ctx.Done():
+				return err
+			case <-time.After(nvueApplyRetryWait):
+			}
+		}
+		return err
+	}
 	if sw.plan.Config.Factory != nil {
 		sw.nvue.SetLocalToken(sw.plan.nvueToken)
 		// a factory switch: its NOS's factory configuration, and NVUE at every address of the
 		// switch's (its management lease in VRF mgmt, whatever the day-0 tool gives it) with
 		// Cumulus's factory credentials
-		if err := sw.nvue.ApplyFactory(ctx); err != nil {
+		if err := retry("factory", sw.nvue.ApplyFactory); err != nil {
 			return fmt.Errorf("switch %s: NVUE: %w", sw.plan.Device.Path, err)
 		}
 		s.log.Info("tap: NVUE applied the factory configuration", "switch", sw.plan.Device.Path)
 		return s.serveNVUE(sw, netip.IPv4Unspecified(), nvue.FactoryHostname)
 	}
-	if err := sw.nvue.ApplyStartup(ctx); err != nil {
+	if err := retry("startup", sw.nvue.ApplyStartup); err != nil {
 		return fmt.Errorf("switch %s: NVUE: %w", sw.plan.Device.Path, err)
 	}
 	s.log.Info("tap: NVUE applied the startup configuration", "switch", sw.plan.Device.Path)
@@ -1595,8 +1677,19 @@ func (s *Substrate) attach(at *AttachPlan) error {
 		if err != nil {
 			return fmt.Errorf("the network namespace of %s: %w", at.Container, err)
 		}
-	} else if target, err = netns.GetFromName(at.Netns); err != nil {
-		return fmt.Errorf("network namespace %s: %w", at.Netns, err)
+	} else {
+		if at.Egress {
+			created, err := ensureNetns(at.Netns)
+			if err != nil {
+				return err
+			}
+			if created {
+				s.egressNS = at.Netns
+			}
+		}
+		if target, err = netns.GetFromName(at.Netns); err != nil {
+			return fmt.Errorf("network namespace %s: %w", at.Netns, err)
+		}
 	}
 	defer target.Close()
 	if err := s.nl(func(h *netlink.Handle) error {
@@ -1656,6 +1749,18 @@ func (s *Substrate) attach(at *AttachPlan) error {
 		s.siteNS, s.siteHost = h, name
 		s.siteNets = append([]netip.Prefix{at.Address.Masked()}, at.Routes...)
 		s.siteMu.Unlock()
+	}
+	if at.Egress {
+		e, err := startEgress(s.ctx, "/var/run/netns/"+at.Netns, target, at.EgressFrom)
+		if err != nil {
+			return fmt.Errorf("the fabric's egress in %s: %w", name, err)
+		}
+		s.egress = e
+		from := at.EgressFrom
+		if from == "" {
+			from = "the twin's own namespace"
+		}
+		name += fmt.Sprintf(", the fabric's internet egress: NAT out of %s through slirp4netns from %s", EgressIf, from)
 	}
 	s.attached = append(s.attached, fmt.Sprintf("%s (%s, %s) at %s:%s", name, at.Interface, at.Address, at.Switch.Config.Hostname, at.Port))
 	return nil
@@ -2204,7 +2309,7 @@ func (s *Substrate) Report() netsim.L2Report {
 		r.Lines = append(r.Lines, s.obs.summary()...)
 	}
 	r.IsNot = append(r.IsNot,
-		"Only BMC management ports have a link layer: IPMI, SNMP and the other UDP endpoints, the boot walker's host ports and every service the site gateway routes to still answer on loopback ports.",
+		"Only BMC management ports have a link layer, where a BMC answers Redfish on 443 and IPMI on 623 (D105); SNMP and the other UDP endpoints, the boot walker's host ports and every service the site gateway routes to still answer on loopback ports.",
 		"Endpoints send no LLDP, gratuitous ARP or IPv6; a renewing BMC broadcasts its REQUEST (REBINDING-style) instead of unicasting to the server.",
 		"Packets flow; nothing is measured. Each NIC's TAP filters unicast to its own MAC in the kernel (as NIC hardware does), so a port never sees another BMC's flooded unicast.",
 	)
@@ -2262,6 +2367,10 @@ func (s *Substrate) Close() error {
 		s.siteNS = netns.None()
 	}
 	s.siteMu.Unlock()
+	s.egress.close()
+	if s.egressNS != "" {
+		_ = netns.DeleteNamed(s.egressNS)
+	}
 	if s.st != nil {
 		s.st.Close()
 		s.st.Wait()

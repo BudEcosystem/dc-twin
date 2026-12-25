@@ -129,6 +129,9 @@ func (s *Server) action(w http.ResponseWriter, r *http.Request, path []string) {
 		problem(w, http.StatusBadRequest, "Bad Request", "the body is not JSON: "+err.Error())
 		return
 	}
+	if s.imageAction(w, r, path, body) {
+		return
+	}
 	var name string
 	var do func(context.Context) error
 	switch {
@@ -137,7 +140,7 @@ func (s *Server) action(w http.ResponseWriter, r *http.Request, path []string) {
 	case len(path) == 2 && path[0] == "system" && path[1] == "factory-default" && body["@reset"] != nil:
 		name, do = "factory-reset", s.actions.FactoryReset
 	default:
-		problem(w, http.StatusBadRequest, "Bad Request", "the twin's NVUE carries out @reboot on system and @reset on system/factory-default")
+		problem(w, http.StatusBadRequest, "Bad Request", "the twin's NVUE carries out @reboot on system, @reset on system/factory-default, @fetch and @boot-next on system/image and @install on system/image/files/<file>")
 		return
 	}
 	if do == nil {

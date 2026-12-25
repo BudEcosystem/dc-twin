@@ -104,3 +104,21 @@ func TestObservedPowerFollowsTheSubstrate(t *testing.T) {
 		t.Fatalf("a refused request reached the substrate: %v", got)
 	}
 }
+
+// An observed host's power and resets reach its SEL as an owned one's do (Foundry T47).
+func TestObservedPowerIsInTheSEL(t *testing.T) {
+	e := virtualNVL(t)
+	d := e.M.DeviceBy[tray7]
+	if err := e.AttachSubstrate(tray7, "test", &fakeSubstrate{}); err != nil {
+		t.Fatal(err)
+	}
+	n := len(d.State.Log)
+	_ = e.Observe(Observation{Path: tray7, Observer: "test", Field: "power", To: model.On})
+	_ = e.Observe(Observation{Path: tray7, Observer: "test", Field: "reset", To: "host-qmp-system-reset"})
+	_ = e.Observe(Observation{Path: tray7, Observer: "test", Field: "power", To: model.Off})
+	_ = e.Observe(Observation{Path: tray7, Observer: "test", Field: "reset", To: "ignored while off"})
+	want := []string{"OpenBMC.0.1.DCPowerOn", "OpenBMC.0.1.SystemRestart", "OpenBMC.0.1.DCPowerOff"}
+	if got := selSince(d, n); !reflect.DeepEqual(got, want) {
+		t.Fatalf("SEL entries %v, want %v", got, want)
+	}
+}

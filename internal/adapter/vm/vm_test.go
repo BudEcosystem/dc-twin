@@ -14,6 +14,7 @@ import (
 	"github.com/BudEcosystem/dc-twin/internal/adapter/netsim"
 	"github.com/BudEcosystem/dc-twin/internal/compile"
 	"github.com/BudEcosystem/dc-twin/internal/engine"
+	"github.com/BudEcosystem/dc-twin/internal/model"
 	"github.com/BudEcosystem/dc-twin/internal/schema"
 	"github.com/BudEcosystem/dc-twin/internal/substrate/qemu"
 )
@@ -216,5 +217,28 @@ func TestStartSkipsDevicesAnotherSubstrateClaims(t *testing.T) {
 	}
 	if rt.Runs(Name, dpu) || !rt.Runs("bluefield", dpu) {
 		t.Fatal("Runs does not follow the claim")
+	}
+}
+
+// D85: a guest's size is its fidelity override's, else spec.adapters.vm's, else its profile's;
+// each of vCPUs and memory on its own.
+func TestGuestSize(t *testing.T) {
+	p := plan{vcpu: 4, ramGB: 8}
+	for _, c := range []struct {
+		name      string
+		opts      schema.VMOptions
+		dev       model.Device
+		cpus, mem int
+		sized     bool
+	}{
+		{"the profile", schema.VMOptions{}, model.Device{}, 4, 8192, false},
+		{"spec.adapters.vm", schema.VMOptions{MemoryMB: 2048, CPUs: 2}, model.Device{}, 2, 2048, false},
+		{"the override over spec.adapters.vm", schema.VMOptions{MemoryMB: 2048, CPUs: 2}, model.Device{VMMemoryMB: 6144}, 2, 6144, true},
+		{"the override's vCPUs alone", schema.VMOptions{}, model.Device{VMCPUs: 8}, 8, 8192, true},
+	} {
+		cpus, mem, sized := guestSize(p, c.opts, &c.dev)
+		if cpus != c.cpus || mem != c.mem || sized != c.sized {
+			t.Errorf("%s: %d vCPU, %d MB, sized %v; want %d, %d, %v", c.name, cpus, mem, sized, c.cpus, c.mem, c.sized)
+		}
 	}
 }

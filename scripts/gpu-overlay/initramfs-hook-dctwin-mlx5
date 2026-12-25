@@ -1,0 +1,13 @@
+#!/bin/sh
+# dc-twin (D106): the initramfs carries the stand-in mlx5_core in the distribution's place, which
+# initramfs-tools copies with every network driver; else the real driver claims the twin's HCA
+# functions at boot, fails (they have no firmware) and holds them.
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "${1:-}" in prereqs) prereqs; exit 0 ;; esac
+. /usr/share/initramfs-tools/hook-functions
+f=/lib/modules/${version}/updates/dctwin/mlx5_core.ko
+[ -f "$f" ] || exit 0
+rm -f "${DESTDIR}"/lib/modules/"${version}"/kernel/drivers/net/ethernet/mellanox/mlx5/core/mlx5_core.ko*
+copy_file module "$f" "/lib/modules/${version}/updates/dctwin/mlx5_core.ko"
+manual_add_modules ib_core

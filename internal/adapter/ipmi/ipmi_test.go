@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BudEcosystem/dc-twin/internal/engine"
 	"github.com/BudEcosystem/dc-twin/internal/model"
 )
 
@@ -415,5 +416,72 @@ func TestDriveSlotSensorAndSEL(t *testing.T) {
 	st := c.mustCmd(t, netFnChassis, cmdGetChassisStatus)
 	if st[2]&0x04 == 0 {
 		t.Fatalf("chassis status % x: no drive fault", st)
+	}
+}
+
+// IPMI over LAN turned off (D88, a ManagerNetworkProtocol PATCH or a vendor attribute): nothing
+// answers, open sessions end with it, and it answers again once turned on. A BMC whose profile
+// has no IPMI cannot have it turned on.
+func TestIPMITurnedOffAnswersNothing(t *testing.T) {
+	tw, a := lab(t)
+	c := openAdmin(t, tw, a, generic, suites[0])
+	req := engine.Request{Path: generic, Canonical: "bmc.protocol", Source: stackSrc}
+	if err := tw.Engine.SetProtocol(req, "IPMI", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ping(); !errors.Is(err, errTimeout) {
+		t.Fatalf("ping with IPMI off: %v", err)
+	}
+	if view(tw, generic)["protocols"].(map[string]bool)["IPMI"] {
+		t.Error("the device view still has IPMI on")
+	}
+	if err := tw.Engine.SetProtocol(req, "IPMI", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ping(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.cmd(netFnChassis, cmdGetChassisStatus); !errors.Is(err, errTimeout) {
+		t.Fatalf("a session outlived IPMI being turned off: %v", err)
+	}
+	var noIPMI string
+	tw.Engine.Read(func(m *model.Model) {
+		for _, d := range m.Devices {
+			if d.HasBMC() && !d.Profile.Spec.BMC.IPMI && noIPMI == "" {
+				noIPMI = d.Path
+			}
+		}
+	})
+	if noIPMI != "" {
+		if err := tw.Engine.SetProtocol(engine.Request{Path: noIPMI, Canonical: "bmc.protocol", Source: stackSrc}, "IPMI", true); !errors.Is(err, engine.ErrUnsupported) {
+			t.Errorf("IPMI turned on for %s, whose profile has none: %v", noIPMI, err)
+		}
+	}
+}
+
+// A failed power-on is a power unit event in IPMI's SEL: soft power control failure.
+func TestSELPowerOnFailed(t *testing.T) {
+	r := selRecord(1, model.LogEntry{MessageID: "OpenBMC.0.1.SystemPowerOnFailed", Severity: model.Critical})
+	if r[10] != 0x09 || r[13]&0x7F != 0x05 {
+		t.Fatalf("sensor type %#x offset %#x, want power unit 0x09 offset 0x05", r[10], r[13])
+	}
+}
+
+// Power transitions are power unit events and a warm reset a system restart (Foundry T47), as
+// ipmitool sel list shows them on a real BMC.
+func TestSELPowerTransitions(t *testing.T) {
+	for _, c := range []struct {
+		id         string
+		stype, off byte
+		deasserted bool
+	}{
+		{"OpenBMC.0.1.DCPowerOff", 0x09, 0x00, false},
+		{"OpenBMC.0.1.DCPowerOn", 0x09, 0x00, true},
+		{"OpenBMC.0.1.SystemRestart", 0x1D, 0x07, false},
+	} {
+		r := selRecord(1, model.LogEntry{MessageID: c.id, Severity: model.OK})
+		if r[10] != c.stype || r[13]&0x7F != c.off || (r[12]&0x80 != 0) != c.deasserted {
+			t.Errorf("%s: sensor type %#x dir %#x offset %#x", c.id, r[10], r[12], r[13])
+		}
 	}
 }

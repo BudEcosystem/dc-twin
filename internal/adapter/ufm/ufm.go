@@ -6,7 +6,8 @@
 // `crates/ib-fabric` UFM client: the version, the subnet manager configuration, the ports of
 // Computer systems, and partition keys with their GUID membership and QoS, under `/ufmRest` with
 // HTTP Basic credentials and under `/ufmRestV3` with an access token presented as
-// `Authorization: Basic <token>`. The token is minted the way UFM mints one,
+// `Authorization: Basic <token>`. Its logs (the event history and the Event, SM and UFM text logs,
+// logs.go) are filled from the fabric's port changes and partition key changes (D90). The token is minted the way UFM mints one,
 // `POST /ufmRest/app/tokens` with Basic credentials, and the twin also issues one at start so a
 // stack can be configured before it runs.
 //
@@ -150,6 +151,8 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 		a.servers = append(a.servers, s)
 		a.wg.Add(1)
 		go func() { defer a.wg.Done(); s.watchLeases(ctx) }()
+		a.wg.Add(1)
+		go func() { defer a.wg.Done(); s.watchFabric(ctx) }()
 	}
 	if err := a.writeCredentials(); err != nil {
 		rt.Log.Warn("ufm: credentials file not written", "err", err)
@@ -242,7 +245,35 @@ func (a *Adapter) Report() adapter.Report {
 		"Partition keys, their GUID membership and QoS are this adapter's state; they enforce nothing, because InfiniBand has no data path in the twin.",
 		"Switch ports carry the model's per-port GUIDs; on real InfiniBand a switch's ports share its node GUID and differ by port number.",
 		"Ports and systems carry UFM's documented field names with values from the model, or N/A; the secondary fields (capabilities, enabled and supported speeds, tier, mirror) are not checked against a UFM capture.",
-		"Not served: session authentication (/ufmRestV2), client-certificate authentication, telemetry, monitoring, alarms, events, jobs, cable info, high-BER filters, paging and the plugin (fast_api) PKey API.",
+		"The logs (app/logs/history_events, app/logs/Event, SM and UFM, D90) are the twin's: a port's link going up or down as the engine reports it, the SM's coming up with the UFM and every partition key change made here. The events' numbers, names and categories and the SM's message texts are modelled on UFM's and OpenSM's, not a capture's; no other UFM event (thresholds, cable, BER, module) is raised, and with a stack's own SM in ibsim its log is not this one.",
+		"Not served: session authentication (/ufmRestV2), client-certificate authentication, telemetry, monitoring, alarms, events (other than the history above), jobs, cable info, high-BER filters, paging (other than the event history's) and the plugin (fast_api) PKey API.",
 	}
 	return r
+}
+
+// HCALID is the LID of a host channel adapter port (by its port GUID) and the subnet manager's
+// own LID, as the fabric's SM gave them (the stack's SM through ibsim when one runs, else UFM's
+// own table): what the host's emulated HCA reports (D106). ok is false for a GUID on no fabric
+// this adapter manages.
+func (a *Adapter) HCALID(guid string) (lid, smLID int, ok bool) {
+	g := normGUID(guid)
+	a.mu.Lock()
+	servers := append([]*server(nil), a.servers...)
+	a.mu.Unlock()
+	for _, s := range servers {
+		sn := s.snapshot()
+		ip := sn.byGUID[g]
+		if ip == nil || ip.sw {
+			continue
+		}
+		lids := s.lidTable(sn)
+		for _, p := range sn.ports {
+			if p.sys.sm {
+				smLID = lids[lidKey(p)]
+				break
+			}
+		}
+		return lids[lidKey(ip)], smLID, true
+	}
+	return 0, 0, false
 }

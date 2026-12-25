@@ -236,7 +236,7 @@ func (a *Adapter) Report() adapter.Report {
 		"Values are the model's; nothing is measured.",
 		"Per-accelerator temperature is the device's accelerator-max sensor for every accelerator: the model has no per-accelerator thermal sensor.",
 		"Per-accelerator power is a share of the profile's power curve (component maxW at the device's idle fraction and utilisation); utilisation is the device's.",
-		"Fields the model has no source for are not served: memory/HBM temperature, clocks, energy, PCIe, profiling, NVLink and xGMI traffic and error counters, and memory sizes the component's model string does not state.",
+		"Fields the model has no source for are not served: memory/HBM temperature, clocks, energy, PCIe, profiling, xGMI counters, and memory sizes the component's model string does not state. NVLink bandwidth is 0 (no traffic is modelled); its CRC and replay error totals are 0 and its recovery error total is the number of the GPU's NVLink lanes the model holds down.",
 		"The last Xid is the newest Xid among the accelerator's active faults and returns to 0 when the fault clears; DCGM keeps it until the driver reloads.",
 		"No driver or firmware stack is modelled: DCGM_FI_DRIVER_VERSION is absent, and the Gaudi exporter's driver, fit and spi labels are empty.",
 		"ECC volatile counters are served although dcgm-exporter's default counters file comments them out.",

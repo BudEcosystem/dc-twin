@@ -45,6 +45,28 @@ type table struct {
 	gpus       map[uint64]bool
 }
 
+// reservedMcast is the multicast groups the partitions reserve: the sum of their limits. The
+// factory default partition reserves none although it reports the whole domain's limit: NICo
+// sizes its partitions' limits (56) so its 18 fit in the 1024 while the default one exists.
+func (t *table) reservedMcast() uint32 {
+	var n uint32
+	for id, p := range t.Partitions {
+		if id != DefaultPartitionID {
+			n += p.McastLimit
+		}
+	}
+	return n
+}
+
+// freeMcast is the domain's multicast groups no partition reserves (partitions restored from
+// a state written before reservations were kept may reserve more than there are: then none).
+func (t *table) freeMcast() uint32 {
+	if r := t.reservedMcast(); r < multicastGroups {
+		return multicastGroups - r
+	}
+	return 0
+}
+
 // stError is a controller return code (StReturnCode) with a message.
 type stError struct {
 	code string

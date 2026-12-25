@@ -76,10 +76,25 @@ func (b *dpu) prepare() error {
 		return fmt.Errorf("%s has no management port", b.path)
 	}
 	ref := p.Ref
-	// a second DHCP client behind the BMC's port, by the OOB MAC (D52's relay)
-	n, err := newNIC(mac, b.a.portConfig(ref, func() (netsim.PortRelay, error) { return b.a.rt.Net.PlugRelay(ref, mac) }))
-	if err != nil {
-		return err
+	var n *nic
+	if sh := b.a.portSharer(ref); sh != nil {
+		// a real NOS serves the BMC's port (D95): the Arm shares the BMC's NIC there, and the
+		// switch relays its DHCP and routes it, as it does the BMC's
+		c, err := sh.SharePort(ref, mac)
+		if err != nil {
+			return err
+		}
+		if n, err = newSharedNIC(mac, c); err != nil {
+			c.Close()
+			return err
+		}
+	} else {
+		// a second DHCP client behind the BMC's port, by the OOB MAC (D52's relay)
+		var err error
+		n, err = newNIC(mac, b.a.portConfig(ref, func() (netsim.PortRelay, error) { return b.a.rt.Net.PlugRelay(ref, mac) }))
+		if err != nil {
+			return err
+		}
 	}
 	b.nic = n
 	return nil

@@ -14,6 +14,7 @@ spec:
       model: "NVIDIA GB300"   # the NVML name: dcgm-exporter's modelName and GFD's gpu.product derive from it
       memoryGiB: 288
       memoryMiB: 284208   # what NVML reports on a GB300 (Mokka's hardware capture)
+      pci: { deviceID: "0x31c2", subsystemID: "0x21f1" }   # GB110 [GB300], as Mokka's gb300 profile has it (D92)
       serialShare: 2      # a superchip's two GPUs carry one board serial
       maxW: 1400
       ports: [{ name: nvl, kind: scale-up, technology: nvlink, lanes: 18 }]
@@ -88,6 +89,7 @@ spec:
       count: 4
       model: "NVIDIA GB200"
       memoryGiB: 186
+      pci: { deviceID: "0x2941", subsystemID: "0x2046" }   # GB100 [HGX GB200], as Mokka's gb200 profile has it (D92)
       serialShare: 2
       maxW: 1200
       ports: [{ name: nvl, kind: scale-up, technology: nvlink, lanes: 18 }]
@@ -173,8 +175,14 @@ spec:
     - { name: power, quantity: power, unit: W, source: power }
     - { name: leak, quantity: leak, source: tray-leak-detector }
   firmware:
-    - { component: bmc, baseline: "25.06.2", applyOn: reset }
+    - { component: bmc, baseline: "88.0002.1950", applyOn: reset }
     - { component: nvos, baseline: "25.02.2553", applyOn: reset }
+    # the rest of the tray's BMC inventory (the dialect binds the captured levels over these)
+    - { component: bios, baseline: "0ACTV_00.01.022", applyOn: reset }
+    - { component: cpld, baseline: "0.00", applyOn: ac-cycle }
+    - { component: fpga, baseline: "0.1A", applyOn: ac-cycle }
+    - { component: erot, baseline: "01.04.0026.0000_n04", applyOn: reset }
+    - { component: nvswitch, baseline: "35_2014_4652", applyOn: reset }
   behaviours:
     power: { onSeconds: 60, offSeconds: 10, requires: "rack.power.sourcesOn >= rack.power.minSources" }
     bmc: { bootSeconds: 90 }

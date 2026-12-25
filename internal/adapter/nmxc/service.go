@@ -312,16 +312,22 @@ func (c *call) domainStateInfo() (obj, error) {
 	return c.s.d.stateInfo(c.s.d.observe()), nil
 }
 
-// stateInfo is DomainStateInfo's body for a snapshot (also the Subscribe heartbeat). No
-// multicast group is ever allocated (no NVLink traffic is modelled), so all are available; a
-// partition's multicast limit caps what it may allocate and reserves nothing.
+// stateInfo is DomainStateInfo's body for a snapshot (also the Subscribe heartbeat). A
+// partition's multicast limit is reserved from the domain's groups when it is created (NICo
+// sizes its limit so 18 tray partitions fit in 1024, and retries with 0 on
+// NMX_ST_RESOURCE_EXHAUSTED), so what is available is what the partitions have not reserved.
+// No group is ever allocated within a reservation: no NVLink traffic is modelled. Callers do not
+// hold d.mu.
 func (d *domain) stateInfo(sn *snapshot) obj {
+	d.mu.Lock()
+	avail := d.tab.freeMcast()
+	d.mu.Unlock()
 	state, health, why := sn.controlPlane()
 	if len(d.trays) == 0 {
 		// the site's own endpoint (D84): nothing to configure, and nothing wrong
 		state, health, why = "NMX_CONTROL_PLANE_STATE_UNCONFIGURED", "NMX_CONTROLLER_HEALTH_HEALTHY", "no NVLink domain: the site has no NVLink switch trays"
 	}
-	return obj{"control_plane_state": state, "available_multicast_groups": multicastGroups, "config_status_description": why, "nmx_controller_health": health}
+	return obj{"control_plane_state": state, "available_multicast_groups": avail, "config_status_description": why, "nmx_controller_health": health}
 }
 
 func (c *call) computeNodeCount() (obj, error) {
@@ -767,6 +773,9 @@ func (c *call) createPartition() (obj, error) {
 	d.mu.Lock()
 	all, err := d.resolveGPUs(uids, locs)
 	var p *partition
+	if free := d.tab.freeMcast(); err == nil && mcast > free {
+		err = st("NMX_ST_RESOURCE_EXHAUSTED", "multicast groups limit %d exceeds the %d groups the domain has not reserved", mcast, free)
+	}
 	if err == nil {
 		p, err = d.tab.create(req.Name, all, id, typ, resil, mcast)
 	}

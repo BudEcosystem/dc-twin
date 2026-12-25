@@ -285,6 +285,31 @@ func TestNVUEAtNVOSAddress(t *testing.T) {
 	byName.get("/nvue_v1/system", &sys)
 	t.Logf("NVUE at NVOS's lease https://%s (BMC at %s) and https://%s through the site gateway: %v", ip, bmcIP, hostname(tray), sys["hostname"])
 
+	// NMX-T at NVOS's address: a Prometheus scrape of every NVLink port, as NICo's NMX-T
+	// collector reads it (Port_Number on every series, the families it maps)
+	local, ok := tw.Net.Routes()[ip+":9352"]
+	if !ok {
+		t.Fatalf("NMX-T is not routed at %s:9352", ip)
+	}
+	resp, err := http.Get("http://" + local + NMXTPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	ports := 0
+	for _, l := range strings.Split(string(body), "\n") {
+		if strings.HasPrefix(l, "Effective_BER{") {
+			ports++
+			if !strings.Contains(l, `Port_Number="`) || !strings.Contains(l, `Node_GUID="0xb83fd2`) {
+				t.Fatalf("NMX-T series %q", l)
+			}
+		}
+	}
+	if resp.StatusCode != http.StatusOK || ports != 144 || !strings.Contains(string(body), "\nLink_Down{") {
+		t.Fatalf("NMX-T: %d, %d ports\n%.600s", resp.StatusCode, ports, body)
+	}
+
 	// off: nothing answers at NVOS's address or name; the BMC's route is untouched
 	if err := tw.Engine.Power(engine.Request{Path: tray.Path, Canonical: "power.off.force", Source: actor}); err != nil {
 		t.Fatal(err)
@@ -299,6 +324,9 @@ func TestNVUEAtNVOSAddress(t *testing.T) {
 	}
 	if _, ok := tw.Net.Routes()[ip+":443"]; ok {
 		t.Error("NVOS's address is still routed")
+	}
+	if _, ok := tw.Net.Routes()[ip+":9352"]; ok {
+		t.Error("NMX-T is still routed with its tray off")
 	}
 
 	// on again: NVOS answers at the address it held

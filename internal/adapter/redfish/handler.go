@@ -410,6 +410,24 @@ func (b *bmc) post(w http.ResponseWriter, r *http.Request, path string, src sche
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+	case strings.HasSuffix(path, "/Actions/Processor.Reset"):
+		// a model GPU a captured tree does not list (accel.go): its reset clears what a GPU
+		// reset recovers (D109)
+		res := strings.TrimSuffix(path, "/Actions/Processor.Reset")
+		c := b.gpuByID(res[strings.LastIndex(res, "/")+1:])
+		if c == nil {
+			writeError(w, http.StatusNotFound, "Base.1.8.ResourceMissingAtURI", "The resource at the URI "+path+" was not found.")
+			return
+		}
+		if rt, ok := body["ResetType"]; ok && rt != "ForceRestart" {
+			writeError(w, http.StatusBadRequest, "Base.1.8.ActionParameterValueNotInList", fmt.Sprintf("ResetType %v is not supported.", rt))
+			return
+		}
+		if err := eng.ResetComponent(b.request(r, path, "gpu.reset", src), c.Path); err != nil {
+			fail(err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	case strings.HasSuffix(path, "/Actions/Manager.Reset"):
 		if err := eng.ResetBMC(b.request(r, path, "bmc.reset", src)); err != nil {
 			fail(err)
@@ -430,7 +448,11 @@ func (b *bmc) post(w http.ResponseWriter, r *http.Request, path string, src sche
 		w.WriteHeader(http.StatusNoContent)
 	case strings.HasSuffix(path, "/Actions/LogService.ClearLog"):
 		base := strings.TrimSuffix(path, "/Actions/LogService.ClearLog") + "/Entries"
-		_ = eng.ClearLog(b.request(r, path, "log.clear", src), "SEL")
+		if _, _, ours := b.logPath(base); ours {
+			// the twin's own entries are in this log; clearing another (a Supermicro
+			// manager's maintenance log) leaves them
+			_ = eng.ClearLog(b.request(r, path, "log.clear", src), "SEL")
+		}
 		_ = eng.Patch(b.request(r, path, "log.clear", src), "twin:cleared:"+base, map[string]any{"cleared": true})
 		w.WriteHeader(http.StatusNoContent)
 	case strings.HasSuffix(path, "/Actions/UpdateService.SimpleUpdate") || strings.Contains(path, "/UpdateService/upload") || strings.Contains(path, "MultipartUpload") || path == b.multipartURI():
@@ -643,6 +665,33 @@ func (b *bmc) patchSemantics(r *http.Request, path string, body map[string]any, 
 		if len(body) > 0 {
 			_ = eng.Patch(b.request(r, path, "secureboot.set", src), path, body)
 		}
+	case strings.HasSuffix(path, "/NetworkProtocol") && isManager(strings.TrimSuffix(path, "/NetworkProtocol")):
+		// the BMC's network protocols (bmc.protocol, D88): IPMI, SSH and plain HTTP turned on or
+		// off, as NICo's lockdown turns IPMI off (libredfish enable_ipmi_over_lan); HTTPS is the
+		// service answering, and is not turned off through itself
+		if h, ok := body["HTTPS"].(map[string]any); ok && h["ProtocolEnabled"] == false {
+			return 400, "Base.1.8.PropertyValueNotInList", "HTTPS cannot be disabled: it is the service this request reached", false
+		}
+		for _, name := range managerProtocols {
+			m, ok := body[name].(map[string]any)
+			if !ok {
+				continue
+			}
+			v, ok := m["ProtocolEnabled"].(bool)
+			if !ok {
+				if _, has := m["ProtocolEnabled"]; has {
+					return 400, "Base.1.8.PropertyValueTypeError", name + ".ProtocolEnabled must be a boolean", false
+				}
+				continue
+			}
+			if err := eng.SetProtocol(b.request(r, path, "bmc.protocol", src), name, v); err != nil {
+				if errors.Is(err, engine.ErrUnsupported) {
+					return 400, "Base.1.8.PropertyValueNotInList", name + ".ProtocolEnabled: " + err.Error(), false
+				}
+				return http.StatusNotFound, "Base.1.8.ResourceNotFound", err.Error(), false
+			}
+		}
+		_ = eng.Patch(b.request(r, path, "bmc.protocol", src), path, body)
 	case isManager(path) && body["DateTime"] != nil:
 		// the BMC's clock: set, it keeps running (bmc.clock); anything else in the body, such as
 		// DateTimeLocalOffset, is the Manager's own property
@@ -672,6 +721,11 @@ func (b *bmc) patchSemantics(r *http.Request, path string, body map[string]any, 
 		if lockdown, on := lockdownIn(body); lockdown {
 			_ = eng.SetFlag(b.request(r, path, "lockdown.set", src), "lockdown", on)
 			canonical = "lockdown.set"
+		}
+		if on, ok := ipmiAttributeIn(body); ok {
+			// iDRAC's IPMI over LAN attribute (racadm iDRAC.IPMILan.Enable), as libredfish sets it
+			_ = eng.SetProtocol(b.request(r, path, "bmc.protocol", src), "IPMI", on)
+			canonical = "bmc.protocol"
 		}
 		_ = eng.Patch(b.request(r, path, canonical, src), path, body)
 	}
@@ -720,6 +774,18 @@ func lockdownIn(body map[string]any) (bool, bool) {
 	}
 	walk(body)
 	return found, on
+}
+
+// ipmiAttributeIn finds iDRAC's IPMI over LAN attribute (IPMILan.1.Enable) in a Manager
+// attributes PATCH.
+func ipmiAttributeIn(body map[string]any) (bool, bool) {
+	attrs, _ := body["Attributes"].(map[string]any)
+	v, ok := attrs["IPMILan.1.Enable"]
+	if !ok {
+		return false, false
+	}
+	s := strings.ToLower(fmt.Sprint(v))
+	return s == "enabled" || s == "true" || s == "1", true
 }
 
 // ---------------------------------------------------------------- DELETE
@@ -790,6 +856,8 @@ func (b *bmc) canonical(method, path string) string {
 		return "inventory.read"
 	}
 	switch {
+	case strings.HasSuffix(p, "/networkprotocol"):
+		return "bmc.protocol"
 	case strings.Contains(p, "serial") || strings.Contains(p, "networkprotocol"):
 		return "console.setup"
 	case strings.Contains(p, "accountservice"):

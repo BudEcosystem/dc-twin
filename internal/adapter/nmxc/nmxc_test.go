@@ -226,6 +226,20 @@ func TestNMXCOnTheLab(t *testing.T) {
 		if rc(r) != "NMX_ST_SUCCESS" || r["partition_id"].(map[string]any)["partition_id"] != float64(1) {
 			t.Fatalf("create: %v", r)
 		}
+		// a partition reserves its multicast limit: NICo's 56 fits beside tenant-a's 0, a limit
+		// past what is left answers RESOURCE_EXHAUSTED (NICo retries with 0)
+		if r := c.call("CreatePartition", obj{"name": "tenant-m", "gpu_resource_id": []obj{{"gpu_uid": uid(30)}}, "attr": obj{"multicast_groups_limit": 1000}}); rc(r) != "NMX_ST_SUCCESS" {
+			t.Fatalf("create with a multicast limit: %v", r)
+		}
+		if r := c.call("CreatePartition", obj{"name": "tenant-n", "gpu_resource_id": []obj{{"gpu_uid": uid(31)}}, "attr": obj{"multicast_groups_limit": 56}}); rc(r) != "NMX_ST_RESOURCE_EXHAUSTED" {
+			t.Fatalf("a limit past the domain's free groups: %v", r)
+		}
+		if si := c.call("GetDomainStateInfo", obj{}); si["available_multicast_groups"] != float64(24) {
+			t.Fatalf("available multicast groups: %v", si)
+		}
+		if r := c.call("DeletePartition", obj{"name": "tenant-m"}); rc(r) != "NMX_ST_SUCCESS" {
+			t.Fatalf("delete tenant-m: %v", r)
+		}
 		if r := c.call("CreatePartition", obj{"name": "tenant-b", "gpu_resource_id": []obj{{"gpu_uid": uid(3)}}}); rc(r) != "NMX_ST_RESOURCE_IN_USE" {
 			t.Fatalf("a GPU in two partitions: %v", r)
 		}

@@ -128,8 +128,8 @@ func TestNMXCServiceWithNoNVLinkDomain(t *testing.T) {
 	}
 }
 
-// The service address is an IPv4 address or auto; an estate with NVLink switch trays has its
-// NMX-C on them and is refused a service endpoint.
+// The service address is an IPv4 address or auto; an estate with NVLink switch trays keeps a
+// service endpoint beside the trays' own (D104).
 func TestNMXCServiceRefusals(t *testing.T) {
 	reg, err := compile.Registry()
 	if err != nil {
@@ -144,8 +144,21 @@ func TestNMXCServiceRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	est.Spec.Adapters.NMXC.Service = "10.90.0.21"
-	if _, err := twin.UpEstate(est, labEstate, reg, twin.Options{Adapters: []string{Name}, StateDir: t.TempDir()}); err == nil || !strings.Contains(err.Error(), "NVLink domains with switch trays") {
-		t.Errorf("a service endpoint beside NVL72 racks: %v", err)
+	mixed, err := twin.UpEstate(est, labEstate, reg, twin.Options{Adapters: []string{Name}, StateDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("a service endpoint beside NVL72 racks: %v", err)
+	}
+	svc, trays := 0, 0
+	for _, e := range mixed.Adapter(Name).(*Adapter).Endpoints() {
+		if e.Service {
+			svc++
+		} else {
+			trays++
+		}
+	}
+	mixed.Down()
+	if svc != 1 || trays == 0 {
+		t.Errorf("beside NVL72 racks: %d service endpoints and %d on trays; want 1 and the trays'", svc, trays)
 	}
 	// none declared on an HGX site: no endpoint, as before
 	tw, err := twin.UpEstate(hgxSite(t, ""), hgxEstate, reg, twin.Options{Adapters: []string{Name}, StateDir: t.TempDir()})

@@ -25,6 +25,8 @@ import (
 //     whose discovery installs from the URL first (onie-discover --url, real fetch, modelled
 //     install, D75); the NOS then boots at the image's release (its NVUE's grammar, its
 //     /etc/os-release, its ZTP's CUMULUS-VERSION), in factory state, its ZTP armed again.
+//   - With an image installed and chosen by NVUE's system image actions (D89): the NOS boots that
+//     partition's release, its configuration, identity and hostname kept.
 //   - Otherwise: the NOS boots again with its saved configuration (Cumulus saves on apply from
 //     5.9), its management DHCP client starting again and its ZTP running if it has not finished.
 //
@@ -87,6 +89,11 @@ func (s *Substrate) reboot(ctx context.Context, sw *nosSwitch, via string) error
 	}
 	sw.factoryUp.Store(false)
 	err := s.rebootDown(ctx, sw, pending, exec)
+	if err == nil && pending == "" {
+		// an image upgrade (NVUE's system image actions, D89): the partition boot-next chose
+		// boots, the configuration and identity kept
+		sw.nvue.BootImage(ctx)
+	}
 	if err == nil {
 		err = up()
 	} else {
@@ -114,6 +121,8 @@ func (s *Substrate) rebootDown(ctx context.Context, sw *nosSwitch, pending strin
 	if pending == "" {
 		return nil
 	}
+	// a new NOS from ONIE: the partitions an image upgrade left are gone
+	_, _ = exec("rm -f " + nvue.ImageStatusFile)
 	// ONIE: the URL first, then its waterfall, until an image installs (installTime), for as long
 	// as the exec waits (rebootInstallWait): a URL that never installs ends the loop in the switch
 	// too, not only the twin's wait for it

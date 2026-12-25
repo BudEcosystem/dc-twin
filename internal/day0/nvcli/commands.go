@@ -208,9 +208,10 @@ func (c *client) show(args []string) error {
 	var path []string
 	if len(o.words) > 0 {
 		var err error
-		if w := o.words; len(w) >= 3 && w[0] == "interface" && w[2] == "lldp" || w[0] == "platform" {
-			// a port's LLDP neighbours, the platform: operational state, which NVUE serves and
-			// its configuration schema does not name
+		if w := o.words; len(w) >= 3 && w[0] == "interface" && w[2] == "lldp" || w[0] == "platform" ||
+			len(w) >= 2 && w[0] == "system" && w[1] == "image" {
+			// a port's LLDP neighbours, the platform, the system's image partitions: operational
+			// state, which NVUE serves and its configuration schema does not name
 			path = w
 		} else if path, _, err = nvue.CLIPath(o.words, false); err != nil {
 			return err
@@ -1108,7 +1109,61 @@ func (c *client) action(args []string) error {
 		fmt.Fprintf(c.out, "Action succeeded\n")
 		return nil
 	}
+	if len(args) >= 3 && args[1] == "system" && args[2] == "image" {
+		return c.imageAction(args)
+	}
 	return c.fetch(args)
+}
+
+// imageAction is NVUE's system image actions (D89), carried out by the switch's NVUE over REST and
+// awaited as NVUE's actions are (GET action/<id>): `nv action fetch system image <url>`, `nv action
+// install system image files <file> [force]`, `nv action boot-next system image
+// <other|partition1|partition2> [rollback]`.
+func (c *client) imageAction(args []string) error {
+	var path []string
+	var body map[string]any
+	switch {
+	case args[0] == "fetch" && len(args) == 4:
+		path, body = []string{"system", "image"}, map[string]any{"@fetch": map[string]any{"state": "start", "parameters": map[string]any{"remote-url": args[3]}}}
+	case args[0] == "install" && (len(args) == 5 || len(args) == 6 && args[5] == "force") && args[3] == "files":
+		path, body = []string{"system", "image", "files", args[4]}, map[string]any{"@install": map[string]any{"state": "start", "parameters": map[string]any{"force": len(args) == 6}}}
+	case args[0] == "boot-next" && (len(args) == 4 || len(args) == 5 && args[4] == "rollback"):
+		path, body = []string{"system", "image"}, map[string]any{"@boot-next": map[string]any{"state": "start", "parameters": map[string]any{"partition": args[3], "rollback": len(args) == 5}}}
+	default:
+		return fmt.Errorf("nv action %s: not emulated (fetch system image <url>, install system image files <file> [force], boot-next system image <other|partition1|partition2> [rollback])", strings.Join(args, " "))
+	}
+	b, err := c.call(http.MethodPost, path, nil, body)
+	if err != nil {
+		return err
+	}
+	var id json.Number
+	if err := json.Unmarshal(b, &id); err != nil {
+		return fmt.Errorf("NVUE answered the action with %q, not its id", strings.TrimSpace(string(b)))
+	}
+	for deadline := time.Now().Add(10 * time.Minute); ; {
+		b, err := c.call(http.MethodGet, []string{"action", id.String()}, nil, nil)
+		if err != nil {
+			return err
+		}
+		var st struct {
+			State  string `json:"state"`
+			Status string `json:"status"`
+		}
+		if err := json.Unmarshal(b, &st); err != nil {
+			return err
+		}
+		switch st.State {
+		case "action_success":
+			fmt.Fprintf(c.out, "%s\nAction succeeded\n", st.Status)
+			return nil
+		case "action_error":
+			return fmt.Errorf("action failed: %s", st.Status)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("action %s: still %s after 10 minutes", id, st.State)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
 
 // rebooted reports whether the switch's reboot ended the reboot command: the twin carries a

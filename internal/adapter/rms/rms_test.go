@@ -252,8 +252,10 @@ func TestRMSOnTheLab(t *testing.T) {
 		})
 		d := dev(tw, tray)
 		tw.Engine.Read(func(*model.Model) {
-			if d.State.Firmware["bmc"].Staged != "25.10.40" || d.State.Firmware["uefi"].Staged != "25.10.40" || d.State.Firmware["gpu"].Staged != "" {
-				t.Fatalf("staged: bmc %q uefi %q gpu %q", d.State.Firmware["bmc"].Staged, d.State.Firmware["uefi"].Staged, d.State.Firmware["gpu"].Staged)
+			// RMS activates what it flashed before the job completes: NICo resets nothing after it
+			bmc, uefi, gpu := d.State.Firmware["bmc"], d.State.Firmware["uefi"], d.State.Firmware["gpu"]
+			if bmc.Version != "25.10.40" || uefi.Version != "25.10.40" || bmc.Staged != "" || gpu.Version == "25.10.40" {
+				t.Fatalf("activated: bmc %+v uefi %+v gpu %+v", *bmc, *uefi, *gpu)
 			}
 		})
 		if s, _ := c.GetFirmwareJobStatus(ctx(t), &rmspb.GetFirmwareJobStatusRequest{JobId: "nope"}); s.Status != rmspb.ReturnCode_RETURN_CODE_FAILURE {
@@ -270,8 +272,32 @@ func TestRMSOnTheLab(t *testing.T) {
 		})
 		sw := dev(tw, site+"a01/switch-tray-01")
 		tw.Engine.Read(func(*model.Model) {
-			if sw.State.Firmware["nvos"].Staged != "25.02.3000" {
-				t.Fatalf("nvos staged %q", sw.State.Firmware["nvos"].Staged)
+			if sw.State.Firmware["nvos"].Version != "25.02.3000" {
+				t.Fatalf("nvos %+v", *sw.State.Firmware["nvos"])
+			}
+		})
+		// NICo updates a switch tray's BMC, CPLD and BIOS by name: none is skipped, and each runs
+		// the new level once the job completes
+		fw, err := c.ApplyFirmwareObject(ctx(t), &rmspb.ApplyFirmwareObjectRequest{RackId: "a01", ConfigJson: `{"Id":"fw-2026.11","Version":"88.0003.0100"}`, FirmwareType: "prod",
+			Nodes:            &rmspb.NodeSet{Nodes: switches[:1]},
+			ComponentFilters: map[int32]*rmspb.FirmwareObjectComponentFilter{int32(rmspb.NodeType_SWITCH_GB300_NVIDIA): {Components: []string{"BMC", "CPLD", "BIOS"}}}})
+		if err != nil || len(fw.Jobs) != 1 {
+			t.Fatalf("switch firmware: %v %v", fw, err)
+		}
+		var res string
+		wait(t, "the switch firmware job", func() bool {
+			s, _ := c.GetFirmwareJobStatus(ctx(t), &rmspb.GetFirmwareJobStatusRequest{JobId: fw.Jobs[0].JobId})
+			res = s.GetResultJson()
+			return s.JobState == rmspb.FirmwareJobState_FIRMWARE_JOB_STATE_COMPLETED
+		})
+		if strings.Contains(res, "skipped") {
+			t.Fatalf("components skipped: %s", res)
+		}
+		tw.Engine.Read(func(*model.Model) {
+			for _, comp := range []string{"bmc", "cpld", "bios"} {
+				if v := sw.State.Firmware[comp].Version; v != "88.0003.0100" {
+					t.Fatalf("%s at %q", comp, v)
+				}
 			}
 		})
 	})

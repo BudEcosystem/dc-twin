@@ -267,6 +267,17 @@ func TestWriteInputs(t *testing.T) {
 	if len(plan.Switches) != 4 || plan.Switches[0].ASN != 65101 || plan.Switches[0].Interfaces[0].Name != "swp1" || len(plan.Mgmt) != 1 {
 		t.Errorf("plan.json: %+v", plan)
 	}
+	// each switch's management MAC beside its serial, as expected-switches.json has them (D86)
+	for _, ps := range plan.Switches {
+		for _, e := range exp {
+			if e.Hostname == ps.Hostname && (ps.MgmtMAC != e.MgmtMAC || ps.Serial != e.Serial) {
+				t.Errorf("plan.json %s: serial %q, mgmtMAC %q; expected-switches.json has %q, %q", ps.Hostname, ps.Serial, ps.MgmtMAC, e.Serial, e.MgmtMAC)
+			}
+		}
+	}
+	if plan.Switches[2].MgmtMAC == "" {
+		t.Errorf("plan.json %s has no mgmtMAC", plan.Switches[2].Hostname)
+	}
 
 	nb := filepath.Join(dir, "netbox")
 	for _, n := range netboxOrder {

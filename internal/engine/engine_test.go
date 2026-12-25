@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
@@ -246,5 +247,83 @@ func TestBMCFirmwareAppliesOnBMCReset(t *testing.T) {
 	e.Advance(10 * time.Minute)
 	if v := d.State.Firmware["bmc"].Version; v != "99.0.0" || d.State.Firmware["bmc"].Staged != "" || d.State.Power != model.On {
 		t.Fatalf("after a BMC reset: version %q staged %q power %s", v, d.State.Firmware["bmc"].Staged, d.State.Power)
+	}
+}
+
+// A host whose machine would not start has the failure in its BMC's SEL (Foundry T41): before,
+// it stayed Off with nothing on the BMC to say why.
+func TestPowerOnFailedIsInTheSEL(t *testing.T) {
+	e := virtualNVL(t)
+	e.PowerOnFailed(tray7, 0)
+	d := e.M.DeviceBy[tray7]
+	if len(d.State.Log) == 0 {
+		t.Fatal("no SEL entry for the failed power-on")
+	}
+	l := d.State.Log[len(d.State.Log)-1]
+	if l.Service != "SEL" || l.Severity != model.Critical || l.MessageID != "OpenBMC.0.1.SystemPowerOnFailed" {
+		t.Fatalf("SEL entry = %+v", l)
+	}
+	e.PowerOnFailed("no/such/device", 0) // a path the model lacks is ignored
+}
+
+// selSince returns the message ids of the SEL entries after the first n.
+func selSince(d *model.Device, n int) []string {
+	var out []string
+	for _, l := range d.State.Log[n:] {
+		if l.Service == "SEL" {
+			out = append(out, l.MessageID)
+		}
+	}
+	return out
+}
+
+// Every power transition and reset a BMC carries out leaves a SEL entry stamped with its clock
+// (Foundry T47: NCP's BFX03-03 reads the BMC log a tenant sees, which stayed empty through a
+// stop, start, reboot and power cycle). Ids never repeat, across a log clear too.
+func TestPowerTransitionsAreInTheSEL(t *testing.T) {
+	e := virtualNVL(t)
+	d := e.M.DeviceBy[tray7]
+	e.Advance(10 * time.Minute)
+	steps := []struct {
+		canonical string
+		want      []string
+	}{
+		{"power.off.graceful", []string{"OpenBMC.0.1.DCPowerOff"}},
+		{"power.on", []string{"OpenBMC.0.1.DCPowerOn"}},
+		{"power.restart", []string{"OpenBMC.0.1.SystemRestart"}},
+		{"power.restart.graceful", []string{"OpenBMC.0.1.SystemRestart"}},
+		{"power.cycle", []string{"OpenBMC.0.1.DCPowerOff", "OpenBMC.0.1.DCPowerOn"}},
+		{"power.off.force", []string{"OpenBMC.0.1.DCPowerOff"}},
+	}
+	for _, s := range steps {
+		n := len(d.State.Log)
+		before := e.now
+		if err := e.Power(Request{Path: tray7, Canonical: s.canonical, Source: stack}); err != nil {
+			t.Fatal(err)
+		}
+		e.Advance(10 * time.Minute)
+		if got := selSince(d, n); !reflect.DeepEqual(got, s.want) {
+			t.Fatalf("%s: SEL entries %v, want %v", s.canonical, got, s.want)
+		}
+		if l := d.State.Log[len(d.State.Log)-1]; l.Created.Before(before) || l.Severity != model.OK {
+			t.Fatalf("%s: entry %+v is not stamped now (%v)", s.canonical, l, before)
+		}
+	}
+	last := d.State.Log[len(d.State.Log)-1].ID
+	if err := e.ClearLog(Request{Path: tray7, Canonical: "log.clear", Source: stack}, "SEL"); err != nil {
+		t.Fatal(err)
+	}
+	_ = e.Power(Request{Path: tray7, Canonical: "power.on", Source: stack})
+	e.Advance(10 * time.Minute)
+	if len(d.State.Log) != 1 || d.State.Log[0].ID <= last {
+		t.Fatalf("after a clear the next entry's id must follow %d: %+v", last, d.State.Log)
+	}
+
+	// an AC loss writes nothing while the BMC is down with it
+	n := len(d.State.Log)
+	_ = e.Power(Request{Path: tray7, Canonical: "ac.cycle", Source: stack})
+	e.Advance(10 * time.Minute)
+	if got := selSince(d, n); !reflect.DeepEqual(got, []string{"OpenBMC.0.1.DCPowerOn"}) {
+		t.Fatalf("ac.cycle: SEL entries %v, want only the power-on after the BMC is back", got)
 	}
 }

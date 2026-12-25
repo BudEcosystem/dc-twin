@@ -41,10 +41,50 @@ func token() string {
 }
 
 func (e *Engine) addLog(d *model.Device, severity, msg, id, service string, cause uint64) {
-	n := len(d.State.Log) + 1
+	// ids only ever grow, across a log clear too: a reader that keeps the last id it read
+	// (Foundry's tenant log window, T47) must never see a new entry reuse an old one's id
+	d.State.LogSeq++
+	if n := len(d.State.Log); n > 0 && d.State.Log[n-1].ID >= d.State.LogSeq {
+		d.State.LogSeq = d.State.Log[n-1].ID + 1
+	}
+	n := d.State.LogSeq
 	d.State.Log = append(d.State.Log, model.LogEntry{ID: n, Created: e.now, Severity: severity, Message: msg, MessageID: id, Service: service})
 	e.commit(schema.Event{Kind: "state", Source: behaviourSrc, Path: d.Path, Cause: cause, Severity: severity,
 		State: &schema.EventState{Field: "log." + service, To: msg}})
+}
+
+// powerLog writes the SEL entry a BMC writes for each power transition and reset it sees:
+// the host's DC power coming on or going off, and a warm reset (Foundry T47: a tenant's view of
+// the BMC log showed nothing for a stop, start, reboot or power cycle, so NCP's BFX03-03 failed).
+// Stamped with the BMC's clock. A device without a BMC writes none, and neither does one whose
+// input power is gone, as its BMC went down with it.
+func (e *Engine) powerLog(d *model.Device, to string, cause uint64) {
+	if !d.HasBMC() || !d.State.AC {
+		return
+	}
+	switch to {
+	case model.On:
+		e.addLog(d, model.OK, "Host system DC power is on.", "OpenBMC.0.1.DCPowerOn", "SEL", cause)
+	case model.Off:
+		e.addLog(d, model.OK, "Host system DC power is off.", "OpenBMC.0.1.DCPowerOff", "SEL", cause)
+	case "reset":
+		e.addLog(d, model.OK, "Host system was reset.", "OpenBMC.0.1.SystemRestart", "SEL", cause)
+	}
+}
+
+// PowerOnFailed records a host start that failed after the BMC took the request: a substrate
+// whose machine would not start (a VM whose QEMU exits during device set-up). A real BMC accepts
+// the reset action, finds the host did not come up, and says so in its SEL; without this the
+// host stayed Off with nothing on the BMC to tell a controller why, and NICo retried every 5 s
+// for hours (Foundry T41).
+func (e *Engine) PowerOnFailed(path string, cause uint64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	d := e.M.DeviceBy[path]
+	if d == nil {
+		return
+	}
+	e.addLog(d, model.Critical, "System power-on failed.", "OpenBMC.0.1.SystemPowerOnFailed", "SEL", cause)
 }
 
 // ClearLog empties a log service (log.clear).
@@ -134,6 +174,7 @@ func (e *Engine) CreateAccount(r Request, user, pass, role string) (model.Accoun
 	d.State.Accounts = append(d.State.Accounts, a)
 	c := e.logRequest(r, httpStatus(r, 201))
 	e.stateEvent(d.Path, "account."+a.ID, nil, user, r.Source, c, "")
+	e.nvramChanged()
 	return a, nil
 }
 
@@ -150,6 +191,7 @@ func (e *Engine) DeleteAccount(r Request, id string) error {
 			d.State.Accounts = append(d.State.Accounts[:i], d.State.Accounts[i+1:]...)
 			c := e.logRequest(r, httpStatus(r, 200))
 			e.stateEvent(d.Path, "account."+id, a.User, nil, r.Source, c, "")
+			e.nvramChanged()
 			return nil
 		}
 	}
@@ -190,6 +232,7 @@ func (e *Engine) UpdateAccount(r Request, id string, fields map[string]any) erro
 		if v, ok := fields["Locked"].(bool); ok {
 			a.Locked = v
 		}
+		e.nvramChanged()
 		return nil
 	}
 	return fmt.Errorf("no account %s", id)
@@ -214,6 +257,9 @@ func (e *Engine) CreateSession(r Request, user, pass string) (model.Session, err
 		return model.Session{}, fmt.Errorf("authentication failed")
 	}
 	s := model.Session{ID: fmt.Sprintf("%d", len(d.State.Sessions)+1) + token()[:6], Token: token(), User: user, Created: e.now}
+	if d.State.Sessions == nil {
+		d.State.Sessions = map[string]model.Session{}
+	}
 	d.State.Sessions[s.ID] = s
 	e.logRequest(r, httpStatus(r, 201))
 	return s, nil
@@ -357,7 +403,62 @@ func (e *Engine) SetFlag(r Request, flag string, on bool) error {
 		return ErrUnsupported
 	}
 	e.stateEvent(d.Path, flag, old, on, r.Source, c, "")
+	if flag == "lockdown" {
+		e.nvramChanged()
+	}
 	return nil
+}
+
+// SetProtocol turns one of the BMC's network protocols on or off (bmc.protocol: a
+// ManagerNetworkProtocol PATCH, or a vendor's attribute for it): IPMI, SSH or HTTP. It is owned
+// state, kept across BMC resets and adapter restarts as the BMC keeps it (D88); the IPMI adapter
+// stops answering while IPMI is off. IPMI is turned on only on a BMC whose profile serves it, and
+// plain HTTP is never turned on: the twin's BMCs serve Redfish over TLS only.
+func (e *Engine) SetProtocol(r Request, name string, on bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	d, err := e.dev(r)
+	if err != nil {
+		return err
+	}
+	switch {
+	case name == "IPMI" && on && !(d.Profile != nil && d.Profile.Spec.BMC != nil && d.Profile.Spec.BMC.IPMI):
+		return fmt.Errorf("%w: this BMC has no IPMI over LAN", ErrUnsupported)
+	case name == "HTTP" && on:
+		return fmt.Errorf("%w: this BMC serves Redfish over TLS only", ErrUnsupported)
+	case name != "IPMI" && name != "SSH" && name != "HTTP":
+		return ErrUnsupported
+	}
+	c := e.logRequest(r, httpStatus(r, 200))
+	old := protocolEnabled(d, name)
+	if d.State.Protocols == nil {
+		d.State.Protocols = map[string]bool{}
+	}
+	d.State.Protocols[name] = on
+	e.stateEvent(d.Path, "protocol."+name, old, on, r.Source, c, "")
+	e.nvramChanged()
+	return nil
+}
+
+// ProtocolEnabled is whether a BMC's network protocol is on: as a stack set it, else as the
+// profile has it (IPMI when the profile serves it, SSH on, plain HTTP off).
+func (e *Engine) ProtocolEnabled(d *model.Device, name string) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return protocolEnabled(d, name)
+}
+
+func protocolEnabled(d *model.Device, name string) bool {
+	if on, ok := d.State.Protocols[name]; ok {
+		return on
+	}
+	switch name {
+	case "IPMI":
+		return d.Profile != nil && d.Profile.Spec.BMC != nil && d.Profile.Spec.BMC.IPMI
+	case "HTTP":
+		return false
+	}
+	return true
 }
 
 // Patch stores PATCHed properties of a protocol resource in the model (owned state).
@@ -376,6 +477,7 @@ func (e *Engine) Patch(r Request, resource string, props map[string]any) error {
 	deepMerge(cur, props)
 	d.State.Patches[resource] = cur
 	e.stateEvent(d.Path, "patch:"+resource, nil, keys(props), r.Source, c, "")
+	e.nvramChanged()
 	return nil
 }
 
@@ -533,6 +635,27 @@ func (e *Engine) abortFirmwareTasks(d *model.Device, why string, cause uint64) {
 		task.Message = "aborted: " + why
 		e.stateEvent(d.Path, "task."+task.ID, "Running", "Exception", behaviourSrc, cause, "Warning")
 	}
+}
+
+// ActivateFirmware applies a device's staged firmware now, whatever reset each component waits
+// for: an update service that activates what it flashed before calling the job complete (NVIDIA's
+// rack manager, RMS, which NICo trusts: it marks a tray's firmware done on RMS's Completed and
+// resets nothing itself). It returns the components activated and their new versions.
+func (e *Engine) ActivateFirmware(path string, cause uint64) map[string]string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	d := e.M.DeviceBy[path]
+	if d == nil {
+		return nil
+	}
+	out := map[string]string{}
+	for comp, fw := range d.State.Firmware {
+		if fw.Staged != "" {
+			out[comp] = fw.Staged
+		}
+	}
+	e.applyStaged(d, "activate", cause)
+	return out
 }
 
 func (e *Engine) applyStaged(d *model.Device, on string, cause uint64) {
@@ -823,4 +946,41 @@ func (e *Engine) TaskCount(path string) int {
 		return len(d.State.Tasks)
 	}
 	return 0
+}
+
+// ResetComponent resets one component of a powered host, as a BMC's Processor.Reset resets a
+// GPU (D109): the faults on that component that clear on component.reset clear, the host and its
+// other components are untouched, and the BMC logs the reset. It fails while the host is off.
+func (e *Engine) ResetComponent(r Request, component string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	d := e.M.DeviceBy[r.Path]
+	if d == nil {
+		return ErrNoDevice
+	}
+	var c *model.Component
+	for _, x := range d.Components {
+		if x.Path == component {
+			c = x
+		}
+	}
+	if c == nil {
+		return fmt.Errorf("%s has no component %s", r.Path, component)
+	}
+	cause := e.logRequest(r, 0)
+	if !d.State.AC || d.State.Power != model.On {
+		return fmt.Errorf("%w: %s is not powered on", ErrPrecondition, r.Path)
+	}
+	for _, f := range append([]*ActiveFault{}, e.faults...) {
+		if f.Device != d || f.Target != c.Path {
+			continue
+		}
+		for _, t := range f.Spec.Clears.Triggers() {
+			if t == "component.reset" {
+				e.clearLocked(f, "component.reset", behaviourSrc, cause)
+			}
+		}
+	}
+	e.addLog(d, model.OK, c.Name+" was reset.", "ResourceEvent.1.0.ResourceStatusChangedOK", "SEL", cause)
+	return nil
 }

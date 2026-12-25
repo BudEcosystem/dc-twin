@@ -179,9 +179,9 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 	if err != nil {
 		return err
 	}
-	if svc != "" && len(doms) > 0 {
-		return fmt.Errorf("spec.adapters.nmxc.service: the estate has %d NVLink domains with switch trays, whose NMX-C is on the trays; the service endpoint is for a site without them", len(doms))
-	}
+	// a site with NVLink switch trays and a service endpoint (D104): a site of HGX servers and
+	// NVL72 racks keeps the endpoint its stack was given (a controller of no domain) beside the
+	// trays' own, each tray's NMX-C answering for its rack's domain
 	if len(doms) == 0 && svc == "" {
 		return nil
 	}
@@ -564,8 +564,8 @@ func (a *Adapter) Report() adapter.Report {
 		"Every switch tray of a domain answers for it; a real rack runs the controller on the fabric-manager primary RMS elects.",
 		"NMX-C is reached at the switch tray's leased site address (the BMC's lease); a real tray's NVOS has a management address of its own.",
 		"Subscribe carries change notifications and heartbeats, not counters or telemetry samples; InitDone is not sent; notifications are not retained for a client that reconnects.",
-		"GetStaticConfig, SetStaticConfig, GetAdminState and SetAdminState answer UNIMPLEMENTED; resiliency mode and multicast limits are recorded, not applied.",
-		"Domain limits the model has no source for are fixed (1024 multicast groups, as NVOS reports its default partition's limit) or 0 (ALIDs, line rate); max partitions is the GPU count.",
+		"GetStaticConfig, SetStaticConfig, GetAdminState and SetAdminState answer UNIMPLEMENTED; resiliency mode is recorded, not applied.",
+		"Domain limits the model has no source for are fixed (1024 multicast groups, as NVOS reports its default partition's limit; each partition reserves its limit from them and a create that would exceed them answers NMX_ST_RESOURCE_EXHAUSTED) or 0 (ALIDs, line rate); max partitions is the GPU count.",
 		"No client-certificate (mTLS) authentication: RMS's ConfigureSwitchCertificate is not enforced here.",
 		"GPU fabric GUIDs are reported by no other twin surface yet (a host's NVML would report them at vm fidelity).",
 		"gRPC server reflection is served from the obtained definition for tooling; a real controller may not serve it.",

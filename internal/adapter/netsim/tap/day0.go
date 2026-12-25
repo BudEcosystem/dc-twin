@@ -1,6 +1,7 @@
 package tap
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -91,11 +92,18 @@ func (p *Plan) Day0Design(m *model.Model) day0.Design {
 			s.Interfaces = append(s.Interfaces, day0.Interface{Name: ifn(u.Port), Model: u.Port, Speed: speed[u.Port], Kind: "unnumbered", Peer: u.PeerName})
 		}
 		for _, sv := range c.Service {
-			s.Interfaces = append(s.Interfaces, day0.Interface{Name: ifn(sv.Port), Model: sv.Port, Speed: speed[sv.Port], Kind: "service", Address: sv.Gateway.String()})
+			f := day0.Interface{Name: ifn(sv.Port), Model: sv.Port, Speed: speed[sv.Port], Kind: "service", Address: sv.Gateway.String()}
+			if sv.Host.IsValid() {
+				f.PeerAddr = sv.Host.String()
+			}
+			for _, r := range sv.Serves {
+				f.Routes = append(f.Routes, r.Prefix.String())
+			}
+			s.Interfaces = append(s.Interfaces, f)
 		}
 		for _, v := range c.Vlans {
 			id, _ := strconv.Atoi(strings.TrimPrefix(v.Name, "Vlan"))
-			dv := day0.Vlan{Name: v.Name, ID: id, Network: v.Network, Gateway: v.Gateway.String()}
+			dv := day0.Vlan{Name: v.Name, ID: id, Network: v.Network, Gateway: v.Gateway.String(), Purpose: v.Purpose}
 			for _, r := range v.Relay {
 				dv.Relay = append(dv.Relay, r.String())
 			}
@@ -108,9 +116,26 @@ func (p *Plan) Day0Design(m *model.Model) day0.Design {
 		sort.Slice(s.Interfaces, func(i, j int) bool { return s.Interfaces[i].Name < s.Interfaces[j].Name })
 		d.Switches = append(d.Switches, s)
 	}
+	// a peer that is not in the design (an emulated BlueField, whose HBN names its ports p0_if,
+	// p1_if) by its physical port, as cabling.csv names it (D86)
+	physical := map[string]string{}
+	for _, lp := range p.Links {
+		for _, e := range []struct {
+			sp      *SwitchPlan
+			os, phy string
+		}{{lp.A, lp.APort, lp.Link.A.Name}, {lp.B, lp.BPort, lp.Link.B.Name}} {
+			if e.sp != nil && e.sp.Config.Native {
+				physical[e.sp.Config.Hostname+":"+e.os] = e.sp.Config.Hostname + ":" + e.phy
+			}
+		}
+	}
 	// the peers' interface names, now every switch is known
 	for i := range d.Switches {
 		for j, it := range d.Switches[i].Interfaces {
+			if phy, ok := physical[it.Peer]; ok {
+				d.Switches[i].Interfaces[j].Peer = phy
+				continue
+			}
 			host, port, ok := strings.Cut(it.Peer, ":")
 			if sp := byHost[host]; ok && sp != nil {
 				if n := osName(sp, port); n != "" {
@@ -149,28 +174,37 @@ func (p *Plan) Day0Design(m *model.Model) day0.Design {
 			BDevice: name(l.B.Device), BPort: l.B.Name, BIf: ifName(l.B), Speed: l.A.Speed})
 	}
 	sort.Slice(d.Cables, func(i, j int) bool { return d.Cables[i].ID < d.Cables[j].ID })
-	seen := map[string]bool{}
+	// one management network per segment a factory switch's management port leases on: a rack's,
+	// or an OOB switch's own (D97), with the switch that holds its gateway and the switches that
+	// lease on it
+	byKey := map[string]*day0.MgmtNet{}
+	var order []string
 	for _, mp := range p.Mgmt {
-		var seg *BridgePlan
-		if mp.Bridge != nil {
-			seg = mp.Bridge
-		}
-		key := mp.Network + "|" + mp.Rack
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
 		mn := day0.MgmtNet{Network: mp.Network, Rack: mp.Rack}
-		if seg != nil {
-			mn.Prefix, mn.Gateway = seg.Segment.Prefix.String(), seg.Segment.Gateway.String()
-		} else if mp.OOB != nil {
+		if n := m.Networks[mp.Network]; n != nil {
+			mn.Purpose = n.Purpose
+		}
+		switch {
+		case mp.Bridge != nil:
+			mn.Prefix, mn.Gateway = mp.Bridge.Segment.Prefix.String(), mp.Bridge.Segment.Gateway.String()
+		case mp.OOB != nil:
 			for _, v := range mp.OOB.Config.Vlans {
-				if v.Network == mp.Network && v.Rack == mp.Rack {
-					mn.Prefix, mn.Gateway = v.Gateway.Masked().String(), v.Gateway.Addr().String()
+				if v.Network == mp.Network && slices.Contains(v.Ports, mp.Peer.Name) {
+					mn.Prefix, mn.Gateway, mn.Rack = v.Gateway.Masked().String(), v.Gateway.Addr().String(), v.Rack
+					mn.GatewaySwitch = mp.OOB.Config.Hostname
 				}
 			}
 		}
-		d.Mgmt = append(d.Mgmt, mn)
+		key := mn.Network + "|" + mn.Prefix + "|" + mn.Rack
+		if byKey[key] == nil {
+			byKey[key] = &mn
+			order = append(order, key)
+		}
+		byKey[key].Switches = append(byKey[key].Switches, mp.Switch.Config.Hostname)
+	}
+	for _, key := range order {
+		sort.Strings(byKey[key].Switches)
+		d.Mgmt = append(d.Mgmt, *byKey[key])
 	}
 	return d
 }

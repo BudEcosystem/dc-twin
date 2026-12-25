@@ -897,3 +897,194 @@ func TestAStackLeasedBMCIsReachableOnlyOnceLeased(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// TestHGXFirmwareFollowsTheModel: a Supermicro HGX host's captured GPU, NVSwitch and NIC inventory
+// members are the model's gpu, nvswitch and nic firmware (D109), so an activated update moves them.
+func TestHGXFirmwareFollowsTheModel(t *testing.T) {
+	tw, a := up(t)
+	d := dev(tw, "site-1/hall-a/b02/server-01")
+	if d == nil {
+		t.Fatal("no b02/server-01 in lab-model")
+	}
+	version := func(id string) string {
+		doc, ok := a.Get(d.Path, "/redfish/v1/UpdateService/FirmwareInventory/"+id)
+		if !ok {
+			t.Fatalf("%s not served", id)
+		}
+		v, _ := doc["Version"].(string)
+		return v
+	}
+	for id, want := range map[string]string{"HGX_FW_GPU_SXM_3": "96.00.61.00.01", "GPU3": "96.00.61.00.01",
+		"HGX_FW_NVSwitch_1": "96.10.35.00.01", "NIC4": "28.37.10.14", "BMC": "11.01.01"} {
+		if got := version(id); got != want {
+			t.Errorf("%s: %q, want %q", id, got, want)
+		}
+	}
+	d.State.Firmware["gpu"].Staged = "96.00.9F.00.01"
+	tw.Engine.ActivateFirmware(d.Path, 0)
+	for _, id := range []string{"HGX_FW_GPU_SXM_1", "HGX_FW_GPU_SXM_8", "GPU5"} {
+		if got := version(id); got != "96.00.9F.00.01" {
+			t.Errorf("after activation %s: %q", id, got)
+		}
+	}
+	if got := version("HGX_FW_NVSwitch_0"); got != "96.10.35.00.01" {
+		t.Errorf("NVSwitch moved with the GPUs: %q", got)
+	}
+}
+
+// TestHGXServesItsGPUs: a captured tree without GPU processors serves the model's (D109): each GPU
+// with its serial, a chassis with temperature and power sensors, an Xid's health and SEL entry,
+// and a Processor.Reset that clears what a GPU reset recovers.
+func TestHGXServesItsGPUs(t *testing.T) {
+	tw, a := up(t)
+	d := dev(tw, "site-1/hall-a/b02/server-01")
+	if tw.Engine.DeviceView(d)["power"] != model.On {
+		t.Skip("b02/server-01 is not on at start")
+	}
+	var procs struct{ Members []map[string]string }
+	getJSON(t, a, d, "/redfish/v1/Systems/1/Processors", &procs)
+	gpus, cpuSerials := 0, 0
+	for _, m := range procs.Members {
+		var p map[string]any
+		getJSON(t, a, d, m["@odata.id"], &p)
+		switch p["ProcessorType"] {
+		case "GPU":
+			gpus++
+			if s, _ := p["SerialNumber"].(string); len(s) != 13 {
+				t.Errorf("%s serial %q", m["@odata.id"], s)
+			}
+		case "CPU":
+			if s, _ := p["SerialNumber"].(string); s != "" {
+				cpuSerials++
+			}
+		}
+	}
+	if gpus != 8 || cpuSerials != 2 {
+		t.Fatalf("Processors: %d GPUs, %d CPUs with serials", gpus, cpuSerials)
+	}
+	var chs struct{ Members []map[string]string }
+	getJSON(t, a, d, "/redfish/v1/Chassis", &chs)
+	found := false
+	for _, m := range chs.Members {
+		found = found || m["@odata.id"] == "/redfish/v1/Chassis/HGX_GPU_SXM_3"
+	}
+	if !found {
+		t.Fatal("Chassis does not list HGX_GPU_SXM_3")
+	}
+	var temp, pw map[string]any
+	getJSON(t, a, d, "/redfish/v1/Chassis/HGX_GPU_SXM_3/Sensors/HGX_GPU_SXM_3_TEMP_0", &temp)
+	getJSON(t, a, d, "/redfish/v1/Chassis/HGX_GPU_SXM_3/Sensors/HGX_GPU_SXM_3_Power_0", &pw)
+	if _, ok := temp["Reading"].(float64); !ok || temp["ReadingUnits"] != "Cel" {
+		t.Errorf("temperature sensor: %v", temp)
+	}
+	if v, _ := pw["Reading"].(float64); v <= 0 {
+		t.Errorf("power sensor: %v", pw)
+	}
+	// an Xid 48 on the third GPU: Critical on its processor, an entry in the SEL
+	logs := len(d.State.Log)
+	if _, err := tw.Engine.Inject(d.Path+"/gpu-2", "nvidia/xid/xid-48", nil, "", schema.EventSource{Class: "user"}); err != nil {
+		t.Fatal(err)
+	}
+	var p map[string]any
+	getJSON(t, a, d, "/redfish/v1/Systems/1/Processors/GPU_SXM_3", &p)
+	if st, _ := p["Status"].(map[string]any); st["Health"] != "Critical" {
+		t.Fatalf("GPU_SXM_3 after Xid 48: %v", p["Status"])
+	}
+	if len(d.State.Log) <= logs || d.State.Log[len(d.State.Log)-1].Service != "SEL" {
+		t.Fatalf("no SEL entry for the Xid")
+	}
+	// Processor.Reset clears it
+	c := connect(t, a, d)
+	resp, err := c.Post("/redfish/v1/Systems/1/Processors/GPU_SXM_3/Actions/Processor.Reset", map[string]any{"ResetType": "ForceRestart"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	getJSON(t, a, d, "/redfish/v1/Systems/1/Processors/GPU_SXM_3", &p)
+	if st, _ := p["Status"].(map[string]any); st["Health"] != "OK" {
+		t.Fatalf("GPU_SXM_3 after Processor.Reset: %v", p["Status"])
+	}
+	if f := tw.Engine.Faults(d.Path + "/gpu-2"); len(f) != 0 {
+		t.Fatalf("faults left after reset: %v", f)
+	}
+}
+
+// A Supermicro BMC's system event log is Log1, not SEL: the twin's entries go there after the
+// capture's, numbered after its highest id, so a reader that keeps the last id it read sees
+// every power transition (Foundry T47, NCP BFX03-03). Clearing the manager's maintenance log
+// leaves them.
+func TestSupermicroLogsPowerInLog1(t *testing.T) {
+	tw, a := up(t)
+	d := dev(tw, "site-1/hall-a/b02/server-01")
+	const entries = "/redfish/v1/Systems/1/LogServices/Log1/Entries"
+	type entry struct{ ID, MessageID, Created string }
+	read := func() []entry {
+		var col struct {
+			Members []struct {
+				ID        string `json:"Id"`
+				MessageID string `json:"MessageId"`
+				Created   string
+			}
+		}
+		getJSON(t, a, d, entries, &col)
+		var out []entry
+		for _, m := range col.Members {
+			out = append(out, entry{m.ID, m.MessageID, m.Created})
+		}
+		return out
+	}
+	captured := len(read())
+	if captured == 0 {
+		t.Fatal("the capture's Log1 is empty")
+	}
+	waitPower := func(want string) {
+		deadline := time.Now().Add(10 * time.Second)
+		for tw.Engine.DeviceView(d)["power"] != want && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	start := time.Now().Add(-time.Minute)
+	for _, rt := range []string{"ForceOff", "On", "ForceRestart"} {
+		if st, _, _ := send(t, a, d, "POST", "/redfish/v1/Systems/1/Actions/ComputerSystem.Reset", `{"ResetType":"`+rt+`"}`); st >= 300 {
+			t.Fatalf("%s: %d", rt, st)
+		}
+		if rt == "ForceOff" {
+			waitPower(model.Off)
+		} else {
+			waitPower(model.On)
+		}
+	}
+	got := read()
+	var ids []string
+	last := 0
+	for _, e := range got[captured:] {
+		n, err := strconv.Atoi(e.ID)
+		if err != nil || n <= last || n <= captured {
+			t.Fatalf("entry id %q after %d (captured %d): ids must be numeric and grow", e.ID, last, captured)
+		}
+		last = n
+		if c, err := time.Parse(time.RFC3339, e.Created); err != nil || c.Before(start) {
+			t.Fatalf("entry %s Created %q is not now", e.ID, e.Created)
+		}
+		ids = append(ids, e.MessageID)
+	}
+	want := []string{"OpenBMC.0.1.DCPowerOff", "OpenBMC.0.1.DCPowerOn", "OpenBMC.0.1.SystemRestart"}
+	if strings.Join(ids, ",") != strings.Join(want, ",") {
+		t.Fatalf("Log1 twin entries %v, want %v", ids, want)
+	}
+	var one map[string]any
+	getJSON(t, a, d, entries+"/"+got[len(got)-1].ID, &one)
+	if one["MessageId"] != "OpenBMC.0.1.SystemRestart" {
+		t.Fatalf("GET of the last entry: %v", one)
+	}
+	getJSON(t, a, d, entries+"/1", &one)
+	if one["Id"] != "1" || one["Created"] == "" {
+		t.Fatalf("captured entry 1: %v", one)
+	}
+	if st, _, _ := send(t, a, d, "POST", "/redfish/v1/Managers/1/LogServices/Log1/Actions/LogService.ClearLog", `{}`); st >= 300 {
+		t.Fatalf("ClearLog: %d", st)
+	}
+	if n := len(read()); n != len(got) {
+		t.Fatalf("clearing the manager's log changed the system's: %d entries, was %d", n, len(got))
+	}
+}

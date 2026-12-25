@@ -129,7 +129,9 @@ func (e *Engine) setPower(d *model.Device, to string, src schema.EventSource, ca
 	d.State.Power = to
 	d.State.PowerSince = e.now
 	sev := ""
-	return e.stateEvent(d.Path, "power", from, to, src, cause, sev)
+	c := e.stateEvent(d.Path, "power", from, to, src, cause, sev)
+	e.powerLog(d, to, c)
+	return c
 }
 
 func (e *Engine) rackEnv(r *model.Rack) map[string]any {
@@ -205,6 +207,7 @@ func (e *Engine) warmReset(d *model.Device, src schema.EventSource, cause uint64
 	d.State.Booted, d.State.BootedSince = "reset", e.now
 	c := e.commit(schema.Event{Kind: "state", Source: src, Path: d.Path, Cause: cause,
 		State: &schema.EventState{Field: "boot", From: from, To: "reset"}, Message: "warm reset: power stays on"})
+	e.powerLog(d, "reset", c)
 	reset := func() {
 		if d.State.Power != model.On || !d.State.PowerSince.Equal(since) || d.State.Booted != "reset" {
 			return
@@ -267,6 +270,9 @@ func (e *Engine) poweredOn(d *model.Device, c uint64, reset bool) {
 func (e *Engine) poweredOff(d *model.Device, c uint64) {
 	d.State.Booted, d.State.BootedSince = "", e.now
 	for _, ch := range d.Children {
+		if ch.OnStandby() {
+			continue // a DPU on the host's standby power keeps running (D103)
+		}
 		e.powerOff(ch, behaviourSrc, c, false, nil)
 	}
 	e.fireTrigger(d, "device.powerOff", c)
@@ -358,7 +364,13 @@ func (e *Engine) restoreAC(d *model.Device, cause uint64, then func()) {
 	d.State.AC = true
 	e.stateEvent(d.Path, "ac", false, true, behaviourSrc, cause, "")
 	for _, ch := range d.Children {
-		e.restoreAC(ch, cause, nil)
+		ch := ch
+		var up func()
+		if ch.OnStandby() {
+			// standby power returns with the input: the DPU boots without waiting for its host (D103)
+			up = func() { _ = e.powerOn(ch, behaviourSrc, cause, true) }
+		}
+		e.restoreAC(ch, cause, up)
 	}
 	if !d.HasBMC() {
 		if then != nil {

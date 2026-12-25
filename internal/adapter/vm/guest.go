@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/BudEcosystem/dc-twin/internal/adapter/ipmi"
 	"github.com/BudEcosystem/dc-twin/internal/inhost"
 )
 
@@ -224,7 +225,7 @@ func consoleSocket(stateDir, devicePath string) string {
 	return filepath.Join(runDir(dir, stateDir+"|"+devicePath), "console.sock")
 }
 
-func init() { inhost.ConsoleSocket = consoleSocket }
+func init() { inhost.ConsoleSocket, ipmi.ConsoleSocket = consoleSocket, consoleSocket }
 
 // GuestCmdline is the kernel command line of the twin's guest, after console=.
 const GuestCmdline = "printk.devkmsg=on"

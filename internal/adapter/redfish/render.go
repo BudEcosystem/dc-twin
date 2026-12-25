@@ -43,6 +43,7 @@ type snapshot struct {
 	sensors                         map[string]float64
 	faultSets                       map[string]any
 	secureBoot, lockdown            bool
+	protocols                       map[string]bool // the BMC's network protocols, on or off (D88)
 	slotIndex                       int
 	model                           string
 	now                             time.Time
@@ -87,6 +88,10 @@ func (b *bmc) snapshot() snapshot {
 			s.model = d.Profile.Spec.Identity.Model
 		}
 	})
+	s.protocols = map[string]bool{}
+	for _, name := range managerProtocols {
+		s.protocols[name] = e.ProtocolEnabled(b.dev, name)
+	}
 	s.sessions = e.Sessions(b.dev)
 	s.health = e.Health(b.dev)
 	up, _, _ := e.BMCBehaviour(b.dev)
@@ -140,6 +145,9 @@ func (r *renderer) render(path string) (map[string]any, bool) {
 	if fw, ok := r.firmwareBootDoc(path); ok { // a vm host's firmware's own (vmboot.go)
 		return fw, true
 	}
+	if g, ok := r.gpuDoc(path); ok { // the model's GPUs a captured tree does not list (accel.go)
+		return g, true
+	}
 	dpu, isDPU := b.dpuIndex(path)
 	if isDPU && dpu >= len(b.dpus) {
 		return nil, false // the capture's host has a DPU this model's does not
@@ -161,11 +169,13 @@ func (r *renderer) render(path string) (map[string]any, bool) {
 	if p, ok := r.snap.patches[path]; ok {
 		deepMerge(doc, p)
 	}
+	r.protocolsOnto(path, doc)
 	r.bind(path, doc)
 	r.bindCapturedDrive(path, doc)
 	b.modelStorageCollection(path, doc)
 	b.dropAbsentDrives(doc)
 	r.firmwareBootOrder(path, doc) // a vm host's boot order: its firmware's (vmboot.go)
+	r.gpuMembers(path, doc)
 	for _, o := range b.dialect.Spec.Overlays {
 		if ok, _ := matchPath(o.Path, path); !ok {
 			continue
@@ -634,8 +644,21 @@ func taskStatus(state string) string {
 	return "OK"
 }
 
-// logPath recognises the system event log the twin writes to (SEL or EventLog).
+// logPath recognises the system event log the twin writes to: the dialect's eventLog, or else
+// the one named SEL or EventLog. An entry of the dialect's eventLog the capture holds is served
+// from the capture.
 func (b *bmc) logPath(path string) (service, entry string, ok bool) {
+	if base := b.dialect.Spec.EventLog; base != "" {
+		if path == base {
+			return base, "", true
+		}
+		if id, found := strings.CutPrefix(path, base+"/"); found {
+			if n, err := strconv.Atoi(id); err == nil && n > b.capturedLogMax() {
+				return base, id, true
+			}
+		}
+		return "", "", false
+	}
 	for _, svc := range []string{"SEL", "EventLog", "Sel"} {
 		for _, root := range []string{b.dialect.Spec.System, b.dialect.Spec.Manager} {
 			if root == "" {
@@ -653,12 +676,42 @@ func (b *bmc) logPath(path string) (service, entry string, ok bool) {
 	return "", "", false
 }
 
+// capturedLogMax is the highest numeric id among the captured entries of the dialect's
+// eventLog: the twin's entries there are numbered after it, so a reader that keeps the last id
+// it read sees each new one as newer (Foundry T47).
+func (b *bmc) capturedLogMax() int {
+	b.logMaxOnce.Do(func() {
+		doc, _ := b.tree.get(b.dialect.Spec.EventLog)
+		members, _ := doc["Members"].([]any)
+		for _, m := range members {
+			mm, _ := m.(map[string]any)
+			id := fmt.Sprint(mm["Id"])
+			if id == "" || id == "<nil>" {
+				ref := fmt.Sprint(mm["@odata.id"])
+				id = ref[strings.LastIndex(ref, "/")+1:]
+			}
+			if n, err := strconv.Atoi(id); err == nil && n > b.logMax {
+				b.logMax = n
+			}
+		}
+	})
+	return b.logMax
+}
+
+// logID is the id the twin's log entry l has: numbered after the capture's in a dialect's
+// eventLog, twin-<n> otherwise.
+func (b *bmc) logID(l model.LogEntry) string {
+	if b.dialect.Spec.EventLog != "" {
+		return strconv.Itoa(b.capturedLogMax() + l.ID)
+	}
+	return "twin-" + strconv.Itoa(l.ID)
+}
+
 func (r *renderer) logResource(path, base, entry string) (map[string]any, bool) {
 	logs := r.snap.logs
 	if entry != "" {
-		n, _ := strconv.Atoi(strings.TrimPrefix(entry, "twin-"))
 		for _, l := range logs {
-			if l.ID == n {
+			if r.b.logID(l) == entry {
 				return logEntry(base+"/"+entry, entry, l), true
 			}
 		}
@@ -674,7 +727,11 @@ func (r *renderer) logResource(path, base, entry string) (map[string]any, bool) 
 		members = nil
 	}
 	for _, l := range logs {
-		members = append(members, logEntry(base+"/twin-"+strconv.Itoa(l.ID), "twin-"+strconv.Itoa(l.ID), l))
+		if l.Service != "SEL" {
+			continue
+		}
+		id := r.b.logID(l)
+		members = append(members, logEntry(base+"/"+id, id, l))
 	}
 	if members == nil {
 		members = []any{}
@@ -892,4 +949,21 @@ func (b *bmc) scrubCompactMAC(s string) string {
 		return strings.ToUpper(out)
 	}
 	return out
+}
+
+// managerProtocols are the Manager's network protocols a stack can turn on and off (D88).
+var managerProtocols = []string{"IPMI", "SSH", "HTTP"}
+
+// protocolsOnto gives a captured Manager's NetworkProtocol the protocols' state: what a stack set,
+// else the profile's (IPMI is on only where the twin serves it), for the protocols it lists.
+func (r *renderer) protocolsOnto(path string, doc map[string]any) {
+	mgr, ok := strings.CutSuffix(path, "/NetworkProtocol")
+	if !ok || !isManager(mgr) {
+		return
+	}
+	for _, name := range managerProtocols {
+		if m, ok := doc[name].(map[string]any); ok {
+			m["ProtocolEnabled"] = r.snap.protocols[name]
+		}
+	}
 }

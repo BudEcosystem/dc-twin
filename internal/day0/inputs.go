@@ -152,9 +152,11 @@ type Plan struct {
 
 // PlanSwitch is one switch's part of the address plan.
 type PlanSwitch struct {
-	Path       string      `json:"path"`
-	Hostname   string      `json:"hostname"`
-	Serial     string      `json:"serial"`
+	Path     string `json:"path"`
+	Hostname string `json:"hostname"`
+	Serial   string `json:"serial"`
+	// MgmtMAC is the management port's (eth0's) MAC, which a site reserves its address by (D86)
+	MgmtMAC    string      `json:"mgmtMAC,omitempty"`
 	Role       string      `json:"role"`
 	ASN        uint32      `json:"asn,omitempty"`
 	RouterID   string      `json:"routerId,omitempty"`
@@ -177,7 +179,7 @@ func planJSON(d Design) ([]byte, error) {
 		if vl == nil {
 			vl = []Vlan{}
 		}
-		p.Switches = append(p.Switches, PlanSwitch{Path: s.Path, Hostname: s.Hostname, Serial: s.Serial, Role: s.Role, ASN: s.ASN,
+		p.Switches = append(p.Switches, PlanSwitch{Path: s.Path, Hostname: s.Hostname, Serial: s.Serial, MgmtMAC: s.MgmtMAC, Role: s.Role, ASN: s.ASN,
 			RouterID: s.RouterID, Loopback: s.Loopback, EVPN: s.EVPN, Interfaces: ifs, Vlans: vl})
 	}
 	return jsonBytes(p)

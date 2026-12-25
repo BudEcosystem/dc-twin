@@ -13,11 +13,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/BudEcosystem/dc-twin/internal/adapter/netsim"
 	"github.com/BudEcosystem/dc-twin/internal/engine"
 	"github.com/BudEcosystem/dc-twin/internal/model"
 	"github.com/BudEcosystem/dc-twin/internal/schema"
@@ -39,8 +41,11 @@ type front struct {
 
 	// TLS identity: the factory certificate (estate CA, naming the BMC's host name and lease),
 	// or the one a stack installed with ReplaceCertificate, and a CSR's pending key.
-	factory     *tls.Certificate
-	factoryFor  string
+	factory    *tls.Certificate
+	factoryFor string
+	// dialed is the BMC's own address the last TLS client dialed (D100): the factory
+	// certificate names it too
+	dialed      string
 	installed   *tls.Certificate
 	installedPM string
 	pendingKey  *ecdsa.PrivateKey
@@ -143,7 +148,14 @@ func (f *front) setUpstream(up string) {
 // replaced it, else the factory one; a client certificate is requested whenever TLS
 // authentication is on, and checked against the Truststore by the handler (bmcweb verifies the
 // peer when TLS auth is enabled and falls back to other methods when none is presented).
-func (f *front) tlsConfig(*tls.ClientHelloInfo) (*tls.Config, error) {
+func (f *front) tlsConfig(h *tls.ClientHelloInfo) (*tls.Config, error) {
+	if h != nil && h.Conn != nil {
+		if ip := netsim.LocalIP(h.Conn.LocalAddr()); ip != "" {
+			f.mu.Lock()
+			f.dialed = ip
+			f.mu.Unlock()
+		}
+	}
 	cert, err := f.serverCert()
 	if err != nil {
 		return nil, err
@@ -170,12 +182,15 @@ func (f *front) serverCert() (*tls.Certificate, error) {
 	if f.installed != nil {
 		return f.installed, nil
 	}
-	ip := f.siteIP()
+	site := f.siteIP()
+	ip := site + "," + f.dialed
 	if f.factory == nil || f.factoryFor != ip {
 		host := hostName(f.dev)
 		var ips []string
-		if ip != "" {
-			ips = append(ips, ip)
+		for _, a := range []string{site, f.dialed} {
+			if a != "" && !slices.Contains(ips, a) {
+				ips = append(ips, a)
+			}
 		}
 		c, err := f.a.rt.Net.Certificate(host, []string{host}, ips)
 		if err != nil {

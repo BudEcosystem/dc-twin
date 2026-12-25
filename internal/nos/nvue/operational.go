@@ -37,6 +37,10 @@ func (s *Server) operational(r *http.Request, p []string) (any, bool, error) {
 		v = s.system()
 	case len(p) == 2 && p[0] == "system" && p[1] == "ztp":
 		v, err = s.ztp(ctx)
+	case len(p) == 2 && p[0] == "system" && p[1] == "image":
+		v = s.imageShow()
+	case len(p) == 3 && p[0] == "system" && p[1] == "image" && p[2] == "files":
+		v = s.imageFiles()
 	case len(p) >= 1 && p[0] == "platform":
 		var found bool
 		if v, found = Get(s.platform(), p[1:]); !found {

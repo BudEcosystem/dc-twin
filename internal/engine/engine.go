@@ -53,6 +53,8 @@ type Engine struct {
 	chaosRate  float64
 	chaosFault []string
 	incidents  []schema.Event
+	// nvramPath is where BMCs' kept state is saved once KeepNVRAM has run (nvram.go, D96)
+	nvramPath  string
 	hooks      Hooks
 	stop       chan struct{}
 	started    time.Time

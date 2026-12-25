@@ -95,6 +95,7 @@ type Server struct {
 
 	run       Runner
 	actions   Actions
+	img       images // the switch's image partitions and image actions (image.go)
 	started   time.Time
 	notify    func(Event)
 	onApplied func()
@@ -315,6 +316,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(path) > 0 && path[0] == "revision" {
 		s.revision(w, r, path[1:])
+		return
+	}
+	if len(path) == 2 && path[0] == "action" && r.Method == http.MethodGet {
+		s.actionStatus(w, path[1])
 		return
 	}
 	if len(path) > 0 && path[0] == "dctwin" {

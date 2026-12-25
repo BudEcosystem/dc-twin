@@ -224,6 +224,14 @@ func selRecord(id uint16, l model.LogEntry) []byte {
 		stype, offset = 0x08, 0x01 // power supply: failure detected
 	case "OutputLost", "PowerSupplyInputLost":
 		stype, offset = 0x08, 0x03 // power supply: input lost
+	case "DCPowerOff":
+		stype, offset = 0x09, 0x00 // power unit: power off / power down
+	case "DCPowerOn":
+		stype, offset = 0x09, 0x80 // power unit: power off / power down, deasserted
+	case "SystemRestart":
+		stype, offset = 0x1D, 0x07 // system boot / restart initiated: system restart
+	case "SystemPowerOnFailed":
+		stype, offset = 0x09, 0x05 // power unit: soft power control failure (did not turn on)
 	case "LeakDetected":
 		stype, offset = 0x12, 0x02
 	case "DriveFailure":

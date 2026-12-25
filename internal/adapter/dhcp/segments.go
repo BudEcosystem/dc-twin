@@ -58,6 +58,7 @@ type addressing struct {
 	scheme   string
 	stride   int
 	capacity int // /24 segments the CIDR holds
+	needed   int // /24s the racks' segments can reach, from the bottom of the CIDR
 	hallBase map[*model.Hall]int
 	why      string
 }
@@ -114,6 +115,7 @@ func planAddressing(m *model.Model, n *model.Network) *addressing {
 			a.why += fmt.Sprintf("; even this needs %d, so racks past the %dth /24 have no segment", n, a.capacity)
 		}
 	}
+	a.needed = needed(a.stride)
 	base := 0
 	for _, h := range m.Halls {
 		a.hallBase[h] = base
@@ -314,4 +316,29 @@ func staticOffset(switches []*model.Device, sw *model.Device, swPort *model.Port
 		off += portsOf(s)
 	}
 	return 0
+}
+
+// UplinkSegment is a segment that belongs to no rack: the k-th /24 counted down from the top of
+// the network's CIDR, above every /24 a rack's segment can take. A real switch that relays the
+// management ports of other switches (an OOB aggregation switch serving the rack management
+// switches' own ports) leases them on it, apart from the racks' segments those switches serve in
+// turn (D97). Rack is empty and Switches names the switch.
+func UplinkSegment(m *model.Model, network, switchPath string, k int) (Segment, error) {
+	n := m.Networks[network]
+	if n == nil {
+		return Segment{}, fmt.Errorf("no network %s", network)
+	}
+	a := planAddressing(m, n)
+	if a.scheme != schemeOrdinal && a.scheme != schemeCompact {
+		return Segment{}, fmt.Errorf("network %s: %s", network, a.why)
+	}
+	i := a.capacity - 1 - k
+	if i < a.needed {
+		return Segment{}, fmt.Errorf("network %s: %s holds no /24 above the racks' segments for %s", network, a.cidr, switchPath)
+	}
+	b := a.cidr.Addr().As4()
+	v := binary.BigEndian.Uint32(b[:]) + uint32(i)*256
+	binary.BigEndian.PutUint32(b[:], v)
+	pfx := netip.PrefixFrom(netip.AddrFrom4(b), 24)
+	return Segment{Network: network, Index: i, Prefix: pfx, Gateway: pfx.Addr().Next(), Switches: []string{switchPath}}, nil
 }

@@ -300,6 +300,13 @@ func UpEstate(est *schema.Estate, file string, reg *pack.Registry, opt Options) 
 		t.Adapters = append(t.Adapters, a)
 		peersMu.Unlock()
 	}
+	// what a stack set on the BMCs in a previous run on this state directory, as their NVRAM
+	// keeps it (D96): after the adapters seeded their factory state
+	if restored, err := eng.KeepNVRAM(opt.StateDir); err != nil {
+		eng.Incident("nvram", "BMC NVRAM not restored (D96): "+err.Error())
+	} else if len(restored) > 0 && opt.Log != nil {
+		opt.Log.Info("BMC NVRAM restored (D96)", "devices", len(restored))
+	}
 	eng.Start()
 	_ = n.Write()
 	_ = writeStackInputs(t)

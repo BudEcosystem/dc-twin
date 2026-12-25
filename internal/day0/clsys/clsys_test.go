@@ -81,7 +81,8 @@ func TestReboot(t *testing.T) {
 	}
 }
 
-// The release os-release says: ONIE's installed image's, else the switch's identity's.
+// The release os-release says: an image upgrade's, else ONIE's installed image's, else the
+// switch's identity's.
 func TestRelease(t *testing.T) {
 	root := t.TempDir()
 	for _, d := range []string{"etc/dctwin", "var/lib/dctwin/onie", "etc"} {
@@ -112,6 +113,14 @@ func TestRelease(t *testing.T) {
 	b, _ := os.ReadFile(filepath.Join(root, "etc/os-release"))
 	if !strings.Contains(string(b), "VERSION_ID=5.14.0\n") || !strings.Contains(string(b), `NAME="Cumulus Linux"`) {
 		t.Errorf("os-release:\n%s", b)
+	}
+	// an image upgrade's partition booted (NVUE's system image actions, D89) wins
+	if err := os.MkdirAll(filepath.Join(root, "var/lib/dctwin/image"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write("var/lib/dctwin/image/status.json", `{"version": "5.15.1", "partition": "partition2"}`)
+	if v := Release(root); v != "5.15.1" {
+		t.Errorf("image upgrade: %q", v)
 	}
 }
 

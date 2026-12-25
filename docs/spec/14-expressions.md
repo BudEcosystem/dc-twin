@@ -94,6 +94,7 @@ as `other`.
 | `dpu.rshim.set` · `dpu.mode.set` | BlueField OEM: rshim enable, DPU/NIC mode (D51) |
 | `media.insert` · `media.eject` | VirtualMedia |
 | `bmc.reset` · `bmc.defaults` · `bmc.clock` | Manager.Reset, ResetToDefaults; Manager `DateTime` set |
+| `bmc.protocol` | ManagerNetworkProtocol PATCH: IPMI, SSH, HTTP turned on or off (D88); iDRAC's `IPMILan.1.Enable` |
 | `network.read` | Manager and System EthernetInterfaces, NetworkDeviceFunctions, Ports |
 | `erase.start` | SecureErase, Drive.SecureErase |
 | `facility.isolate` · `facility.release` | An integration's request to the BMS to isolate a rack (electrical or liquid), and its release |

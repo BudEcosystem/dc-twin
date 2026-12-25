@@ -41,7 +41,7 @@ func compileModelFor(t *testing.T, est *schema.Estate, hostArch string) *model.M
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := compile.Compile(est, reg, compile.Options{HostArch: hostArch})
+	res, err := compile.Compile(est, reg, compile.Options{HostArch: hostArch, AllowTCG: true}) // a test plans, it runs no guest
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -693,5 +693,64 @@ func TestPlanClos3TierNVUE(t *testing.T) {
 	}
 	if roles["n01-core-1"] != "super-spine" || roles["n01-spine-1"] != "spine" || roles["n01-leaf-r01-1"] != "leaf" {
 		t.Errorf("design roles: %v", roles)
+	}
+}
+
+// An egress attach (D91) is the fabric's way to the internet: a namespace reaching the fabric by
+// its routes, at the spine of tap-dpu's estate (the tenant machines behind BlueFields), whose port
+// the spine routes 0.0.0.0/0 to, its BGP carrying the route across the fabric; at most one, never
+// a container's, and never without routes.
+func TestPlanEgress(t *testing.T) {
+	est := loadEstate(t, "tap-dpu.yaml")
+	m := compileModelFor(t, est, "x86_64")
+	eg := &est.Spec.Adapters.Network.Attach[0]
+	eg.Egress, eg.Routes = true, []string{"10.0.0.0/8"}
+	p, err := BuildPlan(m, est, nil, "x86_64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ap *AttachPlan
+	for _, a := range p.Attach {
+		if a.Egress {
+			ap = a
+		}
+	}
+	if ap == nil || ap.Netns != "dctwin-probe-test" || len(ap.Routes) != 1 {
+		t.Fatalf("the egress attach: %+v", ap)
+	}
+	tree, err := nvue.Startup(ap.Switch.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := nvue.Render(tree, ap.Switch.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frr := files.FRR
+	if !strings.Contains(frr, "ip route 0.0.0.0/0 10.90.1.10") || !strings.Contains(frr, "redistribute static") {
+		t.Errorf("the spine does not route 0.0.0.0/0 to the egress and carry it in BGP:\n%s", frr)
+	}
+
+	nosEst := loadEstate(t, "tap-nos.yaml")
+	nosModel := compileModel(t, nosEst)
+	for _, c := range []struct {
+		edit func(a, b *schema.Attachment)
+		want string
+	}{
+		{func(a, b *schema.Attachment) { b.Routes = nil }, "routes must name the fabric's prefixes"},
+		{func(a, b *schema.Attachment) { a.Egress = true; a.Routes = []string{"10.30.0.0/16"} }, "a netns"},
+		{func(a, b *schema.Attachment) { b.SiteGateway = true }, "different hosts"},
+		{func(a, b *schema.Attachment) { b.Egress = false; b.EgressFrom = "/proc/1/ns/net" }, "only on an egress attach"},
+		{func(a, b *schema.Attachment) {
+			a.Container, a.Netns, a.Egress, a.Routes = "", "other", true, []string{"10.30.0.0/16"}
+		}, "at most one"},
+	} {
+		est := loadEstate(t, "tap-nos.yaml")
+		a, b := &est.Spec.Adapters.Network.Attach[0], &est.Spec.Adapters.Network.Attach[1]
+		b.Egress, b.Routes = true, []string{"10.30.0.0/16"}
+		c.edit(a, b)
+		if _, err := BuildPlan(nosModel, est, nil, "aarch64"); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("want %q, got %v", c.want, err)
+		}
 	}
 }

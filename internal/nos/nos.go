@@ -364,6 +364,7 @@ func (p PanelPort) If() string {
 type Vlan struct {
 	Name    string // Vlan<id>, as SONiC names its VLAN interfaces
 	Network string
+	Purpose string // the network's (D94): bmc, switch-management, or empty
 	Rack    string
 	Gateway netip.Prefix // the segment's .1 with its prefix length
 	Ports   []string
@@ -383,6 +384,8 @@ type Routed struct {
 type Service struct {
 	Port    string
 	Gateway netip.Prefix
+	// Host is the attached host's address on the subnet (the far end)
+	Host netip.Addr
 	// Serves are prefixes the host answers for, routed to it (static routes the switch's BGP
 	// redistributes).
 	Serves []Static
@@ -576,6 +579,27 @@ func (e Entry) nvueStartScript(sw Switch) string {
 		w("command -v sshd >/dev/null 2>&1 && /usr/sbin/sshd || log 'no sshd in the image'")
 		w("# lldpd and rsyslog are started by NVUE's factory apply (service lldp, system syslog)")
 	}
+	// D102: Cumulus runs eth0's dhclient in VRF mgmt, so its lease's default route is VRF mgmt's.
+	// The twin's dhclient runs outside the VRF (a container cannot ip vrf exec), so this exit hook
+	// moves the default into the VRF eth0 is in; a factory switch's eth0, in no VRF, keeps it in
+	// the main table for ZTP.
+	w("mkdir -p /etc/dhcp/dhclient-exit-hooks.d")
+	w("cat > /etc/dhcp/dhclient-exit-hooks.d/dctwin-vrf <<'DCTWIN_VRF'")
+	w("# dc-twin (D102): eth0's default route in the VRF eth0 is in, as Cumulus's dhclient@mgmt has it")
+	w("if [ \"$interface\" = eth0 ] && [ -n \"$new_routers\" ]; then")
+	w("\tcase \"$reason\" in BOUND|RENEW|REBIND|REBOOT)")
+	w("\t\tdctwin_vrf=$(basename \"$(readlink /sys/class/net/eth0/master 2>/dev/null)\")")
+	w("\t\tif [ -n \"$dctwin_vrf\" ] && ip -d link show \"$dctwin_vrf\" 2>/dev/null | grep -q ' vrf table '; then")
+	w("\t\t\tfor dctwin_r in $new_routers; do")
+	w("\t\t\t\tip route replace default via $dctwin_r dev eth0 vrf $dctwin_vrf")
+	w("\t\t\t\tip route del default via $dctwin_r dev eth0 table main 2>/dev/null")
+	w("\t\t\t\tbreak")
+	w("\t\t\tdone")
+	w("\t\tfi")
+	w("\t\tunset dctwin_vrf dctwin_r;;")
+	w("\tesac")
+	w("fi")
+	w("DCTWIN_VRF")
 	w("# the DHCP relays NVUE configures, one line of /run/dctwin-relay each (\"<vrf> <dhcrelay's")
 	w("# arguments>\"): one dhcrelay per line, a tenant VRF's bound to it (dctwin-vrf-exec, as Cumulus")
 	w("# runs dhcrelay@<vrf>), each restarted when it ends; one that ends at once is retried every 30 s.")

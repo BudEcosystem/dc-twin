@@ -83,6 +83,7 @@ func (e *Engine) deviceView(d *model.Device) map[string]any {
 		"boot": map[string]any{"overrideTarget": d.State.Boot.OverrideTarget, "overrideEnabled": d.State.Boot.OverrideEnabled,
 			"overrideMode": d.State.Boot.OverrideMode, "httpBootUri": d.State.Boot.HTTPBootURI, "order": d.State.Boot.Order},
 		"lockdown": d.State.Lockdown, "secureBoot": d.State.SecureBoot, "volumes": vols,
+		"protocols": map[string]bool{"IPMI": protocolEnabled(d, "IPMI"), "SSH": protocolEnabled(d, "SSH"), "HTTP": protocolEnabled(d, "HTTP")},
 	}
 	if d.Parent != nil {
 		out["parent"] = d.Parent.Path

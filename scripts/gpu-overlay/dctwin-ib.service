@@ -1,0 +1,12 @@
+[Unit]
+Description=dc-twin: describe the emulated InfiniBand ports to the mlx5 stand-in (D106)
+After=systemd-modules-load.service systemd-udev-settle.service
+Before=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dctwin-ib
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

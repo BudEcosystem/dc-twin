@@ -517,6 +517,7 @@ func Render(t Tree, sw nos.Switch) (Files, error) {
 		for _, a := range keys(sub(vrfs, name, "loopback", "ip", "address")) {
 			w("    address %s", a)
 		}
+		vrfUnreachable(w, name)
 		w("")
 	}
 	if len(members) > 0 || len(bridgeVLANs) > 0 {
@@ -884,6 +885,7 @@ func renderMgmt(w func(string, ...any), it Tree) (bool, error) {
 		w("iface mgmt")
 		w("    address 127.0.0.1/8")
 		w("    vrf-table auto")
+		vrfUnreachable(w, "mgmt")
 		w("")
 	}
 	addrs := keys(sub(it, "ip", "address"))
@@ -908,6 +910,9 @@ func renderMgmt(w func(string, ...any), it Tree) (bool, error) {
 		// find this very shell, which carries it)
 		w("    post-up kill -0 $(cat /run/dhclient.%[1]s.pid 2>/dev/null) 2>/dev/null || dhclient -4 -nw -pf /run/dhclient.%[1]s.pid -lf /var/lib/dhcp/dhclient.%[1]s.leases %[1]s", nos.MgmtIf)
 		w("    pre-down dhclient -4 -x -pf /run/dhclient.%[1]s.pid %[1]s || true", nos.MgmtIf)
+		// the lease's default route belongs to VRF mgmt (D102): dhclient, outside the VRF, put
+		// it in the main table; its exit hook moves it on every lease after this (nos.go)
+		w("    post-up r=$(ip -4 route show default dev %[1]s table main | sed -n 's/.*via \\([0-9.]*\\).*/\\1/p' | head -n1); [ -z \"$r\" ] || { ip route replace default via $r dev %[1]s vrf mgmt && ip route del default via $r dev %[1]s table main; }; true", nos.MgmtIf)
 	case dhcp:
 		w("iface %s inet dhcp", nos.MgmtIf)
 	default:
@@ -927,4 +932,13 @@ func renderMgmt(w func(string, ...any), it Tree) (bool, error) {
 	}
 	w("")
 	return vrf == "mgmt", nil
+}
+
+// vrfUnreachable ends a VRF's routing table in an unreachable default, as Cumulus's ifupdown2
+// installs one in every VRF it creates (vrf-default-route, D102): a lookup that finds nothing in
+// the VRF fails there instead of falling through to the main table. Debian's ifupdown2, which
+// the NOS image runs, has no such policy, so the stanza installs it.
+func vrfUnreachable(w func(string, ...any), name string) {
+	w("    post-up ip route replace unreachable default metric 4278198272 vrf %s", name)
+	w("    post-up ip -6 route replace unreachable default metric 4278198272 vrf %s", name)
 }

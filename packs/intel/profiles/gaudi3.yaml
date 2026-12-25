@@ -34,7 +34,7 @@ spec:
     - { name: cpu-max, quantity: temperature, unit: C, warn: 90, crit: 100, source: cpu-max }
     - { name: power, quantity: power, unit: W, source: power }
   firmware:
-    - { component: bmc, baseline: "7.10.30.00", applyOn: reset }
+    - { component: bmc, baseline: "11.01.01", applyOn: reset }
     - { component: bios, baseline: "2.3.5", applyOn: reset }
   behaviours: { power: { onSeconds: 45, offSeconds: 12 }, boot: { postSeconds: 150 }, bmc: { bootSeconds: 90 } }
   faults: [generic/power, generic/bmc, generic/thermal, generic/link, generic/firmware, intel/gaudi, generic/storage]

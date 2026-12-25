@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -112,6 +113,80 @@ func (n *Net) loadOrCreateCA() error {
 // Certificate issues a leaf certificate for a device endpoint.
 func (n *Net) Certificate(cn string, names []string, ips []string) (tls.Certificate, error) {
 	return n.issue(cn, names, append(ips, "127.0.0.1"), x509.ExtKeyUsageServerAuth)
+}
+
+// ServerCerts issues an endpoint's certificate per address it is reached at (D100): the address
+// the client dialed (the connection's local address: on the TAP substrate the device's lease) and
+// the ones ips gives are in its subject alternative names, beside its names and 127.0.0.1. A
+// certificate is issued once per set of addresses and kept, so a lease that moves gets a new
+// one at the next handshake.
+type ServerCerts struct {
+	n     *Net
+	cn    string
+	names []string
+	ips   func() []string
+	mu    sync.Mutex
+	byKey map[string]*tls.Certificate
+}
+
+// ServerCerts is an endpoint's certificates by address; ips (may be nil) adds addresses the
+// endpoint is known by besides the one dialed.
+func (n *Net) ServerCerts(cn string, names []string, ips func() []string) *ServerCerts {
+	return &ServerCerts{n: n, cn: cn, names: names, ips: ips, byKey: map[string]*tls.Certificate{}}
+}
+
+// For is the certificate for a connection that arrived at local (nil: none).
+func (s *ServerCerts) For(local net.Addr) (*tls.Certificate, error) {
+	var ips []string
+	if ip := LocalIP(local); ip != "" {
+		ips = append(ips, ip)
+	}
+	if s.ips != nil {
+		for _, ip := range s.ips() {
+			if ip != "" && !slices.Contains(ips, ip) {
+				ips = append(ips, ip)
+			}
+		}
+	}
+	slices.Sort(ips)
+	key := strings.Join(ips, ",")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c := s.byKey[key]; c != nil {
+		return c, nil
+	}
+	c, err := s.n.Certificate(s.cn, s.names, ips)
+	if err != nil {
+		return nil, err
+	}
+	s.byKey[key] = &c
+	return &c, nil
+}
+
+// GetCertificate is For as tls.Config takes it.
+func (s *ServerCerts) GetCertificate(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	var local net.Addr
+	if h != nil && h.Conn != nil {
+		local = h.Conn.LocalAddr()
+	}
+	return s.For(local)
+}
+
+// LocalIP is a connection's local address when it is a device's own (not loopback, not
+// unspecified), else "".
+func LocalIP(a net.Addr) string {
+	if a == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(a.String())
+	if err != nil {
+		host = a.String()
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
+		return ""
+	}
+	return ip.String()
 }
 
 // ClientCertificate issues a client certificate: what a device that authenticates its clients by
@@ -256,6 +331,33 @@ func (n *Net) ListenUDP(device, kind string) (*net.UDPConn, error) {
 		return c, nil
 	}
 	return nil, fmt.Errorf("no free UDP port for %s %s", device, kind)
+}
+
+// ListenUDPL2 is a device endpoint's UDP port on its own address: on the TAP substrate, a kind
+// with a well-known UDP port (IPMI: 623) answers there as well as on its loopback port
+// (ListenUDP). Nil, with no error, where there is none: another substrate, another kind, or a
+// device with no L2 endpoint.
+func (n *Net) ListenUDPL2(device, kind string) (net.PacketConn, error) {
+	if n.L2 == nil {
+		return nil, nil
+	}
+	port, ok := l2UDPPorts[kind]
+	if !ok {
+		return nil, nil
+	}
+	ep := n.L2.DevicePort(device)
+	if ep == nil {
+		return nil, nil
+	}
+	c, err := ep.ListenUDP(port)
+	if err != nil {
+		return nil, fmt.Errorf("%s %s on its L2 endpoint: %w", device, kind, err)
+	}
+	n.mu.Lock()
+	n.listeners = append(n.listeners, c)
+	n.record(device, kind+"-l2", fmt.Sprintf("%s:%d", ep.Ref(), port))
+	n.mu.Unlock()
+	return c, nil
 }
 
 func (n *Net) record(device, kind, addr string) {

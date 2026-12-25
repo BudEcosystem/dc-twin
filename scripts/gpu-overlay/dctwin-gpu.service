@@ -1,0 +1,21 @@
+# dc-twin's GPU layer (D93): the GPUs the twin hands this machine through fw_cfg, presented to
+# NVML by NVIDIA's Mokka, as a driver's service presents real ones. Does nothing on a machine
+# whose firmware carries no opt/dctwin/gpu/host (not a twin `vm` host).
+[Unit]
+Description=dc-twin GPU layer (Mokka nvml-mock, GPUs from the twin's model)
+After=local-fs.target systemd-modules-load.service
+Before=nvidia-persistenced.service docker.service containerd.service
+
+[Service]
+Type=simple
+ExecCondition=/bin/sh -c 'modprobe qemu_fw_cfg 2>/dev/null; test -e /sys/firmware/qemu_fw_cfg/by_name/opt/dctwin/gpu/host/raw'
+ExecStartPre=/usr/local/bin/dctwin-gpu render --out /etc/nvml-mock --fm-log /var/log/fabricmanager.log
+Environment=MOCK_NVML_KMSG=
+# agent.env is the render's (GPU_COUNT, DRIVER_VERSION), read here: EnvironmentFile= is read before ExecStartPre
+ExecStart=/bin/sh -c 'set -a; . /etc/nvml-mock/agent.env; NODE_NAME=$(hostname); exec /usr/local/bin/node-agent start --config=/etc/nvml-mock/config.yaml --host-root=/ --health-addr=127.0.0.1:9091 --log-format=plain --shutdown-timeout=5s --kernel-log= </dev/null'
+# ready once the driver tree is staged: then the twin's state at power-on, and the linker's cache
+ExecStartPost=/bin/sh -c 'for i in $(seq 1 120); do [ -e /var/lib/nvml-mock/driver/usr/lib64/libnvidia-ml.so.1 ] && [ -d /var/lib/nvml-mock/driver/config ] && break; sleep 0.5; done; cp /etc/nvml-mock/overrides.yaml /var/lib/nvml-mock/driver/config/overrides.yaml; ldconfig'
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

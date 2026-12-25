@@ -290,11 +290,15 @@ func OSRelease(args []string) int {
 	return 0
 }
 
-// Release is the release a switch runs: ONIE's installed image's, else its identity's.
+// Release is the release a switch runs: the partition an image upgrade booted (NVUE's system
+// image actions, D89), else ONIE's installed image's, else its identity's.
 func Release(root string) string {
 	var st struct {
 		Phase   string `json:"phase"`
 		Version string `json:"version"`
+	}
+	if b, err := os.ReadFile(filepath.Join(root, nos.Day0State, "image", "status.json")); err == nil && json.Unmarshal(b, &st) == nil && st.Version != "" {
+		return st.Version
 	}
 	if b, err := os.ReadFile(filepath.Join(root, nos.Day0State, "onie", "status.json")); err == nil && json.Unmarshal(b, &st) == nil && st.Phase == "installed" && st.Version != "" {
 		return st.Version

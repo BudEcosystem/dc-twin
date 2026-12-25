@@ -192,7 +192,11 @@ var switchCaps = []string{"NET_ADMIN", "NET_RAW", "NET_BIND_SERVICE", "SYS_ADMIN
 // leftover of the same name first.
 func (d *Docker) Run(ctx context.Context, s Spec) (*Container, error) {
 	_ = d.Remove(ctx, s.Name)
-	hc := map[string]any{"NetworkMode": "none", "Sysctls": s.Sysctls, "Binds": s.Binds, "Tmpfs": s.Tmpfs}
+	// Init: the engine's init (Docker's tini, Podman's catatonit) is PID 1 and reaps every orphan.
+	// A switch's start script ends in exec sleep, and FRR's daemons daemonise to PID 1: without a
+	// reaper a daemon that exits stays a zombie, which frrinit.sh's stop takes for running (kill
+	// -0) until it times out, and its start then fails, as an AS change's restart did (T34)
+	hc := map[string]any{"NetworkMode": "none", "Sysctls": s.Sysctls, "Binds": s.Binds, "Tmpfs": s.Tmpfs, "Init": true}
 	if s.NetworkMode != "" {
 		hc["NetworkMode"] = s.NetworkMode
 		if strings.HasPrefix(s.NetworkMode, "container:") && d.Podman {

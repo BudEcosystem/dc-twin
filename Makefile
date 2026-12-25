@@ -120,6 +120,13 @@ compat-storage-vast: build ## VAST's CSI driver (vastdataorg/csi v2.7.2, unmodif
 compat-fleet-intelligence: ## NVIDIA Fleet Intelligence agent (fleetint 1.5.0 from its .deb, offline mode) in a Debian KVM guest whose GPUs are the twin's through Mokka 0.5.0, with the twin's Xid 79 and 48 through NVML and the in-host agent's kernel lines (Linux, KVM; BASE=a Debian 13 genericcloud qcow2; Podman or Docker; builds its own dctwin and dctwin-mokka)
 	compat/fleet-intelligence/run.sh
 
+.PHONY: gpu-overlay test-gpu-kvm
+gpu-overlay: ## the GPU layer a tenant image carries (D93): Mokka 0.5.0, dctwin-gpu, the stand-in nvidia driver; OUT (default build/gpu-overlay), ARCH=amd64|arm64
+	scripts/gpu-overlay/stage.sh $${OUT:-build/gpu-overlay} $${ARCH:-amd64}
+
+test-gpu-kvm: ## a vm HGX server's 8 GPUs under KVM (D92, D93): QEMU=<patched prefix>/bin IMAGE=<ubuntu-24.04 cloud image> BUNDLE=<gpu-overlay tarball> (Linux, KVM)
+	DCTWIN_GPU_KVM_QEMU=$(QEMU) DCTWIN_GPU_KVM_IMAGE=$(IMAGE) DCTWIN_GPU_KVM_BUNDLE=$(BUNDLE) go test ./internal/adapter/vm -run 'TestHGXHostPCIeFits|TestGPUGuestUnderKVM' -v -timeout 30m
+
 e2e-refstack: ## the reference stack scenarios through the CLI
 	scripts/e2e-refstack.sh
 
