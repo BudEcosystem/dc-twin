@@ -73,19 +73,8 @@ func (jd *judge) matchAction(a schema.ActionPattern, f *Fault, e schema.Event) b
 	return true
 }
 
-// permitted reports whether any fault open at the request permits it. Every fault asks it of the
-// requests made while it was open, so the answer is kept, by sequence number when that names one
-// request.
+// permitted reports whether any fault open at the request permits it.
 func (jd *judge) permitted(e schema.Event) bool {
-	ok, known := jd.permits[e.Seq]
-	if !known || !jd.h.ordered {
-		ok = jd.anyPermits(e)
-		jd.permits[e.Seq] = ok
-	}
-	return ok
-}
-
-func (jd *judge) anyPermits(e schema.Event) bool {
 	for _, f := range jd.h.Faults {
 		if !f.openAt(e.Seq) {
 			continue
