@@ -54,6 +54,7 @@ func (e *Engine) AttachSubstrate(path, observer string, s Substrate) error {
 	if d.State.Power != model.Off {
 		from := d.State.Power
 		d.State.Power, d.State.PowerSince, d.State.Booted, d.State.BootedSince = model.Off, e.now, "", e.now
+		e.touch(d)
 		e.commit(schema.Event{Kind: "state", Source: src, Path: path, State: &schema.EventState{Field: "power", From: from, To: model.Off},
 			Message: "power is observed from the substrate (D19): no machine is running yet"})
 		e.rollup(0)
@@ -121,6 +122,7 @@ func (e *Engine) Observe(o Observation) error {
 		}
 		from := d.State.Power
 		d.State.Power, d.State.PowerSince = o.To, e.now
+		e.touch(d)
 		c := e.commit(schema.Event{Kind: "state", Source: src, Path: d.Path, State: &schema.EventState{Field: "power", From: from, To: o.To},
 			Cause: o.Cause, Message: o.Message, Data: o.Data})
 		e.powerLog(d, o.To, c)
