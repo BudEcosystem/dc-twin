@@ -37,8 +37,9 @@ page without a valid token asks for one; any other server runs the demo. Everyth
 The page reads the devices and the cabling once and then asks only for what changed since the
 version it holds ([09 — What changed since a version](../docs/spec/09-runtime.md#what-changed-since-a-version)):
 the devices every 5 s and after an event or an act, the cabling every 15 s. The floor is drawn
-before the cabling has come. Everything is read again when the event stream comes back. One refresh is in flight at a time, and one on which no byte has come
-for 20 s is given up and made again. When the version turns out to be of an estate that has since
+before the cabling has come. When the event stream comes back after a drop, what changed is asked
+for at once. One refresh is in flight at a time, and one on which no byte has come for 20 s is given
+up and made again. When the version turns out to be of an estate that has since
 restarted (someone else's apply, a new twin), the page reads everything again. A field of a device
 that `js/live.js` comes to draw has to be in the twin's console view too (`internal/engine/console.go`).
 

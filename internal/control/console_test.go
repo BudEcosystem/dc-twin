@@ -27,6 +27,8 @@ func serveRestartable(t *testing.T) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
+	srv.mu.Lock() // it is serving already
+	defer srv.mu.Unlock()
 	srv.Restart = func(old *twin.Twin, est *schema.Estate, file string) (*twin.Twin, error) {
 		reg, err := compile.Registry()
 		if err != nil {
