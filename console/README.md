@@ -55,6 +55,16 @@ What live mode leaves out, because the twin does not model or serve it:
 - The catalogue's per-profile allow-list is not served, so an inject the profile refuses comes
   back with the twin's reason.
 
+## Moving flows
+
+The flow lines and the blinking lights of what is critical repaint the floor every frame, which
+takes about a core on a machine without a GPU. The console counts frames for five seconds, three
+seconds after a view (ISO or 2D) first shows moving flows, and not while the tab is hidden or the
+camera moves. If the median second had fewer than 27 frames, it holds them still from then on and the
+button reads **▶ flows paused**, with the reason in its tooltip. They are also held still when the
+system asks for reduced motion. The button plays them again or switches them off, and that choice
+is kept for the tab and ends the counting.
+
 ## The designer
 
 Design on a live twin started from an estate file edits that file as a **draft**: a list of
@@ -110,6 +120,7 @@ js/views-screens.js   Topology, Facility, Scenarios, Design (the demo's)
 js/designer/          the designer: draft.js (the draft, paths and selectors), forms.js (fields),
                       shell.js (layout, Explorer, Library, the draft panel), floor.js, rack.js,
                       fabrics.js, facility.js, advanced.js (fidelity, cabling, stacks, settings)
+js/flows.js           whether this browser keeps up with the moving flows
 js/app.js             state, source selection, render loop, and the camera. It orbits, pans and
                       zooms about the orbit centre: the floor point at the middle of the view
                       (marked while the camera moves), the middle of the hall until you pan or

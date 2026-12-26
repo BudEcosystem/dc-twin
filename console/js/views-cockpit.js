@@ -108,13 +108,14 @@ TC.views = TC.views || {};
   function iso3d(A, M, rows) {
     const S = A.S, src = A.src, aggs = M.aggs, R = M.R, D = M.D;
     const PX = 48, RD = 78, PY = 210, anim = S.animate, L = S.layers, now = Date.now();
+    const blink = S.still ? 'none' : 'dcBlink 0.9s infinite'; // one blinking light repaints the scene as the flows do
     const nRows = Math.max(1, src.rows.length), maxPos = Math.max(1, ...src.rows.map((r) => r.positions));
     const W = Math.max(10, maxPos) * PX, H = (nRows - 1) * PY + RD, PZ = 1, NZ = 1.2, NET0 = 6, NETGAP = 7;
     const infra = src.caps.infra;
     const ledC = (d) => {
       if (D && d.path === D.path) return ['#b48ae8', '0 0 6px #965cde', 'none'];
       if (d.power !== 'On') return ['#1c1c1e', 'none', 'none'];
-      if (d.health === 'Critical') return ['#ec7575', '0 0 8px #ec7575', 'dcBlink 0.9s infinite'];
+      if (d.health === 'Critical') return ['#ec7575', '0 0 8px #ec7575', blink];
       if (d.health === 'Warning' || !d.bmc) return ['#d1b854', '0 0 6px #d1b85499', 'none'];
       const sw = d.cls === 'switch-tray' || d.cls === 'switch';
       return [sw ? '#6a7386' : '#4a5263', sw ? '0 0 4px rgba(150,170,210,0.35)' : 'none', 'none'];
@@ -154,7 +155,7 @@ TC.views = TC.views || {};
     for (const { c, rows, x, y } of cduAt) {
       const bad = c.state !== 'OK', idle = !rows.length;
       cells.push({ isRack: true, isCdu: true, name: c.name, x, y, h: 132, mark: idle ? 'no racks' : bad ? '▲ flow' : '', markColor: idle ? '#d1b854' : '#ec7575', val: c.path ? c.supplyC.toFixed(1) + '°C' : 'no CDU',
-        leds: Array.from({ length: 8 }, (_, i) => ({ f: 1, c: bad ? (i % 2 ? '#ec7575' : '#3a1d1d') : !idle && i < 2 ? '#5b9dff' : '#23324a', g: bad ? '0 0 6px #ec7575' : !idle && i < 2 ? '0 0 6px #5b9dff' : 'none', anim: bad ? 'dcBlink 0.9s infinite' : 'none' })),
+        leds: Array.from({ length: 8 }, (_, i) => ({ f: 1, c: bad ? (i % 2 ? '#ec7575' : '#3a1d1d') : !idle && i < 2 ? '#5b9dff' : '#23324a', g: bad ? '0 0 6px #ec7575' : !idle && i < 2 ? '0 0 6px #5b9dff' : 'none', anim: bad ? blink : 'none' })),
         top: '#141a24', edge: bad ? '#ec757588' : idle ? '#d1b85466' : '#5b9dff44', topGlow: 'none', tint: bad ? 'rgba(236,117,117,0.14)' : idle ? 'rgba(209,184,84,0.06)' : 'rgba(91,157,255,0.06)', glow: 'none', fx: null, onClick: () => { if (!A.dragMoved()) A.set({ screen: 'facility' }); } });
     }
 
@@ -163,7 +164,7 @@ TC.views = TC.views || {};
     const box = (id, name, x, y, w, d, hgt, state, sev, meter) => {
       const bad = sev === 'crit', warn = sev === 'warn', on = sel === id;
       return { key: id, name, x, y, w, d, h: hgt, state, stateC: bad ? '#ec7575' : warn ? '#d1b854' : '#757575',
-        led: bad ? '#ec7575' : warn ? '#d1b854' : '#965cde', ledGlow: bad ? '0 0 8px #ec7575' : warn ? '0 0 8px #d1b854' : '0 0 6px #965cde99', anim: bad || warn ? 'dcBlink 0.9s infinite' : 'none',
+        led: bad ? '#ec7575' : warn ? '#d1b854' : '#965cde', ledGlow: bad ? '0 0 8px #ec7575' : warn ? '0 0 8px #d1b854' : '0 0 6px #965cde99', anim: bad || warn ? blink : 'none',
         meter, meterC: bad ? '#ec7575' : warn ? '#d1b854' : '#965cde',
         top: on ? '#2a2140' : '#1d1e24', edge: on ? '#965cde' : bad ? '#ec7575aa' : warn ? '#d1b85488' : '#ffffff1c', topGlow: on ? '0 0 18px rgba(150,92,222,0.55)' : bad ? '0 0 16px rgba(236,117,117,0.45)' : 'none',
         tint: on ? 'rgba(150,92,222,0.16)' : bad ? 'rgba(236,117,117,0.16)' : warn ? 'rgba(209,184,84,0.1)' : 'transparent', glow: on ? '0 0 34px 6px rgba(150,92,222,0.35)' : bad ? '0 0 40px 10px rgba(236,117,117,0.3)' : warn ? '0 0 24px 4px rgba(209,184,84,0.2)' : 'none', onClick: pick(id) };
@@ -217,7 +218,7 @@ TC.views = TC.views || {};
     const line = (key, d, c, w, dur, broken) => {
       const o = [h('path', { key: key + 'g', d, fill: 'none', stroke: c, 'stroke-opacity': broken ? 0.85 : 0.22, 'stroke-width': w + 3, 'stroke-linecap': 'round', style: 'filter:blur(2px)' }),
         h('path', { key: key + 'b', d, fill: 'none', stroke: c, 'stroke-opacity': broken ? 1 : 0.45, 'stroke-width': w, 'stroke-dasharray': broken ? '5 5' : null })];
-      if (!broken && anim) o.push(h('path', { key: key + 'f', d, fill: 'none', stroke: '#ffffff', 'stroke-opacity': 0.9, 'stroke-width': w + 0.6, 'stroke-linecap': 'round', 'stroke-dasharray': '1.5 14', style: `animation:dcFlow ${dur.toFixed(2)}s linear infinite;filter:drop-shadow(0 0 3px ${c})` }));
+      if (!broken && anim) o.push(h('path', { key: key + 'f', d, fill: 'none', stroke: '#ffffff', 'stroke-opacity': 0.9, 'stroke-width': w + 0.6, 'stroke-linecap': 'round', 'stroke-dasharray': '1.5 14', className: 'tc-flow', style: `animation:dcFlow ${dur.toFixed(2)}s linear infinite${S.still && ' paused'};filter:drop-shadow(0 0 3px ${c})` }));
       return o;
     };
     const lab = (key, x, y, t, c) => h('text', { key, x, y, fill: c, 'font-size': 10, 'font-family': MONO, 'letter-spacing': 1.5 }, t);
@@ -392,7 +393,7 @@ TC.views = TC.views || {};
     const rect = (r) => { const x = g.x0 + (r.pos - 1) * g.PX, y = g.y0 + ri[r.row] * g.PY; return { x, y, cx: x + g.T / 2, b: y + g.T }; };
     const add = (key, d, c, w, dur, broken) => {
       out.push(h('path', { key: key + 'b', d, fill: 'none', stroke: c, 'stroke-opacity': broken ? 0.9 : 0.3, 'stroke-width': w, 'stroke-dasharray': broken ? '4 4' : null }));
-      if (!broken && anim) out.push(h('path', { key: key + 'f', d, fill: 'none', stroke: c, 'stroke-width': w + 0.8, 'stroke-linecap': 'round', 'stroke-dasharray': '2 10', style: `animation:dcFlow ${dur.toFixed(2)}s linear infinite` }));
+      if (!broken && anim) out.push(h('path', { key: key + 'f', d, fill: 'none', stroke: c, 'stroke-width': w + 0.8, 'stroke-linecap': 'round', 'stroke-dasharray': '2 10', className: 'tc-flow', style: `animation:dcFlow ${dur.toFixed(2)}s linear infinite${S.still && ' paused'}` }));
     };
     const label = (key, x, y, t, c) => txt.push(h('text', { key, x, y, fill: c, 'font-size': 9, 'font-family': MONO, 'text-anchor': 'end' }, t));
     const racks = Object.values(src.racks);
@@ -773,8 +774,8 @@ TC.views = TC.views || {};
         h('span', { style: `width:${glow ? 10 : 8}px;height:2px;border-radius:1px;background:${sw};${glow ? `box-shadow:0 0 6px ${sw}` : ''}` }), label); });
   }
   function animToggle(A, padding) {
-    const S = A.S;
-    return h('button', { onClick: () => A.set({ animate: !S.animate }), style: `background:${S.animate ? '#965cde26' : 'transparent'};color:${S.animate ? '#edeef0' : '#757575'};border:1px solid ${S.animate ? '#965cde88' : '#2a2a2a'};border-radius:4px;padding:${padding};font-size:11px;cursor:pointer` }, S.animate ? '❚❚ flows' : '▶ flows');
+    const S = A.S, on = S.animate && !S.still, held = S.animate && S.still;
+    return h('button', { onClick: () => A.playFlows(!on), title: held ? `Flows and blinking lights are held still: ${S.still}. Click to play them.` : null, style: `background:${on ? '#965cde26' : 'transparent'};color:${on ? '#edeef0' : held ? '#d4a853' : '#757575'};border:1px solid ${on ? '#965cde88' : '#2a2a2a'};border-radius:4px;padding:${padding};font-size:11px;white-space:nowrap;cursor:pointer` }, on ? '❚❚ flows' : held ? '▶ flows paused' : '▶ flows');
   }
 
   Object.assign(TC.views, { camTransform, h, seg, segBox, primary, secondary, model, topBar, cockpit, floorRows, iso3d, isoScene, floor2d, infraPopover, layerChips, animToggle, GLASS, LABEL, SUB, MONO });
