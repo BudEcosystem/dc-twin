@@ -34,6 +34,14 @@ page without a valid token asks for one; any other server runs the demo. Everyth
 (`/faults`, `/faults/clear`, `/power`, `/reseat`, `/bmc/reset`, `/feeds`, `/cable`, `/chaos`,
 `/clock/advance`, `/scenarios/run`, `/estate/plan`, `/estate/apply`). On a virtual clock the top bar offers **+10s / +1m**.
 
+The page reads the devices and the cabling once and then asks only for what changed since the
+version it holds ([09 — What changed since a version](../docs/spec/09-runtime.md#what-changed-since-a-version)):
+the devices every 5 s and after an event or an act, the cabling every 15 s. The floor is drawn
+before the cabling has come. One refresh is in flight at a time, and one on which no byte has come
+for 20 s is given up and made again. When the version turns out to be of an estate that has since
+restarted (someone else's apply, a new twin), the page reads everything again. A field of a device
+that `js/live.js` comes to draw has to be in the twin's console view too (`internal/engine/console.go`).
+
 When feeds A and B each reach the racks through a UPS (`facility.power.topology`), the floor draws
 the switchgear, the UPS and a panel per row and feed from the twin's power chain, and their acts
 are a feed loss (`POST /v1/feeds`), `generic/power/ups-failure` and `generic/power/breaker-trip`.

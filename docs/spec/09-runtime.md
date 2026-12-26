@@ -149,6 +149,31 @@ dctwin down                                          # M0
 | Health | Projection lag per adapter, incidents, metrics ([16](16-testing.md#observability)) |
 | Sessions | Export a session's acts as a scenario file |
 
+### What changed since a version
+
+A client that follows the whole estate asks for it once and then only for what changed. This is
+opt-in: without `view=console`, `GET /v1/devices` and `GET /v1/links` answer with the full lists as
+before.
+
+| Request | Answer |
+|---|---|
+| `GET /v1/devices?view=console` | `{version, full: true, devices}`: every device, with the fields the console draws, named and valued as in the full list. An empty list or map, a parent or lease there is none of, and a component's health when it is `OK`, are left out |
+| `…&since=<version>` | `{version, full: false, devices}`: the devices that changed after that version, each complete |
+| `GET /v1/links?view=console` | `{version, full: true, names, devices, links, down}`: the cabling as a table. `devices` holds `[path, rack, class]`; a link is `[kind, fabric, device, port, device, port]`, where kind, fabric and port (what follows the device's path in the port's ref) are places in `names` and device is a place in `devices`. Links are in the order of `GET /v1/links`, and a link's id is its two refs, sorted, joined by `~`. `down` holds the places of the links that are down |
+| `…&since=<version>` | `{version, full: false, down, up}`: the places of the links that went down or came up after that version |
+
+- A version belongs to one run of the estate. The devices and cables are fixed for that run, so a
+  change never adds or removes one. A version from before an apply or a restart of the twin, or any
+  other the twin did not give out, is answered in full: **a full answer to a request that named a
+  version means the estate restarted**, and the client reads the layout, the catalogues and the
+  events again too.
+- An answer holds every event committed before the request. What moves without an event (sensors,
+  power draw) is at most 250 ms old. All clients share one rendering, made at most every 250 ms, so
+  a request may wait that long while events keep coming.
+- `select`, when given, must be `**`. A twin from before versions ignores `view` and `since` and
+  answers `GET /v1/devices?select=**&view=console` with the full list, an array, which is how a
+  client tells.
+
 ## Implementation language
 
 The core and in-tree packs are written in **Go** ([D12](11-decisions.md)), the language of

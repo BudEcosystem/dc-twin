@@ -11,6 +11,11 @@ window.TC = window.TC || {};
 TC.Live = (() => {
   const { formatKey, formatTag, fmtClock, SEVN } = TC.data;
   const STREAM_LIMIT = 3000;
+  const STALL = 20000; // ms without a byte after which a refresh is given up
+
+  // What the console draws of the devices and the cabling, and with &since= only what changed. A twin
+  // from before versions reads only select, and answers with the whole list.
+  const DEVICES = '/devices?select=**&view=console', LINKS = '/links?view=console';
 
   const fmtV = (v) => (typeof v === 'number' ? (Number.isInteger(v) ? String(v) : v.toFixed(Math.abs(v) < 10 ? 2 : 1)) : v === undefined || v === null ? '∅' : typeof v === 'object' ? JSON.stringify(v) : String(v));
   const isRead = (e) => !!(e.request && /\.read$/.test(e.request.canonical || ''));
@@ -40,6 +45,7 @@ TC.Live = (() => {
       this.kind = 'live'; this.token = token;
       this.caps = { infra: false, design: false, schedule: true, scenarios: 'live', chaosUnit: '/device/h', topology: true };
       this.onChange = () => {};
+      this.onRestart = () => {}; // someone else's apply, or a new twin: the estate has been read again; given the etag and tree before
       this.status = null; this.statusAt = 0; this.rtt = 0; this.down = false; this.stream = 'connecting';
       this.layout = { halls: [] }; this.catalogue = { faults: [], formats: [] }; this.domains = []; this.faultViews = []; this.fac = { feeds: [], loops: [], racks: [] }; this.links = [];
       this.views = {}; this.rows = []; this.racks = {}; this.devs = {}; this.byRack = {}; this.rackByPath = {};
@@ -48,18 +54,29 @@ TC.Live = (() => {
       this.chaos = { on: false, rate: 2 }; this.reqs = {}; this.rf = {}; this.ports = {}; this.isNot = {}; this.reads = false;
       this.scn = { running: false, result: null, err: null }; this.example = EXAMPLE; this.scnText = EXAMPLE; this.adapters = [];
       this.estate = { name: '…', seed: null, packs: null, hall: 'HALL', hallName: 'hall', site: 'site' };
-      this.dirty = { devs: new Set(), all: false, faults: false, domains: false, facility: false, links: false }; this.flushT = null;
+      this.linksRead = false;
+      this.dirty = {}; this.flushT = null; this.flushing = false; this.gen = 0; // what the next refresh reads
     }
 
     // ---------------------------------------------------------------- the API
-    async api(method, path, body, type) {
-      const opt = { method, headers: { Authorization: 'Bearer ' + this.token } };
+    async api(method, path, body, type, watch) {
+      const opt = { method, headers: { Authorization: 'Bearer ' + this.token }, signal: watch && watch.signal };
       if (body !== undefined) { opt.headers['Content-Type'] = type === 'yaml' ? 'application/yaml' : 'application/json'; opt.body = type === 'yaml' ? body : JSON.stringify(body); }
-      const r = await fetch('/v1' + path, opt);
+      let r = await fetch('/v1' + path, opt);
+      if (watch) r = watch.body(r);
       const ct = r.headers.get('Content-Type') || '';
       const data = ct.includes('json') ? await r.json().catch(() => null) : await r.text();
       if (!r.ok) throw new Error((data && data.error) || (typeof data === 'string' && data.trim()) || `${r.status} ${r.statusText}`);
       return data;
+    }
+    // A refresh's GET. One whose connection has gone quiet would hold up every refresh after it, so
+    // it is given up when no byte has come for STALL; a slow answer that keeps coming is not.
+    async poll(path) {
+      const ctl = new AbortController(); let t;
+      const alive = () => { clearTimeout(t); t = setTimeout(() => ctl.abort(), STALL); };
+      const body = (r) => { alive(); return new Response(r.body.pipeThrough(new TransformStream({ transform(b, out) { alive(); out.enqueue(b); } })), r); };
+      alive();
+      try { return await this.api('GET', path, undefined, undefined, { signal: ctl.signal, body }); } finally { clearTimeout(t); }
     }
     toast(msg, crit) {
       let el = document.getElementById('tc-toast');
@@ -72,7 +89,7 @@ TC.Live = (() => {
       return this.api(method, path, body, type).then((r) => {
         const errs = r && Array.isArray(r.errors) ? r.errors : [];
         if (errs.length) this.toast(errs.join('; '), true); else if (okMsg) this.toast(typeof okMsg === 'function' ? okMsg(r) : okMsg);
-        Object.assign(this.dirty, { faults: true, domains: true, facility: true, all: true }); this.schedule();
+        this.mark('faults', 'domains', 'facility', 'devices', 'storage');
         return r;
       }).catch((err) => { this.toast(`${method} /v1${path} — ${err.message}`, true); return null; });
     }
@@ -89,24 +106,29 @@ TC.Live = (() => {
     async load() {
       this.caps.design = !!this.status.canApply;
       const get = (p) => this.api('GET', p);
-      const [layout, cat, doms, faults, devs, fac, links, report, full, host, tree, storage] = await Promise.allSettled([get('/layout'), get('/catalogue'), get('/domains'), get('/faults'), get('/devices?select=**'), get('/facility'), get('/links'), get('/report'),
+      const [layout, cat, doms, faults, devs, fac, report, full, host, tree, storage] = await Promise.allSettled([get('/layout'), get('/catalogue'), get('/domains'), get('/faults'), get(DEVICES), get('/facility'), get('/report'),
         get('/catalogue?detail=full'), get('/host'), get('/estate?format=json'), get('/storage')]);
       this.storage = (storage.value || []);
-      for (const r of [layout, cat, doms, faults, devs, fac, links]) if (r.status === 'rejected') this.toast('live mode: ' + r.reason.message, true);
+      for (const r of [layout, cat, doms, faults, devs, fac]) if (r.status === 'rejected') this.toast('live mode: ' + r.reason.message, true);
       // the designer's: every format, profile and template of the packs, this host, and the
       // estate file as a tree with the etag a draft is planned against
       this.catalogueFull = full.value || null; this.host = host.value || null;
       this.estateTree = tree.value ? tree.value.tree : null; this.etag = tree.value ? tree.value.etag : this.status.etag || null;
       this.layout = layout.value || { halls: [] }; this.catalogue = cat.value || { faults: [], formats: [] }; this.domains = doms.value || []; this.faultViews = faults.value || [];
-      this.fac = fac.value || { feeds: [], loops: [], racks: [] }; this.links = links.value || [];
+      this.fac = fac.value || { feeds: [], loops: [], racks: [] };
       for (const n of (report.value && report.value.notModelled) || []) this.isNot[n.subject] = n.isNot || [];
-      for (const v of devs.value || []) this.views[v.path] = v;
+      this.putDevices(devs.value);
+      // a floor without its layout is no floor: hold a version no twin knows, so that the next refresh loads it all again
+      if (layout.status === 'rejected') this.devVer = 'none';
       this.index();
       await this.backfill(0);
+      this.mark('links'); // the largest answer, which only the fabrics are drawn from: the floor does not wait for it
     }
-    async reload() {
-      Object.assign(this, { views: {}, events: [], seen: new Set(), depth: new Map(), lastSeq: 0, reqs: {}, rf: {}, ports: {}, isNot: {}, plan: null, planKey: null });
+    reload() { return (this.reloading = this.reloading || this.readAgain().finally(() => { this.reloading = null; })); }
+    async readAgain() {
       await this.pollStatus(true);
+      this.gen++; // what is still being read is of the estate before
+      Object.assign(this, { views: {}, devVer: '', links: [], linkVer: '', linksRead: false, dirty: {}, events: [], seen: new Set(), depth: new Map(), lastSeq: 0, reqs: {}, rf: {}, ports: {}, isNot: {}, plan: null, planKey: null });
       await this.load();
       this.openStream();
       this.changed();
@@ -114,19 +136,24 @@ TC.Live = (() => {
     start() {
       this.openStream();
       setInterval(() => this.pollStatus().catch(() => {}), 3000);
-      setInterval(() => { if (!document.hidden) { this.dirty.all = true; this.dirty.facility = true; this.schedule(); } }, 5000);
-      setInterval(() => { if (!document.hidden) { this.dirty.links = true; this.schedule(); } }, 15000);
+      setInterval(() => { if (!document.hidden) this.mark('devices', 'facility', 'storage'); }, 5000);
+      setInterval(() => { if (!document.hidden) this.mark('links'); }, 15000);
       setInterval(() => this.changed(), 1000); // the clock and the event flashes move without data
     }
     changed() { this.onChange(); }
+    // One status poll at a time: a call while one is in flight is one more after it.
     async pollStatus(first) {
+      if (this.polling && !first) { this.pollAgain = true; return; }
+      this.polling = true;
       const t0 = performance.now();
       try {
-        const st = await this.api('GET', '/status');
+        const st = await this.poll('/status');
+        if (st.restarting && first) throw new Error('the estate is restarting');
         if (st.restarting) { this.stream = 'restarting'; if (!first) this.changed(); return; } // keep the last status until the estate is back
         this.status = st; this.statusAt = Date.now(); this.rtt = Math.round(performance.now() - t0); this.down = false; this.adapters = this.status.adapters || [];
       }
       catch (e) { this.down = true; if (first) throw e; }
+      finally { this.polling = false; if (this.pollAgain) { this.pollAgain = false; this.pollStatus(); } }
       if (!first) this.changed();
     }
     short(p) { const pre = this.prefix; return pre && p && p.startsWith(pre) ? p.slice(pre.length) : p; }
@@ -202,22 +229,66 @@ TC.Live = (() => {
     fabrics() { return this.fabricList || []; }
 
     // ---------------------------------------------------------------- refresh
-    schedule() { if (!this.flushT) this.flushT = setTimeout(() => this.flush(), 300); }
+    // mark says what has to be read again, and reads it soon. One refresh at a time: what is marked
+    // while one is in flight goes together in the next, so a slow link never carries a queue of them.
+    mark(...what) { for (const k of what) this.dirty[k] = true; this.schedule(300); }
+    schedule(wait) {
+      if (this.flushT || this.flushing) return;
+      this.flushT = setTimeout(async () => {
+        this.flushT = null; this.flushing = true;
+        const ok = await this.flush().catch(() => false);
+        this.flushing = false;
+        if (Object.keys(this.dirty).length) this.schedule(ok ? 300 : 5000);
+      }, wait);
+    }
     async flush() {
-      this.flushT = null;
-      const d = this.dirty; const devs = [...d.devs]; this.dirty = { devs: new Set(), all: false, faults: false, domains: false, facility: false, links: false, storage: false };
-      const jobs = [];
-      const put = (list) => { for (const v of list || []) this.views[v.path] = v; };
-      if (d.all || devs.length > 40) jobs.push(this.api('GET', '/devices?select=**').then((l) => { this.views = {}; put(l); }));
-      else if (devs.length) jobs.push(this.api('GET', '/devices?select=' + encodeURIComponent(devs.join(' '))).then(put));
-      if (d.faults) jobs.push(this.api('GET', '/faults').then((f) => { this.faultViews = f || []; }));
-      if (d.domains) jobs.push(this.api('GET', '/domains').then((x) => { this.domains = x || []; }));
-      if (d.facility) jobs.push(this.api('GET', '/facility').then((x) => { this.fac = x || this.fac; }));
-      if (d.links) jobs.push(this.api('GET', '/links').then((x) => { this.links = x || []; }));
-      if (d.storage || d.all) jobs.push(this.api('GET', '/storage').then((x) => { this.storage = x || []; }));
-      await Promise.allSettled(jobs);
+      if (this.reloading) await this.reloading;
+      const d = this.dirty, gen = this.gen; this.dirty = {};
+      let ok = true, restarted = false;
+      const read = async (what, path, put) => {
+        if (!d[what]) return;
+        try { const x = await this.poll(path); if (gen === this.gen) put(x); } catch (e) { this.dirty[what] = true; ok = false; } // read again next time
+      };
+      await Promise.all([
+        read('devices', DEVICES + '&since=' + (this.devVer || ''), (x) => { restarted = !this.putDevices(x); }),
+        read('faults', '/faults', (x) => { this.faultViews = x || []; }),
+        read('domains', '/domains', (x) => { this.domains = x || []; }),
+        read('facility', '/facility', (x) => { this.fac = x || this.fac; }),
+        read('links', LINKS + '&since=' + (this.linkVer || ''), (x) => this.putLinks(x)),
+        read('storage', '/storage', (x) => { this.storage = x || []; }),
+      ]);
+      if (gen !== this.gen) return ok;
+      if (restarted) {
+        const was = { etag: this.etag, estateTree: this.estateTree };
+        try { await this.reload(); } catch (e) { this.dirty.devices = true; return false; }
+        if (!this.applying) this.onRestart(was);
+        return true;
+      }
       if (d.facility) this.index(); else { this.indexDevices(); if (d.links) this.indexLinks(); }
       this.changed();
+      return ok;
+    }
+    // The devices: all of them, then those that changed since the version held. False when that
+    // version is of an estate that has since restarted: its racks, and its events, may be others.
+    putDevices(x) {
+      if (!x || Array.isArray(x)) { this.views = {}; for (const v of x || []) this.views[v.path] = v; this.devVer = ''; return true; } // a twin from before versions
+      if (x.full && this.devVer) return false;
+      if (x.full) this.views = {};
+      for (const v of x.devices) this.views[v.path] = v;
+      this.devVer = x.version;
+      return true;
+    }
+    // The cabling: a table of it once, then the links that went down or up since the version held.
+    putLinks(x) {
+      this.linksRead = true;
+      if (!x || Array.isArray(x)) { this.links = x || []; this.linkVer = ''; return; } // a twin from before versions
+      if (x.full) {
+        const end = (d, p) => { const [device, rack, cls] = x.devices[d]; return { ref: device + x.names[p], device, rack, class: cls }; };
+        this.links = (x.links || []).map(([kind, fabric, a, pa, b, pb]) => { const A = end(a, pa), B = end(b, pb); return { id: A.ref < B.ref ? A.ref + '~' + B.ref : B.ref + '~' + A.ref, kind: x.names[kind], fabric: x.names[fabric], up: true, a: A, b: B }; });
+      }
+      for (const i of x.down) this.links[i].up = false;
+      for (const i of x.up) this.links[i].up = true;
+      this.linkVer = x.version;
     }
     devicesOf(path) {
       const out = [];
@@ -241,14 +312,14 @@ TC.Live = (() => {
       if (this.events.length > STREAM_LIMIT) for (const x of this.events.splice(0, 500)) { this.seen.delete(x.seq); this.depth.delete(x.seq); }
       if (e.seq > this.lastSeq) this.lastSeq = e.seq;
       if (fresh) {
-        for (const p of this.devicesOf(e.path)) { this.dirty.devs.add(p); const d = this.devs[p]; if (d && e.kind === 'fault') { this.pulses[p] = Date.now(); if (d.rack) this.pulses[d.rack] = Date.now(); } }
+        for (const p of this.devicesOf(e.path)) { this.dirty.devices = true; const d = this.devs[p]; if (d && e.kind === 'fault') { this.pulses[p] = Date.now(); if (d.rack) this.pulses[d.rack] = Date.now(); } }
         if (e.kind === 'fault') this.dirty.faults = true;
         if (e.state && e.state.field === 'domain') this.dirty.domains = true;
         if (e.state && e.state.field === 'link' || /~/.test(e.path || '')) this.dirty.links = true;
         if (/facility/.test(e.path || '') || (e.state && /^(up|isolation\.)/.test(e.state.field))) this.dirty.facility = true;
         if (/\/storage\//.test(e.path || '')) this.dirty.storage = true;
         if (e.kind === 'request') { const p = this.devicesOf(e.path)[0]; if (p && this.reqs[p]) this.reqs[p].push(this.reqRow(e)); }
-        this.schedule();
+        if (Object.keys(this.dirty).length) this.schedule(300);
       }
       return true;
     }
@@ -526,7 +597,7 @@ TC.Live = (() => {
       const fabric = fabrics.includes(want) ? want : fabrics.includes('frontend') ? 'frontend' : fabrics[0];
       const ls = cables.filter((l) => l.fabric === fabric);
       const pulled = this.links.filter((l) => !l.up).map((l) => ({ id: l.id, label: l.id.split('~').map((p) => this.short(p)).join(' ↔ ') }));
-      if (!ls.length) return { fabric, fabrics, nodes: [], links: [], pulled, title: 'no cabled fabric in this estate', empty: 'GET /v1/links returned no cables.' };
+      if (!ls.length) return { fabric, fabrics, nodes: [], links: [], pulled, title: this.linksRead ? 'no cabled fabric in this estate' : 'reading the cabling…', empty: this.linksRead ? 'GET /v1/links returned no cables.' : 'Reading the cabling…' };
       const isSw = (e) => e && e.class === 'switch';
       const peers = new Map(); const add = (a, b) => { if (!peers.has(a.device)) peers.set(a.device, []); peers.get(a.device).push(b); };
       for (const l of ls) { if (isSw(l.a)) add(l.a, l.b); if (isSw(l.b)) add(l.b, l.a); }
@@ -563,7 +634,7 @@ TC.Live = (() => {
     }
     pullLink(id, replace) {
       const g = this.aggLinks && this.aggLinks.get(id);
-      const set = (ids, state) => Promise.all(ids.map((link) => this.api('POST', '/cable', { link, state }))).then(() => { this.toast(`${ids.length} cable${ids.length === 1 ? '' : 's'} ${state === 'pull' ? 'pulled' : 'replaced'}`); }, (e) => this.toast('POST /v1/cable — ' + e.message, true)).finally(() => { this.dirty.links = this.dirty.all = this.dirty.faults = true; this.schedule(); });
+      const set = (ids, state) => Promise.all(ids.map((link) => this.api('POST', '/cable', { link, state }))).then(() => { this.toast(`${ids.length} cable${ids.length === 1 ? '' : 's'} ${state === 'pull' ? 'pulled' : 'replaced'}`); }, (e) => this.toast('POST /v1/cable — ' + e.message, true)).finally(() => this.mark('links', 'devices', 'storage', 'faults'));
       if (g) { const down = g.ids.filter((x) => this.pulled.has(x)); return down.length ? set(down, 'replace') : set(g.ids, 'pull'); }
       return set([id], replace || this.pulled.has(id) ? 'replace' : 'pull');
     }
@@ -610,6 +681,10 @@ TC.Live = (() => {
     // Apply: the twin writes the changed estate file and restarts the estate on it; the console
     // follows the restart through /v1/status and reconnects to the new estate.
     async follow(r, log, done) {
+      this.applying = true;
+      try { await this.followed(r, log, done); } finally { this.applying = false; }
+    }
+    async followed(r, log, done) {
       if (!r.ok) { for (const p of r.problems || ['refused']) log('✕ ' + p); done(false); return; }
       log(`validated · ${r.devices[0]} → ${r.devices[1]} devices, ${r.links[0]} → ${r.links[1]} links`);
       for (const n of r.notes || []) log(n);

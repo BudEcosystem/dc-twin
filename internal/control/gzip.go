@@ -1,15 +1,16 @@
 package control
 
 import (
+	"bytes"
 	"compress/gzip"
 	"net/http"
 	"strconv"
 	"strings"
 )
 
-// gzipResponse compresses a response for a client that accepts gzip. The console polls the
-// device list every few seconds, about 25 times smaller compressed, which matters once the
-// console is reached over a network rather than at loopback (D54).
+// gzipResponse compresses a response for a client that accepts gzip. The device
+// list is about 25 times smaller compressed, which matters once the console is reached over a
+// network rather than at loopback (D54).
 type gzipResponse struct {
 	http.ResponseWriter
 	gz    *gzip.Writer
@@ -66,5 +67,30 @@ func (g *gzipResponse) Write(b []byte) (int, error) {
 func (g *gzipResponse) Close() {
 	if g.gz != nil {
 		_ = g.gz.Close()
+	}
+}
+
+// heldResponse holds a response back until send.
+type heldResponse struct {
+	http.ResponseWriter
+	code int
+	body bytes.Buffer
+}
+
+func (h *heldResponse) WriteHeader(code int) {
+	if h.code == 0 {
+		h.code = code
+	}
+}
+
+func (h *heldResponse) Write(b []byte) (int, error) {
+	h.WriteHeader(http.StatusOK)
+	return h.body.Write(b)
+}
+
+func (h *heldResponse) send() {
+	if h.code != 0 {
+		h.ResponseWriter.WriteHeader(h.code)
+		_, _ = h.ResponseWriter.Write(h.body.Bytes())
 	}
 }
