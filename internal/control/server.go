@@ -50,9 +50,11 @@ type Server struct {
 	// Down is closed when a client asks the estate to come down.
 	Down chan struct{}
 	// Restart, when set, lets POST /v1/estate/apply bring the estate down and up again on a
-	// changed file. T is swapped under mu; requests hold mu for reading.
+	// changed file. T is swapped under mu; requests hold mu for reading, but never while their
+	// client sends or takes anything (slowclient.go).
 	Restart Restarter
 	mu      sync.RWMutex
+	stall   time.Duration // how long a client may stall
 
 	crit       criticState
 	genMu      sync.Mutex
@@ -111,7 +113,7 @@ func ServeWith(t *twin.Twin, addr string, static http.Handler, o ServeOptions) (
 		at = net.JoinHostPort("127.0.0.1", port)
 	}
 	s := &Server{T: t, Static: static, Info: Info{Addr: at, Token: token, Estate: t.Estate.Metadata.Name,
-		StateDir: t.Runtime.StateDir, PID: os.Getpid(), Gateway: t.Net.Gateway}, Down: make(chan struct{}), gen: make(chan struct{})}
+		StateDir: t.Runtime.StateDir, PID: os.Getpid(), Gateway: t.Net.Gateway}, Down: make(chan struct{}), gen: make(chan struct{}), stall: stallTime}
 	b, _ := json.MarshalIndent(s.Info, "", "  ")
 	if err := os.WriteFile(filepath.Join(t.Runtime.StateDir, "control.json"), b, 0o600); err != nil {
 		return nil, err
@@ -127,7 +129,27 @@ func (s *Server) Close() {
 	_ = s.srv.Shutdown(ctx)
 }
 
+// ServeHTTP answers a request of the control API or for the console's files. An API response is sent
+// once serve has returned, and so with no lock held; the event stream and the files are written as
+// they come, under none.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	c := newClient(w, s.stall)
+	if r.ContentLength != 0 {
+		// for a body refused unread: net/http reads on before it sends the refusal, so half the
+		// time, which leaves the refusal some of its own. A body that is read has it all, each time
+		_ = c.ctl.SetReadDeadline(time.Now().Add(s.stall / 2))
+		r.Body = slowBody{r.Body, c}
+	}
+	if !strings.HasPrefix(r.URL.Path, "/v1/") || r.URL.Path == "/v1/events/stream" && r.Method == http.MethodGet {
+		s.serve(c, r)
+		return
+	}
+	h := &held{ResponseWriter: c}
+	s.serve(h, r)
+	h.send()
+}
+
+func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	// compressed for a client that accepts it, but the event stream, which flushes event by event
 	if r.URL.Path != "/v1/events/stream" && r.Header.Get("Range") == "" && acceptsGzip(r) {
 		gw := &gzipResponse{ResponseWriter: w}
@@ -153,6 +175,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusUnauthorized, "a valid estate token is required")
 		return
 	}
+	// the body is read before the lock, and before asking whether the estate is restarting, which it
+	// may have begun to while the body came
+	var body map[string]any
+	if r.Method == http.MethodPost || r.Method == http.MethodPut {
+		data, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
+		if err != nil {
+			jsonErr(w, http.StatusBadRequest, "the request's body did not arrive whole: "+err.Error())
+			return
+		}
+		if strings.Contains(r.Header.Get("Content-Type"), "yaml") {
+			body = map[string]any{"_raw": string(data)}
+		} else {
+			_ = json.Unmarshal(data, &body)
+		}
+		if body == nil {
+			body = map[string]any{}
+		}
+	}
 	s.genMu.Lock()
 	restarting, gen, last := s.restarting, s.gen, s.lastApply
 	s.genMu.Unlock()
@@ -174,18 +214,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	user := schema.EventSource{Class: "user", Principal: "control-api"}
 	p := strings.TrimPrefix(r.URL.Path, "/v1")
 	q := r.URL.Query()
-	var body map[string]any
-	if r.Method == http.MethodPost || r.Method == http.MethodPut {
-		data, _ := io.ReadAll(io.LimitReader(r.Body, 16<<20))
-		if strings.Contains(r.Header.Get("Content-Type"), "yaml") {
-			body = map[string]any{"_raw": string(data)}
-		} else {
-			_ = json.Unmarshal(data, &body)
-		}
-		if body == nil {
-			body = map[string]any{}
-		}
-	}
 	str := func(k string) string { v, _ := body[k].(string); return v }
 	switch {
 	case p == "/down" && r.Method == http.MethodPost:

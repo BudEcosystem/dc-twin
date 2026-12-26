@@ -51,7 +51,7 @@ type ApplyResult struct {
 func etagOf(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:6]) }
 
 // apply plans a draft and, unless it is a dry run, writes the changed estate next to the state
-// and restarts the estate on it. The restart runs after the response, so the caller polls
+// and restarts the estate on it. The response does not wait for the restart, so the caller polls
 // /v1/status for the outcome. The source estate file is never written.
 func (s *Server) apply(ops []Op, etag string, dry bool) (*Plan, int) {
 	p, out, est, code := s.plan(ops, etag)
@@ -93,7 +93,7 @@ func (s *Server) apply(ops []Op, etag string, dry bool) (*Plan, int) {
 
 func (s *Server) restart(est *schema.Estate, file string, res *ApplyResult) {
 	t0 := time.Now()
-	s.mu.Lock() // waits for the requests in flight, the apply's own included
+	s.mu.Lock() // waits for the requests using the twin, the apply's own included, not for their clients
 	nt, err := s.Restart(s.T, est, file)
 	done := *res
 	done.Took = time.Since(t0).Round(time.Millisecond).String()
