@@ -69,11 +69,33 @@ func (jd *judge) ruleViolation(r Rule, msg, expected, observed string, seqs ...u
 		Message: m, Expected: expected, Observed: observed}, seqs...)
 }
 
-// eventVars are the variables a condition about an event sees.
-func (jd *judge) eventVars(e schema.Event) map[string]any {
+// eventVars are the variables a condition about an event sees. A run asks this of every request,
+// so only the variables the condition names are built: it cannot read another.
+func (jd *judge) eventVars(src string, e schema.Event) map[string]any {
 	dev := jd.h.DevicePath(e.Path)
-	return map[string]any{"event": jd.h.EventView(e), "before": jd.h.View(dev, e.Seq-1), "affected": jd.h.Affected(dev, e.Seq),
-		"permitted": fromStack(e) && jd.permitted(e), "run": jd.runView}
+	vars := map[string]any{"run": jd.runView}
+	if strings.Contains(src, "event") {
+		vars["event"] = jd.h.EventView(e)
+	}
+	if strings.Contains(src, "before") {
+		vars["before"] = jd.h.View(dev, e.Seq-1)
+	}
+	if strings.Contains(src, "affected") {
+		vars["affected"] = jd.h.Affected(dev, e.Seq)
+	}
+	if strings.Contains(src, "permitted") {
+		vars["permitted"] = fromStack(e) && jd.permitted(e)
+	}
+	return vars
+}
+
+// holds reports whether a condition about an event is true, reading the stack's answers up to
+// ahead after it.
+func (jd *judge) holds(src string, e schema.Event, ahead time.Duration) bool {
+	if strings.TrimSpace(src) == "" {
+		return true
+	}
+	return jd.ev.truthOf(src, histWorld{jd.h, e.Seq, ahead}, e, func() map[string]any { return jd.eventVars(src, e) })
 }
 
 // never: no event matches the filter and the condition.
@@ -81,15 +103,13 @@ func (jd *judge) never(r Rule) int {
 	h := jd.h
 	f := fromSchema(r.Never.Event)
 	n := 0
-	for _, e := range h.Events {
-		if e.Kind == "run" || !h.matchEvent(f, e) {
+	for _, i := range h.matching(f) {
+		e := h.Events[i]
+		if e.Kind == "run" {
 			continue
 		}
-		if r.Never.Where != "" {
-			ok, _ := jd.ev.truth(r.Never.Where, histWorld{h, e.Seq, 10 * time.Second}, jd.eventVars(e))
-			if !ok {
-				continue
-			}
+		if !jd.holds(r.Never.Where, e, 10*time.Second) {
+			continue
 		}
 		n++
 		if n <= maxPerRule {
@@ -181,17 +201,15 @@ func (jd *judge) leadsTo(r Rule) (int, int, int) {
 		}
 	case lt.When.Event != nil:
 		flt := fromSchema(*lt.When.Event)
-		for i := range h.Events {
+		for _, i := range h.matching(flt) {
 			e := h.Events[i]
-			if e.Kind == "run" || !h.matchEvent(flt, e) {
+			if e.Kind == "run" {
 				continue
 			}
-			if lt.When.Where != "" {
-				if ok, _ := jd.ev.truth(lt.When.Where, histWorld{h: h, seq: e.Seq}, jd.eventVars(e)); !ok {
-					continue
-				}
+			if !jd.holds(lt.When.Where, e, 0) {
+				continue
 			}
-			ts = append(ts, trigger{seq: e.Seq, at: h.time(e), event: &h.Events[i]})
+			ts = append(ts, trigger{seq: e.Seq, at: h.times[i], event: &h.Events[i]})
 		}
 	case lt.When.Holds != "":
 		was := false
@@ -210,7 +228,7 @@ func (jd *judge) leadsTo(r Rule) (int, int, int) {
 			vars["fault"] = t.fault.view()
 		}
 		if t.event != nil {
-			for k, v := range jd.eventVars(*t.event) {
+			for k, v := range jd.eventVars(lt.Unless+" "+lt.Then.Holds, *t.event) {
 				vars[k] = v
 			}
 		}
@@ -263,18 +281,10 @@ func (jd *judge) satisfied(then schema.Trigger, t trigger, within time.Duration,
 	if then.Event != nil {
 		flt := fromSchema(*then.Event)
 		flt.On = jd.placeholders(flt.On, t)
-		for i := h.idx[t.seq] + 1; i < len(h.Events); i++ {
-			e := h.Events[i]
-			if h.time(e).After(deadline) {
-				break
-			}
-			if h.matchEvent(flt, e) {
-				if then.Where == "" {
-					return true
-				}
-				if ok, _ := jd.ev.truth(then.Where, histWorld{h: h, seq: e.Seq}, jd.eventVars(e)); ok {
-					return true
-				}
+		start := h.idx[t.seq] + 1
+		for _, i := range span(h.matching(flt), start, h.timeAfter(start, deadline)) {
+			if jd.holds(then.Where, h.Events[i], 0) {
+				return true
 			}
 		}
 		return false
@@ -323,17 +333,16 @@ func (jd *judge) atMost(r Rule) int {
 	recent := map[string][]hit{}
 	breached := map[string]bool{}
 	n := 0
-	for _, e := range h.Events {
-		if e.Kind == "run" || !h.matchEvent(f, e) {
+	for _, i := range h.matching(f) {
+		e := h.Events[i]
+		if e.Kind == "run" {
 			continue
 		}
-		if am.Where != "" {
-			if ok, _ := jd.ev.truth(am.Where, histWorld{h: h, seq: e.Seq}, jd.eventVars(e)); !ok {
-				continue
-			}
+		if !jd.holds(am.Where, e, 0) {
+			continue
 		}
 		key := jd.perKey(am.Per, e)
-		at := h.time(e)
+		at := h.times[i]
 		hs := append(recent[key], hit{e.Seq, at})
 		if window > 0 {
 			k := 0
@@ -408,8 +417,8 @@ func (jd *judge) sometimes(r Rule) {
 	hit := false
 	if r.Sometimes.Event != nil {
 		f := fromSchema(*r.Sometimes.Event)
-		for _, e := range h.Events {
-			if e.Kind != "run" && h.matchEvent(f, e) {
+		for _, i := range h.matching(f) {
+			if h.Events[i].Kind != "run" {
 				hit = true
 				break
 			}

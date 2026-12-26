@@ -193,6 +193,7 @@ type judge struct {
 	opt     Options
 	entry   map[uint64]*PlaybookRule // fault seq -> its playbook entry
 	moments map[uint64]map[string]*Moment
+	permits map[uint64]bool // request seq -> some open fault's playbook permits it
 	items   map[string][]Item
 	runView map[string]any
 	hasStk  bool
@@ -225,7 +226,7 @@ func JudgeHistory(h *History, res *Resolved, opt Options) (*Judgement, error) {
 		j.Subject.Ref = opt.Subject
 	}
 	jd := &judge{h: h, res: res, ev: ev, j: j, opt: opt, entry: map[uint64]*PlaybookRule{}, moments: map[uint64]map[string]*Moment{},
-		items: map[string][]Item{}}
+		permits: map[uint64]bool{}, items: map[string][]Item{}}
 	jd.runView = map[string]any{"id": h.Run.ID, "scenario": h.Run.Scenario, "stacks": list(h.Run.Stacks), "started": h.Run.Started.Format(time.RFC3339Nano)}
 	jd.hasStk = len(h.Run.Stacks) > 0
 	if !jd.hasStk {
@@ -350,7 +351,7 @@ func (jd *judge) witness(seq uint64, w Witness) Witness {
 		seen := map[string]bool{}
 		for i := h.idx[seq] - 1; i >= 0 && len(w.Reads) < 8; i-- {
 			p := h.Events[i]
-			if t.Sub(h.time(p)) > time.Minute {
+			if t.Sub(h.times[i]) > time.Minute {
 				break
 			}
 			if p.Kind != "request" || p.Request == nil || class(p) != "read" || h.Principal(p) != w.Principal {
