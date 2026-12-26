@@ -240,10 +240,15 @@ func (jd *judge) day0Measures() {
 func (jd *judge) capacityLost() float64 {
 	h := jd.h
 	lost := 0.0
+	var paths []string // in order: fractions summed in another order round differently
 	for p, d := range h.Devices {
-		if d.Accelerators == 0 {
-			continue
+		if d.Accelerators != 0 {
+			paths = append(paths, p)
 		}
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		d := h.Devices[p]
 		var seqs []uint64
 		for _, f := range []string{"power", "ac", "health"} {
 			for _, pt := range h.timeline[p][f] {
