@@ -75,8 +75,9 @@ type Config struct {
 	// SampleEvery is how often derived analog points (temperatures following their lag) are
 	// re-read between committed events. Default 1 s.
 	SampleEvery time.Duration
-	// ConnectWait is how long Start waits for the first connection and the initial
-	// publication before returning (the client keeps retrying afterwards). Default 10 s.
+	// ConnectWait is the longest Start waits for the first connection and the initial
+	// publication before returning (the client keeps retrying afterwards). Default 10 s. A
+	// stack's broker that is not there costs far less: see awaitBroker.
 	ConnectWait time.Duration
 	// ClientID is the MQTT client identifier. Default "dc-twin-bms-<estate>-<random>".
 	ClientID string
@@ -126,6 +127,11 @@ func (c Config) withDefaults() Config {
 	}
 	return c
 }
+
+// brokerAnswer is how long Start gives a stack's broker to accept the first connection. One that is
+// up answers in milliseconds; an address that drops packets, a name server that does not answer
+// or a guest still booting would hold the whole start for as long as we let it.
+const brokerAnswer = time.Second
 
 // Publication is one MQTT message in the publisher's log (or, from Received, one message an
 // integration published to the BMS).
@@ -319,6 +325,7 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 		_, _ = rand.Read(b)
 		id = "dc-twin-bms-" + tagSafe(a.estate) + "-" + hex.EncodeToString(b)
 	}
+	failed := make(chan error, 1) // the first attempt that failed
 	a.stop, a.connected, a.ready = make(chan struct{}), make(chan struct{}, 1), make(chan struct{})
 	opts := paho.NewClientOptions().AddBroker(a.broker).SetClientID(id).SetProtocolVersion(4).
 		SetCleanSession(true).SetAutoReconnect(true).SetConnectRetry(true).
@@ -332,6 +339,14 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 		}).
 		SetConnectionLostHandler(func(_ paho.Client, err error) {
 			a.log.Warn("bms: broker connection lost", "broker", a.broker, "err", err)
+		}).
+		SetConnectionNotificationHandler(func(_ paho.Client, n paho.ConnectionNotification) {
+			if f, ok := n.(paho.ConnectionNotificationFailed); ok {
+				select {
+				case failed <- f.Reason:
+				default:
+				}
+			}
 		})
 	if u := rt.Outputs["exchangeUsername"]; u != "" {
 		opts.SetUsername(u)
@@ -342,13 +357,55 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 
 	a.wg.Add(1)
 	go a.loop()
-	select {
-	case <-a.ready:
-	case <-time.After(a.cfg.ConnectWait):
-		a.log.Warn("bms: not connected yet; retrying in the background", "broker", a.broker)
-	case <-ctx.Done():
-	}
+	a.awaitBroker(ctx, failed)
 	return nil
+}
+
+// awaitBroker holds Start until the initial publication is out, so that an estate that is up has
+// told a broker that is up everything. It does not hold it for a stack's broker that is not
+// there: the adapters after this one and the control API wait for Start, the stack may itself be
+// waiting for the twin, and the loop publishes everything whenever the broker comes. So it gives
+// up at the first failed attempt, or when brokerAnswer passes without a connection; once
+// connected it waits for the publication. The twin-hosted broker is always there and gets all of
+// ConnectWait.
+func (a *Adapter) awaitBroker(ctx context.Context, failed <-chan error) {
+	limit := time.After(a.cfg.ConnectWait)
+	var answer <-chan time.Time
+	if a.embedded == nil {
+		answer = time.After(brokerAnswer)
+	} else {
+		failed = nil
+	}
+	var why error
+wait:
+	for {
+		select {
+		case <-a.ready:
+			return
+		case <-ctx.Done():
+			return
+		case why = <-failed:
+			break wait
+		case <-answer:
+			if !a.client.IsConnectionOpen() {
+				why = errNoAnswer
+				break wait
+			}
+		case <-limit:
+			why = errNotReady
+			break wait
+		}
+	}
+	a.log.Warn("bms: not connected yet; retrying in the background", "broker", a.broker, "err", why)
+	a.wg.Add(1)
+	go func() { // the warning's end, for whoever reads the log
+		defer a.wg.Done()
+		select {
+		case <-a.ready:
+			a.log.Info("bms: connected; metadata and values published", "broker", a.broker)
+		case <-a.stop:
+		}
+	}()
 }
 
 // Stop disconnects and stops the twin-hosted broker.
@@ -862,7 +919,11 @@ type valueMsg struct {
 	Quality   int      `json:"quality"`
 }
 
-var errTimeout = errors.New("publish not acknowledged within 5s")
+var (
+	errTimeout  = errors.New("publish not acknowledged within 5s")
+	errNoAnswer = fmt.Errorf("no answer within %s", brokerAnswer)
+	errNotReady = errors.New("the first connection and publication are not finished")
+)
 
 func (a *Adapter) publish(topic string, payload []byte, retained bool, kind string) {
 	if !a.client.IsConnectionOpen() {
