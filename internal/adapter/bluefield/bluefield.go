@@ -36,6 +36,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"iter"
+	"maps"
 	"net"
 	"net/http"
 	"sort"
@@ -223,34 +225,45 @@ func (a *Adapter) dialSite(ctx context.Context, network, addr string) (net.Conn,
 // after a lease change is taken back within the period. Adapters start in the order --adapters
 // names them, so the front waits for the redfish service of each BMC to exist.
 func (a *Adapter) keepRoutes(ctx context.Context) {
+	if len(a.order) == 0 {
+		return // no BlueField in the estate, so no route to take
+	}
 	t := time.NewTicker(200 * time.Millisecond)
 	defer t.Stop()
 	started := time.Now()
 	for {
-		routes := a.rt.Net.Routes()
-		for _, p := range a.order {
-			f := a.fronts[p]
-			up := a.rt.Net.Endpoint(p, "redfish")
-			if up == "" {
-				if time.Since(started) > 30*time.Second && !a.unrouted[p] {
-					a.mu.Lock()
-					a.unrouted[p] = true
-					a.mu.Unlock()
-					a.eng.Incident("bluefield", p+": no redfish service to front; enable the redfish adapter with bluefield")
-				}
-				continue
-			}
-			f.setUpstream(up)
-			for site, local := range routes {
-				if local == up {
-					a.rt.Net.Route(site, f.addr)
-				}
-			}
-		}
+		a.takeRoutes(maps.All(a.rt.Net.Routes()), started)
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		}
+	}
+}
+
+// takeRoutes is one pass of keepRoutes over the site routes as they stand. It reads them once, into
+// an index by the service they reach, and not once per BlueField: both grow with the estate, and
+// the pass runs five times a second.
+func (a *Adapter) takeRoutes(routes iter.Seq2[string, string], started time.Time) {
+	sites := map[string][]string{} // a local service -> the site addresses routed to it
+	for site, local := range routes {
+		sites[local] = append(sites[local], site)
+	}
+	for _, p := range a.order {
+		f := a.fronts[p]
+		up := a.rt.Net.Endpoint(p, "redfish")
+		if up == "" {
+			if time.Since(started) > 30*time.Second && !a.unrouted[p] {
+				a.mu.Lock()
+				a.unrouted[p] = true
+				a.mu.Unlock()
+				a.eng.Incident("bluefield", p+": no redfish service to front; enable the redfish adapter with bluefield")
+			}
+			continue
+		}
+		f.setUpstream(up)
+		for _, site := range sites[up] {
+			a.rt.Net.Route(site, f.addr)
 		}
 	}
 }
