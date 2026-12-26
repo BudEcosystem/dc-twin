@@ -303,15 +303,31 @@ func redactURI(u string) string {
 	return u
 }
 
+// firmwareImage is a pushed image once it has all arrived: the package it is, or why it is none.
+type firmwareImage struct {
+	pushedImage
+	pkg     *pldmPackage
+	refused error
+}
+
+// readImage reads an image to its end, or to one byte past maxImageBytes, before anything is
+// answered: a BMC refuses a file that is not a package only once it has it.
+func readImage(r io.Reader) *firmwareImage {
+	img := &firmwareImage{pushedImage: pushedImage{r: io.LimitReader(r, maxImageBytes+1)}}
+	img.pkg, img.refused = parsePLDM(&img.pushedImage)
+	_, _ = io.Copy(io.Discard, &img.pushedImage) // what a refused file has left; img.err keeps a failure
+	return img
+}
+
 // pushUpdate is the HttpPushUri (and the legacy POST to UpdateService itself): the body is a
 // firmware package for the BMC, which the engine stages under the version its image carries.
 func (f *front) pushUpdate(w http.ResponseWriter, r *http.Request, path string, p principal) {
-	b, err := io.ReadAll(io.LimitReader(r.Body, maxImageBytes+1))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "Base.1.15.GeneralError", err.Error())
+	img := readImage(r.Body)
+	if img.err != nil {
+		writeError(w, http.StatusBadRequest, "Base.1.15.GeneralError", img.err.Error())
 		return
 	}
-	f.pldmUpdate(w, r, path, p, "firmware.update.push", b)
+	f.pldmUpdate(w, r, path, p, "firmware.update.push", img)
 }
 
 // multipartUpdate is the MultipartHttpPushUri: an UpdateFile part and UpdateParameters.
@@ -323,7 +339,7 @@ func (f *front) multipartUpdate(w http.ResponseWriter, r *http.Request, path str
 		return
 	}
 	mr := multipart.NewReader(r.Body, params["boundary"])
-	var file []byte
+	var file *firmwareImage
 	for {
 		part, err := mr.NextPart()
 		if err == io.EOF {
@@ -334,9 +350,9 @@ func (f *front) multipartUpdate(w http.ResponseWriter, r *http.Request, path str
 			return
 		}
 		if part.FormName() == "UpdateFile" {
-			file, err = io.ReadAll(io.LimitReader(part, maxImageBytes+1))
-			if err != nil {
-				writeError(w, http.StatusBadRequest, "Base.1.15.GeneralError", err.Error())
+			file = readImage(part)
+			if file.err != nil {
+				writeError(w, http.StatusBadRequest, "Base.1.15.GeneralError", file.err.Error())
 				return
 			}
 		}
@@ -349,21 +365,20 @@ func (f *front) multipartUpdate(w http.ResponseWriter, r *http.Request, path str
 	f.pldmUpdate(w, r, path, p, "firmware.update.multipart", file)
 }
 
-func (f *front) pldmUpdate(w http.ResponseWriter, r *http.Request, path string, p principal, canonical string, b []byte) {
-	if len(b) > maxImageBytes {
+func (f *front) pldmUpdate(w http.ResponseWriter, r *http.Request, path string, p principal, canonical string, img *firmwareImage) {
+	if img.size > maxImageBytes {
 		f.log(r, p, path, canonical, http.StatusRequestEntityTooLarge)
 		writeError(w, http.StatusRequestEntityTooLarge, "Base.1.15.PayloadTooLarge", "The image exceeds MaxImageSizeBytes.")
 		return
 	}
-	pkg, err := parsePLDM(b)
-	if err != nil {
+	if img.refused != nil {
 		f.log(r, p, path, canonical, http.StatusBadRequest)
-		writeError(w, http.StatusBadRequest, "Base.1.15.ActionParameterValueFormatError", "The image is not a firmware package this BMC accepts: "+err.Error())
+		writeError(w, http.StatusBadRequest, "Base.1.15.ActionParameterValueFormatError", "The image is not a firmware package this BMC accepts: "+img.refused.Error())
 		return
 	}
-	version := pkg.bmcVersion
+	version := img.pkg.bmcVersion
 	if version == "" {
-		version = pkg.version
+		version = img.pkg.version
 	}
 	// an upload still arriving when the BMC goes down is cut off with it: DPF resets the BMC when
 	// its task completes, reads the version again before the BMC has gone down, finds it old and
