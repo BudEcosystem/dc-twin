@@ -65,7 +65,7 @@ TC.Live = (() => {
       this.status = null; this.statusAt = 0; this.rtt = 0; this.down = false; this.stream = 'connecting';
       this.layout = { halls: [] }; this.catalogue = { faults: [], formats: [] }; this.domains = []; this.faultViews = []; this.fac = { feeds: [], loops: [], racks: [] }; this.links = [];
       this.views = {}; this.rows = []; this.racks = {}; this.devs = {}; this.byRack = {}; this.rackByPath = {};
-      this.events = []; this.seen = new Set(); this.depth = new Map(); this.lastSeq = 0; this.es = null;
+      this.events = []; this.seen = new Set(); this.depth = new Map(); this.lastSeq = 0; this.unread = null; this.es = null;
       this.pulses = {}; this.pulled = new Set(); this.loop = []; this.cdu = null; this.cdus = []; this.feeds = {}; this.netRack = null;
       this.chaos = { on: false, rate: 2 }; this.reqs = {}; this.rf = {}; this.ports = {}; this.isNot = {}; this.reads = false;
       this.scn = { running: false, result: null, err: null }; this.example = EXAMPLE; this.scnText = EXAMPLE; this.adapters = [];
@@ -148,7 +148,7 @@ TC.Live = (() => {
     async readAgain() {
       await this.pollStatus(true);
       this.gen++; // what is still being read is of the estate before
-      Object.assign(this, { views: {}, run: '', devVer: '', links: [], linkVer: '', linksRead: false, dirty: {}, events: [], seen: new Set(), depth: new Map(), lastSeq: 0, reqs: {}, rf: {}, ports: {}, isNot: {}, plan: null, planKey: null });
+      Object.assign(this, { views: {}, run: '', devVer: '', links: [], linkVer: '', linksRead: false, dirty: {}, events: [], seen: new Set(), depth: new Map(), lastSeq: 0, unread: null, reqs: {}, rf: {}, ports: {}, isNot: {}, plan: null, planKey: null });
       await this.load();
       this.openStream();
       this.changed();
@@ -349,14 +349,23 @@ TC.Live = (() => {
       }
       return true;
     }
+    // The event that what is missing comes after: the newest held, or where a read that failed was to
+    // begin, as the stream may have brought later ones since.
+    from() { return this.unread ?? this.lastSeq; }
     // The events after one, the newest limit of them. False when they could not be read.
     async backfill(since, limit = 1500) {
       const gen = this.gen, q = new URLSearchParams({ since: String(since), limit: String(limit) }); if (!this.reads) q.set('reads', 'false');
-      let evs; try { evs = await (this.crowded ? this.poll('/events?' + q) : this.api('GET', '/events?' + q)); } catch (e) { return false; }
+      let evs; try { evs = await (this.crowded ? this.poll('/events?' + q) : this.api('GET', '/events?' + q)); } catch (e) { if (gen === this.gen) this.unread = Math.min(since, this.from()); return false; }
       if (gen !== this.gen) return false; // the estate has been read again since: its events are others
-      for (const e of evs || []) this.add(e, false);
+      this.addMissed(evs, since, false);
       this.changed();
       return true;
+    }
+    addMissed(evs, since, fresh) {
+      const late = this.lastSeq > since;
+      for (const e of evs || []) this.add(e, fresh);
+      if (late) this.events.sort((a, b) => a.seq - b.seq);
+      if (since <= this.from()) this.unread = null;
     }
     markAll() { this.mark('devices', 'faults', 'domains', 'facility', 'links', 'storage'); }
     // The event stream (server-sent events) is read with fetch, so the token goes in a header and
@@ -370,7 +379,7 @@ TC.Live = (() => {
       let wait = 1000;
       const run = async () => {
         // read each time: windows opened together settle on one name. The rest is for when it is refused
-        const gen = this.gen, name = browserName(); if (name) for (const [k, v] of Object.entries({ client: name, page: this.page, since: this.lastSeq, limit: STREAM_LIMIT })) q.set(k, v);
+        const gen = this.gen, from = this.from(), name = browserName(); if (name) for (const [k, v] of Object.entries({ client: name, page: this.page, since: from, limit: STREAM_LIMIT })) q.set(k, v);
         try {
           const r = await fetch('/v1/events/stream?' + q, { headers: { Authorization: 'Bearer ' + this.token }, cache: 'no-store', signal: ctl.signal });
           if (r.status === 429) { // refused: the events come with the answer
@@ -378,7 +387,7 @@ TC.Live = (() => {
             this.makeRoom();
             if (ctl.signal.aborted) return;
             if (gen !== this.gen) throw new Error('the estate has been read again since');
-            for (const e of events || []) this.add(e, polling);
+            this.addMissed(events, from, polling);
             this.stream = 'polling'; wait = 1000;
             if (!polling || (events || []).length >= STREAM_LIMIT) this.markAll(); // as below, or older events were left out
             this.changed();
@@ -387,7 +396,7 @@ TC.Live = (() => {
             return;
           }
           if (!r.ok || !r.body) throw new Error(`${r.status}`);
-          const missed = this.backfill(this.lastSeq, this.crowded ? STREAM_LIMIT : undefined);
+          const missed = this.backfill(this.from(), this.crowded ? STREAM_LIMIT : undefined);
           // A window that was hidden may have missed many. They come before those of the stream, which
           // waits meanwhile: as many as the log holds, what is left out would have been dropped by now.
           if (this.crowded && !await missed) { r.body.cancel(); throw new Error('the events were not read'); }

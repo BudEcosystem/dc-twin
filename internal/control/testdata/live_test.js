@@ -221,6 +221,11 @@ async function checkEvents(live, when) {
   assert(await flaky.connect()); failing = 2; flaky.crowded = true; flaky.openStream();
   await until('the stream open', () => flaky.stream === 'open'); await idle(flaky);
   assert.strictEqual(failing, 0); assert.strictEqual(one.open(), 1, 'one stream, one connection');
+  // the same of a window left alone: what it missed is not given up for an event that came since
+  flaky.crowded = false; flaky.closeStream(); await api('/utilisation', { select: dev.path, value: 0.6 });
+  const had = flaky.lastSeq; failing = 1; flaky.openStream(); await until('the read that fails', () => !failing);
+  await api('/utilisation', { select: dev.path, value: 0.7 }); await until('an event since', () => flaky.lastSeq > had);
+  flaky.openStream(); await checkEvents(flaky, 'after a read that failed');
   flaky.closeStream();
 
   // someone else's apply: another floor, another engine, and versions this one never gave out
