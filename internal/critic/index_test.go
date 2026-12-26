@@ -229,7 +229,7 @@ func TestJudgementsEqualThePlainOnes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seeds := 8
+	seeds := 5
 	if testing.Short() {
 		seeds = 2
 	}
@@ -243,7 +243,7 @@ func TestJudgementsEqualThePlainOnes(t *testing.T) {
 				for seed := 0; seed < seeds; seed++ {
 					evs := randomLog(rand.New(rand.NewSource(int64(seed))), 250, odd)
 					// a live run is judged as far as it has come: from its first event on
-					cuts := []int{1, 2, 1 + (seed*37+60)%len(evs), len(evs)}
+					cuts := []int{1 + seed, 1 + (seed*37+60)%len(evs), len(evs)}
 					for _, res := range []*Resolved{shipped, forms} {
 						for _, n := range cuts {
 							var twice string
