@@ -228,12 +228,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, eng.DeviceView(ds[0]))
 	case p == "/events" && r.Method == http.MethodGet:
 		since, _ := strconv.ParseUint(q.Get("since"), 10, 64)
-		filter := eventFilter(q)
-		evs := eng.Events(since, filter)
-		if n, _ := strconv.Atoi(q.Get("limit")); n > 0 && len(evs) > n {
-			evs = evs[len(evs)-n:]
-		}
-		writeJSON(w, evs)
+		limit, _ := strconv.Atoi(q.Get("limit")) // missing, 0 or negative: no limit
+		writeJSON(w, eng.LastEvents(since, limit, eventFilter(q)))
 	case p == "/estate" && r.Method == http.MethodGet:
 		// the file the running estate came from: as text, or with ?format=json as a tree
 		b, err := os.ReadFile(s.T.File)
@@ -526,6 +522,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// selectedPathsKept bounds the answers an eventFilter remembers: an event stream's filter lives as
+// long as its client, and storage objects come and go under paths of their own.
+const selectedPathsKept = 1 << 16
+
+// eventFilter is the filter a request's parameters ask for. It is for one goroutine at a time.
 func eventFilter(q map[string][]string) func(schema.Event) bool {
 	get := func(k string) string {
 		if v := q[k]; len(v) > 0 {
@@ -539,10 +540,21 @@ func eventFilter(q map[string][]string) func(schema.Event) bool {
 	}
 	kind, source, canonical := get("kind"), get("source"), get("canonical")
 	hideReads := get("reads") == "false"
-	return func(e schema.Event) bool {
-		if sel != nil && !sel.MatchPath(e.Path) && !sel.MatchPort(e.Path) {
-			return false
+	// matching a selector costs far more than the other tests, and a long log names few paths:
+	// it goes last, and its answer for each path is kept
+	selected := map[string]bool{}
+	onPath := func(path string) bool {
+		ok, seen := selected[path]
+		if !seen {
+			if len(selected) >= selectedPathsKept {
+				clear(selected)
+			}
+			ok = sel.MatchPath(path) || sel.MatchPort(path)
+			selected[path] = ok
 		}
+		return ok
+	}
+	return func(e schema.Event) bool {
 		if kind != "" && e.Kind != kind {
 			return false
 		}
@@ -555,7 +567,7 @@ func eventFilter(q map[string][]string) func(schema.Event) bool {
 		if hideReads && e.Request != nil && strings.HasSuffix(e.Request.Canonical, ".read") {
 			return false
 		}
-		return true
+		return sel == nil || onPath(e.Path)
 	}
 }
 

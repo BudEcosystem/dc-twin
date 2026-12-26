@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -327,6 +328,7 @@ func (e *Engine) commit(ev schema.Event) uint64 {
 	if ev.Request != nil && ev.Request.Class == "" {
 		ev.Request.Class = schema.RequestClass(ev.Request.Canonical)
 	}
+	// LastEvents reads the window without the lock: never write to an event already in it
 	e.events = append(e.events, ev)
 	if len(e.events) > e.retain {
 		e.events = append([]schema.Event{}, e.events[len(e.events)-e.retain/2:]...)
@@ -410,15 +412,28 @@ func (e *Engine) Unsubscribe(id int) {
 
 // Events returns retained events with seq > since that pass the filter.
 func (e *Engine) Events(since uint64, filter func(schema.Event) bool) []schema.Event {
+	return e.LastEvents(since, 0, filter)
+}
+
+// LastEvents returns the newest limit (0: all) of the events Events returns, oldest first. It
+// looks from the newest back and stops at the limit.
+//
+// The lock is held only to take the window, not while the filter runs over it, so a query does
+// not hold up commits. That is safe because a committed event is never changed: commit writes
+// only past the end of the window taken here, and trims by moving to a new array. The result is
+// a copy, so the window taken is let go when the scan ends, however long the caller keeps it.
+func (e *Engine) LastEvents(since uint64, limit int, filter func(schema.Event) bool) []schema.Event {
 	e.mu.RLock()
-	defer e.mu.RUnlock()
-	i := sort.Search(len(e.events), func(i int) bool { return e.events[i].Seq > since })
+	evs := e.events
+	e.mu.RUnlock()
+	evs = evs[sort.Search(len(evs), func(i int) bool { return evs[i].Seq > since }):]
 	var out []schema.Event
-	for _, ev := range e.events[i:] {
-		if filter == nil || filter(ev) {
-			out = append(out, ev)
+	for i := len(evs) - 1; i >= 0 && (limit <= 0 || len(out) < limit); i-- {
+		if filter == nil || filter(evs[i]) {
+			out = append(out, evs[i])
 		}
 	}
+	slices.Reverse(out)
 	return out
 }
 
