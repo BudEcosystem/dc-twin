@@ -86,6 +86,12 @@ var (
 	errNAK  = errors.New("the server answered NAK")
 )
 
+// sendRetry is the wait after a transmission the port refused. A BMC's TAP is a real switch's
+// port, and a write to it fails at once while the switch keeps the port admin down, as a factory
+// switch does until it is configured. The model does not know, so the client asks as often as
+// waitCarrier looks at a link: cheap, and it leases soon after the port comes up.
+const sendRetry = time.Second
+
 // open gives the endpoint its socket (or, on the TAP substrate, its NIC) and plugs it into the
 // relay of its segment.
 func (ep *endpoint) open(kind string) error {
@@ -227,7 +233,8 @@ func (ep *endpoint) jitter(d time.Duration) time.Duration {
 // exchange sends a message and waits for a reply of a wanted type, retransmitting with RFC
 // 2131's backoff (the base doubling to 64 s, with jitter of an eighth either way) up to tries
 // times (0: until ctx ends). Before every transmission the endpoint must be up: a BMC that went
-// down stops talking.
+// down stops talking. A transmission the port refused is tried again after sendRetry and does
+// not lengthen the backoff, which is for a server that does not answer.
 func (ep *endpoint) exchange(ctx context.Context, m *dhcpv4.DHCPv4, tries int, want ...dhcpv4.MessageType) (*dhcpv4.DHCPv4, error) {
 	ch := make(chan *dhcpv4.DHCPv4, 8)
 	ep.mu.Lock()
@@ -240,19 +247,25 @@ func (ep *endpoint) exchange(ctx context.Context, m *dhcpv4.DHCPv4, tries int, w
 	}()
 	wait := ep.a.retransmit
 	start := time.Now()
+	var sendErr error // the last transmission's
 	for i := 0; tries == 0 || i < tries; i++ {
 		if !ep.up() {
 			return nil, errDown
 		}
 		m.NumSeconds = uint16(time.Since(start) / time.Second)
-		if err := ep.send(m); err != nil {
+		pause := wait
+		if sendErr = ep.send(m); sendErr != nil {
 			if ep.l2 != nil && !ep.up() {
 				return nil, errDown // the substrate took the link down under it
 			}
-			return nil, err
+			pause = sendRetry
+		} else {
+			ep.a.sent.Add(1)
+			if wait < 64*time.Second {
+				wait *= 2
+			}
 		}
-		ep.a.sent.Add(1)
-		t := time.NewTimer(wait + ep.jitter(wait))
+		t := time.NewTimer(pause + ep.jitter(pause))
 	recv:
 		for {
 			select {
@@ -275,9 +288,9 @@ func (ep *endpoint) exchange(ctx context.Context, m *dhcpv4.DHCPv4, tries int, w
 				}
 			}
 		}
-		if wait < 64*time.Second {
-			wait *= 2
-		}
+	}
+	if sendErr != nil {
+		return nil, sendErr
 	}
 	return nil, fmt.Errorf("no answer after %d tries", tries)
 }
@@ -285,7 +298,12 @@ func (ep *endpoint) exchange(ctx context.Context, m *dhcpv4.DHCPv4, tries int, w
 // acquire runs DISCOVER, OFFER, REQUEST, ACK. It returns the offer too: a PXE client takes its
 // boot parameters from whichever carries them.
 func (ep *endpoint) acquire(ctx context.Context, tries int, extra ...dhcpv4.Modifier) (offer, ack *dhcpv4.DHCPv4, err error) {
-	for {
+	for i := 0; ; i++ {
+		// the first NAK goes straight back to INIT; a server that NAKs every REQUEST is asked at
+		// the retransmission pace, not as fast as it answers
+		if i > 1 && !ep.pause(ctx) {
+			return nil, nil, ctx.Err()
+		}
 		xid := ep.xid()
 		offer, err = ep.exchange(ctx, ep.message(dhcpv4.MessageTypeDiscover, xid, extra...), tries, dhcpv4.MessageTypeOffer)
 		if err != nil {
@@ -308,6 +326,18 @@ func (ep *endpoint) acquire(ctx context.Context, tries int, extra ...dhcpv4.Modi
 	}
 }
 
+// pause waits one retransmission wait, with its jitter; false means ctx ended first.
+func (ep *endpoint) pause(ctx context.Context) bool {
+	t := time.NewTimer(ep.a.retransmit + ep.jitter(ep.a.retransmit))
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
 // extend is RENEWING and then REBINDING: a REQUEST with ciaddr, retransmitted until the lease
 // ends. Both go through the relay. On a site a RENEWING client unicasts to the server and the
 // relay never sees it; the loopback substrate has no route from a leased site address to the
@@ -327,10 +357,12 @@ func (ep *endpoint) reboot(ctx context.Context, ip net.IP) (*dhcpv4.DHCPv4, erro
 	return ep.exchange(ctx, req, 2, dhcpv4.MessageTypeAck)
 }
 
-// leaseTimes reads T1, T2 and the lease time from an ACK, with RFC 2131's defaults.
+// leaseTimes reads T1, T2 and the lease time from an ACK, with RFC 2131's defaults. T1 is at
+// least a second, the option's unit: a server that grants 0 would otherwise be asked again as
+// fast as it answers.
 func leaseTimes(ack *dhcpv4.DHCPv4) (t1, t2, lease time.Duration) {
 	lease = ack.IPAddressLeaseTime(time.Hour)
-	t1 = ack.IPAddressRenewalTime(lease / 2)
+	t1 = max(ack.IPAddressRenewalTime(lease/2), time.Second)
 	t2 = ack.IPAddressRebindingTime(lease * 7 / 8)
 	return
 }
@@ -340,6 +372,9 @@ func leaseTimes(ack *dhcpv4.DHCPv4) (t1, t2, lease time.Duration) {
 // when only its link is down it waits for carrier, as a NIC's link-up restarts a client, and
 // then asks for its previous address again (INIT-REBOOT). NVOS's client runs the same way, with
 // NVOS as its controller: its tray leaving On halts it, reaching On restarts it (nvos.go).
+//
+// Every way round this loop waits: an exchange for its timers, keep for T1, a link that is down
+// in waitCarrier, and anything else that failed (a DISCOVER answered with a NAK) in pause.
 func (ep *endpoint) run(ctx context.Context, stagger time.Duration) {
 	select {
 	case <-ctx.Done():
@@ -355,8 +390,12 @@ func (ep *endpoint) run(ctx context.Context, stagger time.Duration) {
 		if ctx.Err() != nil {
 			return
 		}
-		if errors.Is(err, errDown) && !ep.waitCarrier(ctx) {
-			return // the controller is down: OnBMCUp restarts the client
+		if errors.Is(err, errDown) {
+			if !ep.waitCarrier(ctx) {
+				return // the controller is down: OnBMCUp restarts the client
+			}
+		} else if err != nil {
+			ep.pause(ctx)
 		}
 	}
 }
