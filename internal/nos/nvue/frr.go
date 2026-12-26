@@ -656,6 +656,23 @@ func familyLines(fam string, af, bgp, groups, neighbors, adv map[string]any, vrf
 				add("neighbor %s prefix-list %s out", id, pl)
 			}
 		}
+		if max := str(a, "prefix-limits", "inbound", "maximum"); max != "" && fam != "l2vpn-evpn" {
+			// FRR's max-prefix: past max the session closes (or only logs); restart is in
+			// minutes where NVUE's reestablish-wait is seconds
+			line := "neighbor " + id + " maximum-prefix " + max
+			if t := str(a, "prefix-limits", "inbound", "warning-threshold"); t != "" {
+				line += " " + t
+			}
+			switch w := str(a, "prefix-limits", "inbound", "reestablish-wait"); {
+			case on(a, "prefix-limits", "inbound", "warning-only"):
+				line += " warning-only"
+			case w != "" && w != "auto":
+				if s, err := strconv.Atoi(w); err == nil && s > 0 {
+					line += " restart " + strconv.Itoa((s+59)/60)
+				}
+			}
+			add("%s", line)
+		}
 		if fam != "l2vpn-evpn" && on(a, "default-route-origination", "enable") {
 			add("neighbor %s default-originate", id)
 		}

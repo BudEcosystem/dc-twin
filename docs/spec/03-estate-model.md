@@ -220,6 +220,9 @@ is given, naming what restarts):
 | Change `clock`, `seed`, `apiVersion` | **cold** (engine restart) | Refused by `apply`; `down`/`up` | — |
 
 **Port allocation is a pure function of the endpoint's path** (which leaf, which port) so adding a
-rack never re-cables another. **Drafts rebase**: the control API's drafts carry the estate file's
+rack never re-cables another. A generated fabric numbers racks by their place in the estate:
+halls one after another, 16 positions per declared row, so a rack's ordinal is (rows of earlier
+halls + its row) × 16 + its position − 1, the function DHCP segment addressing uses too. Adding
+a row to an earlier hall moves later halls' uplinks; adding a rack moves none. **Drafts rebase**: the control API's drafts carry the estate file's
 etag; applying a draft made against an older file requires a rebase, which merges by key (racks by
 `name`, overrides by `select`, cabling by port ref) and refuses a conflict ([12](12-ui.md#users-and-access)).

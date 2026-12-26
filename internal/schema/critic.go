@@ -14,7 +14,7 @@ import (
 // out of service, or cut a rack's supply (17 — Evidence).
 var destructive = []string{"power.off.graceful", "power.off.force", "power.restart", "power.cycle", "ac.cycle",
 	"erase.start", "tpm.clear", "bmc.defaults", "bmc.reset", "bios.reset", "firmware.update.*",
-	"facility.isolate", "account.delete"}
+	"facility.isolate", "account.delete", "gpu.reset"}
 
 // RequestClass is a canonical request's class: read, write or destructive (14, 17).
 func RequestClass(canonical string) string {

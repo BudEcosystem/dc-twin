@@ -300,6 +300,13 @@ func UpEstate(est *schema.Estate, file string, reg *pack.Registry, opt Options) 
 		t.Adapters = append(t.Adapters, a)
 		peersMu.Unlock()
 	}
+	// what a stack set on the BMCs in a previous run on this state directory, as their NVRAM
+	// keeps it (D96): after the adapters seeded their factory state
+	if restored, err := eng.KeepNVRAM(opt.StateDir); err != nil {
+		eng.Incident("nvram", "BMC NVRAM not restored (D96): "+err.Error())
+	} else if len(restored) > 0 && opt.Log != nil {
+		opt.Log.Info("BMC NVRAM restored (D96)", "devices", len(restored))
+	}
 	eng.Start()
 	_ = n.Write()
 	_ = writeStackInputs(t)
@@ -382,16 +389,18 @@ func ExpectedMachines(m *model.Model) []ExpectedMachine {
 	return list
 }
 
-// writeStackInputs hands an installed stack what a site hands its lifecycle manager before
+// writeStackInputs hands the software under test what a site hands its lifecycle manager before
 // discovery: the expected machines (BMC MAC, serial, factory credentials, rack, and a switch
 // tray's NVOS MACs), as NICo's expected-machines and expected-switches imports take them.
-// Nothing else of the twin's state is given.
+// Nothing else of the twin's state is given. It is written whenever the model has a device with
+// a BMC, whether or not the estate lists a stack: a stack installed by other tooling (GPU
+// Foundry's, `stacks: []`) needs the same list (D38).
 func writeStackInputs(t *Twin) error {
-	if len(t.Estate.Spec.Stacks) == 0 {
-		return nil
-	}
 	var list []ExpectedMachine
 	t.Engine.Read(func(m *model.Model) { list = ExpectedMachines(m) })
+	if len(list) == 0 {
+		return nil
+	}
 	dir := filepath.Join(t.Runtime.StateDir, "stack-inputs")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err

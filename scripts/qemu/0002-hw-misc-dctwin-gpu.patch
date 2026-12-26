@@ -1,0 +1,211 @@
+From: dc-twin
+Subject: [PATCH] hw/misc: dctwin-gpu, a PCIe endpoint that carries a modelled GPU's identity
+
+A PCI Express endpoint whose vendor, device, subsystem and class codes, revision, BAR
+sizes and device serial number are properties, so a guest lists a modelled accelerator as
+the silicon would (dc-twin D92). Nothing behind its BARs; no RAM backs them.
+---
+diff -Nru a/hw/misc/Kconfig b/hw/misc/Kconfig
+--- a/hw/misc/Kconfig	2026-12-11 11:01:06.883531710 +0000
++++ b/hw/misc/Kconfig	2026-12-11 11:01:06.887531762 +0000
+@@ -258,3 +258,8 @@
+     bool
+ 
+ source macio/Kconfig
++
++config DCTWIN_GPU
++    bool
++    default y
++    depends on PCI && MSI_NONBROKEN
+diff -Nru a/hw/misc/dctwin_gpu.c b/hw/misc/dctwin_gpu.c
+--- a/hw/misc/dctwin_gpu.c	1970-01-01 00:00:00.000000000 +0000
++++ b/hw/misc/dctwin_gpu.c	2026-12-11 11:13:08.737168555 +0000
+@@ -0,0 +1,178 @@
++/*
++ * dctwin-gpu: a PCI Express endpoint that carries a modelled accelerator's identity and nothing
++ * else (dc-twin D92). Its vendor, device, subsystem and class codes, its revision, its BAR sizes
++ * and its device serial number are properties, so a guest's PCI tree (lspci, sysfs, udev) lists
++ * the model's GPU as the silicon would. Nothing behind the BARs: MMIO reads return the
++ * `boot0` value at offset 0 of BAR 0 (a GPU's identification register) and zero elsewhere, and
++ * writes are ignored. No RAM backs the BARs, however large they are. No interrupts are raised.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "hw/pci/pci.h"
++#include "hw/pci/pcie.h"
++#include "hw/pci/msi.h"
++#include "hw/core/qdev-properties.h"
++#include "qom/object.h"
++
++#define TYPE_DCTWIN_GPU "dctwin-gpu"
++OBJECT_DECLARE_SIMPLE_TYPE(DctwinGPUState, DCTWIN_GPU)
++
++struct DctwinGPUState {
++    PCIDevice parent_obj;
++
++    uint16_t vendor_id;
++    uint16_t device_id;
++    uint16_t ssvid;
++    uint16_t ssid;
++    uint32_t class_code; /* base, sub, prog-if: 0x030200 is a 3D controller */
++    uint8_t revision;
++    uint64_t bar0_size;  /* 32-bit, non-prefetchable: the register file */
++    uint64_t bar1_size;  /* 64-bit, prefetchable: the framebuffer aperture */
++    uint64_t bar3_size;  /* 64-bit, prefetchable: a second aperture; 0 for none */
++    uint64_t dsn;        /* PCIe Device Serial Number; 0 for no capability */
++    uint32_t boot0;      /* what offset 0 of BAR 0 reads */
++
++    MemoryRegion bar[3];
++};
++
++static uint64_t dctwin_gpu_bar0_read(void *opaque, hwaddr addr, unsigned size)
++{
++    DctwinGPUState *s = opaque;
++
++    return addr == 0 ? s->boot0 : 0;
++}
++
++static uint64_t dctwin_gpu_read(void *opaque, hwaddr addr, unsigned size)
++{
++    return 0;
++}
++
++static void dctwin_gpu_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++}
++
++static const MemoryRegionOps dctwin_gpu_bar0_ops = {
++    .read = dctwin_gpu_bar0_read,
++    .write = dctwin_gpu_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static const MemoryRegionOps dctwin_gpu_ops = {
++    .read = dctwin_gpu_read,
++    .write = dctwin_gpu_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static bool pow2_or_zero(uint64_t v)
++{
++    return v == 0 || (v & (v - 1)) == 0;
++}
++
++static void dctwin_gpu_realize(PCIDevice *pdev, Error **errp)
++{
++    DctwinGPUState *s = DCTWIN_GPU(pdev);
++    uint8_t *c = pdev->config;
++    int pos;
++
++    if (!pow2_or_zero(s->bar0_size) || !pow2_or_zero(s->bar1_size) || !pow2_or_zero(s->bar3_size) ||
++        (s->bar0_size && s->bar0_size < 4 * KiB) || s->bar0_size > 2 * GiB) {
++        error_setg(errp, "dctwin-gpu: BAR sizes must be powers of two (bar0 4 KiB to 2 GiB)");
++        return;
++    }
++    pci_config_set_vendor_id(c, s->vendor_id);
++    pci_config_set_device_id(c, s->device_id);
++    pci_config_set_revision(c, s->revision);
++    pci_config_set_prog_interface(c, s->class_code & 0xff);
++    pci_config_set_class(c, s->class_code >> 8);
++    pci_set_word(c + PCI_SUBSYSTEM_VENDOR_ID, s->ssvid);
++    pci_set_word(c + PCI_SUBSYSTEM_ID, s->ssid);
++    pci_config_set_interrupt_pin(c, 1);
++
++    if (s->bar0_size) {
++        memory_region_init_io(&s->bar[0], OBJECT(s), &dctwin_gpu_bar0_ops, s, "dctwin-gpu-bar0", s->bar0_size);
++        pci_register_bar(pdev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->bar[0]);
++    }
++    if (s->bar1_size) {
++        memory_region_init_io(&s->bar[1], OBJECT(s), &dctwin_gpu_ops, s, "dctwin-gpu-bar1", s->bar1_size);
++        pci_register_bar(pdev, 1, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64 |
++                         PCI_BASE_ADDRESS_MEM_PREFETCH, &s->bar[1]);
++    }
++    if (s->bar3_size) {
++        memory_region_init_io(&s->bar[2], OBJECT(s), &dctwin_gpu_ops, s, "dctwin-gpu-bar3", s->bar3_size);
++        pci_register_bar(pdev, 3, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64 |
++                         PCI_BASE_ADDRESS_MEM_PREFETCH, &s->bar[2]);
++    }
++
++    if (msi_init(pdev, 0x68, 1, true, false, errp) < 0) {
++        return;
++    }
++    if (pci_is_express(pdev)) {
++        pos = pcie_endpoint_cap_init(pdev, 0x78);
++        if (pos < 0) {
++            error_setg(errp, "dctwin-gpu: cannot add the PCI Express capability");
++            return;
++        }
++        /* an SXM GPU's link: Gen5 x16, trained to what its root port offers */
++        pcie_cap_fill_link_ep_usp(pdev, QEMU_PCI_EXP_LNK_X16, QEMU_PCI_EXP_LNK_32GT, false);
++        if (s->dsn) {
++            pcie_dev_ser_num_init(pdev, 0x100, s->dsn);
++        }
++    }
++}
++
++static void dctwin_gpu_exit(PCIDevice *pdev)
++{
++    msi_uninit(pdev);
++}
++
++static const Property dctwin_gpu_properties[] = {
++    DEFINE_PROP_UINT16("vendor-id", DctwinGPUState, vendor_id, 0x10de),
++    DEFINE_PROP_UINT16("device-id", DctwinGPUState, device_id, 0x2330),
++    DEFINE_PROP_UINT16("subsystem-vendor-id", DctwinGPUState, ssvid, 0x10de),
++    DEFINE_PROP_UINT16("subsystem-id", DctwinGPUState, ssid, 0x16c1),
++    DEFINE_PROP_UINT32("class-code", DctwinGPUState, class_code, 0x030200),
++    DEFINE_PROP_UINT8("revision", DctwinGPUState, revision, 0xa1),
++    DEFINE_PROP_SIZE("bar0", DctwinGPUState, bar0_size, 16 * MiB),
++    DEFINE_PROP_SIZE("bar1", DctwinGPUState, bar1_size, 128 * GiB),
++    DEFINE_PROP_SIZE("bar3", DctwinGPUState, bar3_size, 32 * MiB),
++    DEFINE_PROP_UINT64("dsn", DctwinGPUState, dsn, 0),
++    DEFINE_PROP_UINT32("boot0", DctwinGPUState, boot0, 0),
++};
++
++static void dctwin_gpu_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    k->realize = dctwin_gpu_realize;
++    k->exit = dctwin_gpu_exit;
++    k->vendor_id = 0x10de;
++    k->device_id = 0x2330;
++    k->class_id = PCI_CLASS_DISPLAY_3D;
++    dc->desc = "dc-twin modelled accelerator (identity only)";
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++    device_class_set_props(dc, dctwin_gpu_properties);
++}
++
++static const TypeInfo dctwin_gpu_info = {
++    .name          = TYPE_DCTWIN_GPU,
++    .parent        = TYPE_PCI_DEVICE,
++    .instance_size = sizeof(DctwinGPUState),
++    .class_init    = dctwin_gpu_class_init,
++    .interfaces = (const InterfaceInfo[]) {
++        { INTERFACE_PCIE_DEVICE },
++        { },
++    },
++};
++
++static void dctwin_gpu_register_types(void)
++{
++    type_register_static(&dctwin_gpu_info);
++}
++
++type_init(dctwin_gpu_register_types)
+diff -Nru a/hw/misc/meson.build b/hw/misc/meson.build
+--- a/hw/misc/meson.build	2026-12-11 11:01:06.883531710 +0000
++++ b/hw/misc/meson.build	2026-12-11 11:01:06.888531775 +0000
+@@ -1,5 +1,6 @@
+ system_ss.add(when: 'CONFIG_APPLESMC', if_true: files('applesmc.c'))
+ system_ss.add(when: 'CONFIG_EDU', if_true: files('edu.c'))
++system_ss.add(when: 'CONFIG_DCTWIN_GPU', if_true: files('dctwin_gpu.c'))
+ system_ss.add(when: 'CONFIG_FW_CFG_DMA', if_true: files('vmcoreinfo.c'))
+ system_ss.add(when: 'CONFIG_ISA_DEBUG', if_true: files('debugexit.c'))
+ system_ss.add(when: 'CONFIG_ISA_TESTDEV', if_true: files('pc-testdev.c'))

@@ -79,8 +79,22 @@ spec:
     - { sensor: asic-max, resources: ["/redfish/v1/Chassis/MGX_NVSwitch_*/Sensors/*TEMP*"] }
     - { sensor: power, resources: ["/redfish/v1/Chassis/MGX_NVSwitch_0/Sensors/MGX_NVSwitch_0_Power_0"] }
   leakDetectors: ["/redfish/v1/Chassis/*/ThermalSubsystem/LeakDetection/LeakDetectors/*"]
-  firmware: {}
-  isNot: ["Serves NICo's captured NVLink switch tray (P3809) bound to the model."]
+  # the capture's inventory bound to the tray's components, so an update shows: NICo reads a
+  # tray's firmwareVersion from the member described "BMC image" (MGX_FW_BMC_0), and RMS updates
+  # BMC, CPLD and BIOS (the switch CPU's, MGX_FW_CPU_0) by name
+  firmware:
+    MGX_FW_BMC_0: bmc
+    MGX_FW_CPU_0: bios
+    CPLD_0: cpld
+    MGX_FW_FPGA_0: fpga
+    MGX_FW_ERoT_BMC_0: erot
+    MGX_FW_ERoT_CPU_0: erot
+    MGX_FW_ERoT_FPGA_0: erot
+    MGX_FW_ERoT_NVSwitch_0: erot
+    MGX_FW_ERoT_NVSwitch_1: erot
+    MGX_FW_NVSwitch_0: nvswitch
+    MGX_FW_NVSwitch_1: nvswitch
+  isNot: ["Serves NICo's captured NVLink switch tray (P3809) bound to the model.", "Firmware levels are the capture's until an update lands; NVOS, which RMS installs as the switch system image, is not in the BMC's inventory, as on the capture."]
   sources: [{ what: "captured NVSwitch tray BMC", url: "https://github.com/dsx-ai-factory/libredfish/tree/a51ffb1ffeae15d8f9471224cb799d54007098a2/tests/mockups/nvidia_gbswitch", date: 2026-10-18 }]
 ---
 apiVersion: dc-twin/v1alpha1

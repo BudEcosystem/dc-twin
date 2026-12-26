@@ -283,7 +283,7 @@ placement, links, per-NOS configuration, provided capabilities).
 
 | Template | Builds |
 |---|---|
-| `clos-2tier`, `clos-3tier` | Leaf and spine (and super-spine). Underlay BGP, optionally unnumbered (RFC 5549); optional EVPN overlay; DHCP relay on server-facing ports, by giaddr from a real NOS, with link selection from the twin or a Kea relay when `relay.linkSelection` asks ([05](05-interfaces.md#boot-and-addressing)) |
+| `clos-2tier`, `clos-3tier` | Leaf and spine (and, in `clos-3tier`, a core tier: `cores` switches every spine is cabled to, the day-0 design's `super-spine` role, D83). Underlay BGP, optionally unnumbered (RFC 5549); optional EVPN overlay; DHCP relay on server-facing ports, by giaddr from a real NOS, with link selection from the twin or a Kea relay when `relay.linkSelection` asks ([05](05-interfaces.md#boot-and-addressing)) |
 | `rail-optimised` | The scale-out fabric for 8-accelerator servers: NIC *i* of every server goes to rail leaf *i*, and every rail leaf to every spine (`spines`, default 2; `0` for single-tier rails), so one subnet manager reaches the whole fabric. InfiniBand (with a subnet manager or UFM) or Ethernet RoCE |
 | `oob-flat` | Per-rack management switches into an OOB aggregation layer; BMC, sub-device BMC and switch management ports; the relay for the management network |
 | `nvidia/nvlink-spine`, `nvidia/nvlink-cross-rack` | NVLink fixed links inside an NVL72, and cross-rack links for NVL36x2. Supplied by the nvidia pack |

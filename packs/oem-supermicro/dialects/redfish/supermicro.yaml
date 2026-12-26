@@ -8,12 +8,20 @@ spec:
   manager: /redfish/v1/Managers/1
   chassis: /redfish/v1/Chassis/1
   bmcInterface: /redfish/v1/Managers/1/EthernetInterfaces/1
+  # the system's Health Event Log (LogEntryType SEL) is Log1; the twin's SEL entries go there (D110)
+  eventLog: /redfish/v1/Systems/1/LogServices/Log1/Entries
   bind: { serial: "/redfish/v1/Systems/1#SerialNumber", uuid: "/redfish/v1/Systems/1#UUID" }
   factory: { user: root }
   seedAccounts: true
   overlays:
     - { path: "/redfish/v1/Systems/1", set: Model, from: model }
     - { path: "/redfish/v1/Systems/1", set: Status.HealthRollup, from: health }
+  # the capture's inventory members bound to the model's firmware components, so an update moves
+  # them (D109): the BMC, the HGX baseboard's eight GPUs (Supermicro's GPU<n> and NVIDIA's
+  # HGX_FW_GPU_SXM_<n> name the same part), its four NVSwitches and the eight ConnectX-7 scale-out
+  # NICs. BIOS stays unbound: its member's Version ("BIOS Date: ... Ver 1.4") is not the system's
+  # BiosVersion ("1.4"), which the model's bios follows.
+  firmware: { BMC: bmc, GPU1: gpu, HGX_FW_GPU_SXM_1: gpu, GPU2: gpu, HGX_FW_GPU_SXM_2: gpu, GPU3: gpu, HGX_FW_GPU_SXM_3: gpu, GPU4: gpu, HGX_FW_GPU_SXM_4: gpu, GPU5: gpu, HGX_FW_GPU_SXM_5: gpu, GPU6: gpu, HGX_FW_GPU_SXM_6: gpu, GPU7: gpu, HGX_FW_GPU_SXM_7: gpu, GPU8: gpu, HGX_FW_GPU_SXM_8: gpu, HGX_FW_NVSwitch_0: nvswitch, HGX_FW_NVSwitch_1: nvswitch, HGX_FW_NVSwitch_2: nvswitch, HGX_FW_NVSwitch_3: nvswitch, NIC1: nic, NIC2: nic, NIC3: nic, NIC4: nic, NIC5: nic, NIC6: nic, NIC7: nic, NIC8: nic }
   # the captured server carries a BlueField-2 (MBF2M516C) as its tenth adapter
   dpus:
     - /redfish/v1/Chassis/1/NetworkAdapters/10

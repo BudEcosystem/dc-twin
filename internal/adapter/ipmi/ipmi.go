@@ -100,7 +100,13 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 		if mfr == 0 {
 			noMfr[t.dialect] = true
 		}
-		b := &bmc{a: a, d: t.d, conn: conn, mfr: mfr, product: productID(t.d.ProfileName), guid: guidOf(t.uuid),
+		l2, err := rt.Net.ListenUDPL2(t.d.Path, protocol)
+		if err != nil {
+			conn.Close()
+			a.Stop()
+			return err
+		}
+		b := &bmc{a: a, d: t.d, conn: conn, l2: l2, mfr: mfr, product: productID(t.d.ProfileName), guid: guidOf(t.uuid),
 			sensors: withDrives(sensorsFor(t.d.Profile), t.d), fru: fruImage(t.d.Profile.Spec.Identity, t.serial),
 			sessions: map[uint32]*session{}, sdrRes: 1, selRes: 1}
 		addr := conn.LocalAddr().String()
@@ -135,6 +141,9 @@ func (a *Adapter) Stop() error {
 	a.mu.Lock()
 	for _, b := range a.bmcs {
 		b.conn.Close()
+		if b.l2 != nil {
+			b.l2.Close()
+		}
 	}
 	a.mu.Unlock()
 	a.wg.Wait()
@@ -146,10 +155,11 @@ func (a *Adapter) Report() adapter.Report {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	r := adapter.Report{Adapter: protocol, Served: len(a.bmcs),
-		Lines: []string{fmt.Sprintf("IPMI 2.0 over LAN (RMCP+, cipher suites 3 and 17) on %d BMCs, each its own loopback UDP port", len(a.bmcs))},
+		Lines: []string{fmt.Sprintf("IPMI 2.0 over LAN (RMCP+, cipher suites 3 and 17) on %d BMCs, each its own loopback UDP port; Serial over LAN to vm hosts' consoles", len(a.bmcs))},
 		IsNot: []string{
 			"No IPMI v1.5 sessions (MD5, straight password): only RMCP+; cipher suite 0 is not offered.",
-			"No Serial over LAN payload, no OEM payloads or OEM commands, no IPMB bridging, no PEF or alerting, no user or channel configuration commands.",
+			"Serial over LAN (D105) is one instance per BMC, bridged to a vm host's serial console; a host at model fidelity has no guest, so its console prints nothing, and an os: twin host's console is the in-host agent's (Activate Payload answers disabled). Set SOL Configuration Parameters is accepted and kept nowhere; break, flush and the modem lines are ignored.",
+			"No OEM payloads or OEM commands, no IPMB bridging, no PEF or alerting, no user or channel configuration commands.",
 			"Sensors are 8-bit linear SDR readings of the model's derived values (a power sensor's step is about maxW/212 W); leak sensors are not in the SDR; the only discrete sensors are the drive slots (presence, fault, predictive failure, rebuild).",
 			"The SEL is the model's log mapped to an IPMI event class by message id; the Redfish message text is not carried.",
 			"The FRU board and product serial are the device serial; the manufacturing date is unspecified; the product id is a hash of the profile name, not a vendor's.",
@@ -167,14 +177,20 @@ func (a *Adapter) Report() adapter.Report {
 type bmc struct {
 	a       *Adapter
 	d       *model.Device
-	conn    *net.UDPConn
+	conn    *net.UDPConn   // the loopback port (Endpoint), the site gateway's and tests' way in
+	l2      net.PacketConn // the BMC's own address, port 623, on the TAP substrate; nil elsewhere
 	mfr     uint32
 	product uint16
 	guid    []byte
 	sensors []*sensor
 	fru     []byte
 
-	// owned by the serve goroutine
+	// mu guards what follows: the serve goroutine holds it per packet, and an active SOL
+	// payload's pump (sol.go) to send the host's console output
+	mu       sync.Mutex
+	ctx      context.Context
+	sol      *solState
+	cur      net.PacketConn // the socket the packet being answered arrived on
 	sessions map[uint32]*session
 	sdrRes   uint16
 	selRes   uint16
@@ -209,24 +225,74 @@ func guidOf(u string) []byte {
 	return g
 }
 
+// inbound is one packet and the socket it arrived on, which its answer leaves by.
+type inbound struct {
+	pkt  []byte
+	from *net.UDPAddr
+	via  net.PacketConn
+}
+
 func (b *bmc) serve(ctx context.Context) {
-	buf := make([]byte, 4096)
-	for {
-		n, from, err := b.conn.ReadFromUDP(buf)
-		if err != nil {
-			if ctx.Err() != nil || strings.Contains(err.Error(), "closed") {
+	b.mu.Lock()
+	b.ctx = ctx
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		b.endSOL(false)
+		b.mu.Unlock()
+	}()
+	in := make(chan inbound, 16)
+	var readers sync.WaitGroup
+	read := func(c net.PacketConn) {
+		defer readers.Done()
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := c.ReadFrom(buf)
+			if err != nil {
+				if ctx.Err() != nil || strings.Contains(err.Error(), "closed") {
+					return
+				}
+				continue
+			}
+			from, ok := addr.(*net.UDPAddr)
+			if !ok {
+				continue
+			}
+			select {
+			case in <- inbound{append([]byte(nil), buf[:n]...), from, c}:
+			case <-ctx.Done():
 				return
 			}
-			continue
 		}
-		pkt := append([]byte(nil), buf[:n]...)
+	}
+	readers.Add(1)
+	go read(b.conn)
+	if b.l2 != nil {
+		readers.Add(1)
+		go read(b.l2)
+	}
+	done := make(chan struct{})
+	go func() { readers.Wait(); close(done) }()
+	for {
+		var p inbound
+		select {
+		case <-ctx.Done():
+			return
+		case <-done:
+			return
+		case p = <-in:
+		}
 		up, latency, errPct := b.a.e.BMCBehaviour(b.d)
-		if !up {
-			// a BMC that is down answers nothing, and a reboot loses its sessions
+		if !up || !b.a.e.ProtocolEnabled(b.d, "IPMI") {
+			// a BMC that is down answers nothing, and a reboot loses its sessions; a BMC whose
+			// IPMI over LAN a stack turned off (D88) answers nothing on 623 either, and its
+			// sessions end with it
+			b.mu.Lock()
 			b.sessions = map[uint32]*session{}
+			b.endSOL(false)
+			b.mu.Unlock()
 			continue
 		}
-		b.checkReboot()
 		if latency > 0 {
 			select {
 			case <-ctx.Done():
@@ -234,9 +300,13 @@ func (b *bmc) serve(ctx context.Context) {
 			case <-time.After(latency):
 			}
 		}
-		if out := b.handle(pkt, from, errPct); out != nil {
-			_, _ = b.conn.WriteToUDP(out, from)
+		b.mu.Lock()
+		b.checkReboot()
+		b.cur = p.via
+		if out := b.handle(p.pkt, p.from, errPct); out != nil {
+			_, _ = p.via.WriteTo(out, p.from)
 		}
+		b.mu.Unlock()
 	}
 }
 
@@ -312,11 +382,14 @@ func (b *bmc) rmcpPlus(body []byte, from *net.UDPAddr, errPct int) []byte {
 		return b.rakp1(h, from)
 	case payloadRAKP3:
 		return b.rakp3(h, from)
-	case payloadIPMI:
+	case payloadIPMI, payloadSOL:
 	default:
-		return nil // SOL and other payloads are not offered
+		return nil // OEM and other payloads are not offered
 	}
 	if h.sessionID == 0 {
+		if h.kind() == payloadSOL {
+			return nil
+		}
 		if h.encrypted() || h.authentic() {
 			return nil
 		}
@@ -348,6 +421,20 @@ func (b *bmc) rmcpPlus(body []byte, from *net.UDPAddr, errPct int) []byte {
 		if payload, err = s.keys.decrypt(payload); err != nil {
 			return nil
 		}
+	}
+	if h.kind() == payloadSOL {
+		s.last = time.Now()
+		ack := b.solIn(s, payload)
+		if ack == nil {
+			return nil
+		}
+		s.outSeq++
+		if s.outSeq == 0 {
+			s.outSeq = 1
+		}
+		out := v2Packet(payloadSOL, s.consoleID, s.outSeq, ack, s.keys)
+		s.remember(h.seq, out)
+		return out
 	}
 	req, err := parseRequest(payload)
 	if err != nil {

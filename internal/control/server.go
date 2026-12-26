@@ -441,7 +441,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		v, obs := src.Day0()
 		d := src.Design()
-		writeJSON(w, map[string]any{"factory": len(d.Switches) > 0, "plan": d.Plan, "switches": v, "observed": obs})
+		writeJSON(w, map[string]any{"factory": src.Factory() && len(d.Switches) > 0, "plan": d.Plan, "switches": v, "observed": obs})
 	case p == "/switch/factory-reset" && r.Method == http.MethodPost:
 		// a factory switch back to its NOS's factory state, its ZTP armed again (18)
 		src, ok := s.T.Net.L2.(factoryResetter)
@@ -697,6 +697,7 @@ func currentAccount(d *model.Device) (user, pass string) {
 type day0Source interface {
 	Day0() ([]day0.Verdict, map[string]day0.Observed)
 	Design() day0.Design
+	Factory() bool
 }
 
 // factoryResetter is a substrate that can return a factory switch to its factory state (18).

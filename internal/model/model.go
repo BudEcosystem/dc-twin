@@ -140,6 +140,10 @@ type Device struct {
 	BaseClass      string
 	Fidelity       string
 	OS             string
+	// VMMemoryMB and VMCPUs size a vm host's guest when a fidelity override names them (D85); 0
+	// leaves it to spec.adapters.vm and then the profile's fidelity.vm.cost.
+	VMMemoryMB int
+	VMCPUs     int
 	// HBN: a DPU at model fidelity whose host is at vm, whose data plane the TAP substrate
 	// emulates (spec.adapters.network.hbn, D71): its host's traffic crosses it.
 	HBN        bool
@@ -193,7 +197,9 @@ type Component struct {
 	MemoryMiB float64
 	// SerialShare is how many consecutive components of the group share one serial.
 	SerialShare int
-	Sub         *Device
+	// PCI is the profile's PCI identity for an accelerator, when it gives one (D92).
+	PCI *schema.PCIIdentity
+	Sub *Device
 	// Drive is a drive's facts (kind drive); Controller a storage controller's (kind
 	// storage-controller). Nil for every other kind.
 	Drive      *DriveInfo
@@ -314,7 +320,10 @@ type Network struct {
 	DHCP   string
 	Fabric string
 	Server string
-	Ports  []*Port
+	// Purpose is bmc or switch-management when two management networks split a rack's
+	// management ports (D94); empty when one takes them all.
+	Purpose string
+	Ports   []*Port
 	// Overlay is the network whose ports carry this one (Encap vlan or vxlan, OverlayID the VLAN id
 	// or VNI); its Ports are that network's. Empty for a network with ports of its own role.
 	Overlay   string
@@ -404,10 +413,15 @@ type DeviceState struct {
 	BiosPending map[string]any
 	SecureBoot  bool
 	Lockdown    bool
+	// Protocols are the BMC's network protocols a stack turned on or off (a ManagerNetworkProtocol
+	// PATCH: IPMI, SSH, HTTP), by name; a protocol absent is as the profile has it (D88)
+	Protocols   map[string]bool
 	Accounts    []Account
 	Sessions    map[string]Session
 	Firmware    map[string]*FirmwareState
 	Log         []LogEntry
+	LogSeq      int // the last log entry id given; ids never repeat, across a clear too
+	LogKept     int // the id the BMC's NVRAM record reserves up to, which LogSeq may reach before it is saved again
 	Tasks       []Task
 	Subscribers []Subscription
 	// Patches is the PATCH store of a protocol projection, kept in the model so it is owned
@@ -527,6 +541,17 @@ func (d *Device) Attr(key string) []string {
 
 // HasBMC reports whether the device has a management controller.
 func (d *Device) HasBMC() bool { return d.Profile != nil && d.Profile.Spec.BMC != nil }
+
+// OnStandby reports whether the device stays powered while its host is off: a DPU in a host whose
+// profile keeps its DPUs on the host's standby power (behaviours.power.dpuStandby, D103). It still
+// loses power with the host's input power.
+func (d *Device) OnStandby() bool {
+	if d.Parent == nil || d.BaseClass != "dpu" || d.Parent.Profile == nil {
+		return false
+	}
+	v, _ := d.Parent.Profile.Spec.Behaviours["power"]["dpuStandby"].(bool)
+	return v
+}
 
 // IsHost reports whether the device is a host a lifecycle manager ingests.
 func (d *Device) IsHost() bool {

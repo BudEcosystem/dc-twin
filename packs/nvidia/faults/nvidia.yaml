@@ -31,7 +31,7 @@ spec:
         - kernelLog: { line: "NVRM: Xid (PCI:{pcidev}): 48, pid='<unknown>', name=<unknown>, An uncorrectable double bit error (DBE) has been detected on GPU in the framebuffer at partition 0, subpartition 0.", appliesAt: [vm] }
         - shim: { driver: nvidia/mokka, xid: 48, appliesAt: [vm] }
         - redfish.logEntry: { severity: Critical, message: "{component}: uncorrectable ECC error (Xid 48).", messageId: "ResourceEvent.1.0.ResourceErrorsDetected" }
-      clears: { on: [device.reset], manual: true }
+      clears: { on: [device.reset, component.reset], manual: true }
       isNot: []
     - name: xid-94
       title: "Contained ECC error (Xid 94)"
@@ -40,7 +40,7 @@ spec:
         - set: { health: Warning }
         - counter: { "ecc.contained": "+1" }
         - redfish.logEntry: { severity: Warning, message: "{component}: contained ECC error (Xid 94).", messageId: "ResourceEvent.1.0.ResourceErrorsDetected" }
-      clears: { on: [device.reset], manual: true }
+      clears: { on: [device.reset, component.reset], manual: true }
       isNot: []
 ---
 apiVersion: dc-twin/v1alpha1
@@ -66,7 +66,7 @@ spec:
         - set: { health: Warning }
         - ports: { owner: self, kind: scale-up, state: down, index: "{lane}" }
         - counter: { "nvlink.errors": "+1" }
-      clears: { on: [device.reset], manual: true }
+      clears: { on: [device.reset, component.reset], manual: true }
       isNot: []
 ---
 apiVersion: dc-twin/v1alpha1

@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"github.com/BudEcosystem/dc-twin/internal/mokka"
 	"net/http"
 	"sort"
 	"strings"
@@ -75,6 +76,14 @@ type bmc struct {
 	// capStorage and capChassis are the captured tree's drive resources in bay order (capDrives)
 	capOnce                sync.Once
 	capStorage, capChassis []string
+	// gpus are the host's NVIDIA GPUs a captured tree does not list, gpuIDs their identity as the
+	// guest's NVML has it (accel.go)
+	gpuOnce sync.Once
+	// logMax is the highest captured entry id of the dialect's eventLog (capturedLogMax)
+	logMaxOnce sync.Once
+	logMax     int
+	gpus       []*model.Component
+	gpuIDs     map[string]mokka.GPU
 }
 
 // New returns an unstarted adapter.
@@ -164,11 +173,17 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 		if err != nil {
 			return err
 		}
-		cert, err := rt.Net.Certificate(b.hostname, []string{b.hostname}, nil)
-		if err != nil {
+		// the certificate names the address the client dialed (its lease) and its site address (D100)
+		dev := d
+		certs := rt.Net.ServerCerts(b.hostname, []string{b.hostname}, func() []string {
+			var ip string
+			rt.Engine.Read(func(*model.Model) { ip = dev.Endpoint.SiteIP })
+			return []string{ip}
+		})
+		if _, err := certs.For(nil); err != nil {
 			return err
 		}
-		tl := tls.NewListener(l, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+		tl := tls.NewListener(l, &tls.Config{GetCertificate: certs.GetCertificate, MinVersion: tls.VersionTLS12})
 		srv := &http.Server{Handler: b, ReadHeaderTimeout: 30 * time.Second, ErrorLog: nil}
 		go srv.Serve(tl)
 		b.addr = l.Addr().String()
@@ -260,11 +275,17 @@ func (a *Adapter) seed(b *bmc) {
 						}
 					}
 				}
-				if len(spec.Firmware) == 0 {
-					if v, ok := sys["BiosVersion"].(string); ok && v != "" && d.State.Firmware["bios"] != nil {
+				// bios and bmc the dialect's map leaves unbound follow the system's BiosVersion and
+				// the manager's FirmwareVersion
+				bound := map[string]bool{}
+				for _, c := range spec.Firmware {
+					bound[c] = true
+				}
+				if !spec.FirmwareFromProfile {
+					if v, ok := sys["BiosVersion"].(string); ok && v != "" && d.State.Firmware["bios"] != nil && !bound["bios"] {
 						d.State.Firmware["bios"].Version, d.State.Firmware["bios"].Baseline = v, v
 					}
-					if mgr, ok := b.tree.get(spec.Manager); ok {
+					if mgr, ok := b.tree.get(spec.Manager); ok && !bound["bmc"] {
 						if v, ok := mgr["FirmwareVersion"].(string); ok && v != "" && d.State.Firmware["bmc"] != nil {
 							d.State.Firmware["bmc"].Version, d.State.Firmware["bmc"].Baseline = v, v
 						}

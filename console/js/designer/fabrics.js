@@ -105,7 +105,7 @@ window.TC = window.TC || {};
     const nets = Object.entries(Q.networks(c.tree)).filter(([, n]) => n.fabric === f.name).map(([n]) => n);
     const setP = (k, v) => c.push(v === undefined ? { op: 'remove', path: [...path, 'params', k] } : { op: 'set', path: [...path, 'params', k], value: v });
     const undeclared = Object.entries(f.params || {}).filter(([k]) => !(t && t.params && k in t.params));
-    const templates = [...Object.keys(cat.templateAliases || {}), ...(cat.templates || []).filter((x) => ['clos', 'rail', 'oob'].includes(x.generator)).map((x) => x.name)];
+    const templates = [...Object.keys(cat.templateAliases || {}), ...(cat.templates || []).filter((x) => ['clos', 'clos3', 'rail', 'oob'].includes(x.generator)).map((x) => x.name)];
     return h('div', null,
       Z.head(f.name, `${f.template}${f.technology ? ' · ' + f.technology : ''}${im ? ` · ${im.switches[1]} switches, ${im.cables[1]} cables` : ''}`),
       F.section('Fabric', [
@@ -156,7 +156,7 @@ window.TC = window.TC || {};
     return h('div', null, Z.head('New fabric', 'a generated network fabric'),
       F.section('Fabric', [
         F.row('name', input('name', '', 'e.g. storage')),
-        F.row('template', pick('template', 'rail-optimised', [['clos-2tier'], ['rail-optimised'], ['oob-flat']])),
+        F.row('template', pick('template', 'rail-optimised', [['clos-2tier'], ['clos-3tier'], ['rail-optimised'], ['oob-flat']])),
         F.row('technology', pick('technology', 'ethernet', TECH)),
         F.row('select', input('select', '', 'racks, e.g. {b02,b03} or a0*')),
         F.row('network', input('network', '', 'a network on it, e.g. backend-storage (optional)')),

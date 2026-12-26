@@ -325,7 +325,9 @@ each BMC's MAC, serial, factory credentials and rack, as a site hands a lifecycl
 expected-machines list. Nothing else of the twin's state is handed over. **Why:** a stack cannot
 log in to a BMC whose credentials it was never given, and inventing them in the stack would be
 reading the twin. **Reversed if:** never. *Amended by D46:* a switch tray's entry also carries its
-NVOS management MACs (`nvosMACs`).
+NVOS management MACs (`nvosMACs`). *Amended (2026-12-11):* the file is written whenever the model
+has a device with a BMC, whether or not the estate lists a stack: software installed by other
+tooling (GPU Foundry's `foundryctl site install`, its estate `stacks: []`) needs the same list.
 
 ### D39 — A reference stack for protocol-level end-to-end runs
 `cmd/refstack` is the twin's own stand-in for software under test: relayed DHCP, Redfish through
@@ -1418,3 +1420,602 @@ twin at a URL; day 0 was otherwise only on a Linux host with the e2e script. **A
 loopback substrate is the chart's default, no longer its only one). **Reversed if:** a cluster
 network can put a pod on a switch's management segment (Multus or a CNI the twin drives), so the
 day-0 servers run as their own pods; or the engine is replaced by the node's containerd.
+
+### D83 — clos-3tier is clos-2tier with a core tier, whose switches share an AS of their own
+*Built (2026-12-11).* `generic/clos-3tier` (generator `clos3`, `layout.tiers: [core, spine,
+leaf]`) builds clos-2tier's leaves and spines and `cores` core switches (`core-<n>`, default 2,
+profile `core`) in the placement rack, every spine cabled to every core: spine *s*'s uplink to
+core *k* is its last port counted down (`eth128` to `core-1`), core *k*'s port is `eth<s>`. One
+pod: there are no pods of spines. On a real NOS the cores have loopbacks like every switch and
+share AS 65001, the spines keeping 65000 and each leaf its own from 65101, so every tier boundary
+is eBGP and a leaf's routes cross the core with each tier's AS once on the path (RFC 7938's
+super-spine tier); eBGP's loop check keeps a core from another core's loopback as it does a spine
+from another spine's, which the oracle already allows for. The day-0 design names a core's role
+`super-spine` (the role 18 defines), and NetBox and NVCM take it as they take that role. `clos-2tier`
+is unchanged; the alias `clos-3tier` no longer names it. **Why:** NVIDIA's AI Cloud Validation
+(NET01-01, `BackendSwitchFabricCheck`) asks for each node's leaf, spine and core switch, and a
+2-tier fabric has no core to name. **Reversed if:** a site needs pods of spines under the core
+(then spines are per pod, sharing an AS per pod).
+
+### D84 — A site without NVLink switch trays can declare an NMX-C endpoint of its own
+*Built (2026-12-11).* `spec.adapters.nmxc.service` (an IPv4 address, or `auto` for the service
+network's twenty-first; RMS takes the twentieth) declares an NMX-C on no tray: the same
+`nmx_c.NMX_Controller` over TLS at `:9370`, routed by the site gateway at that address and at
+`nmx-c` and `nmx-c.<site>`, with a certificate from the estate CA naming them. It answers for no
+NVLink domain: Hello, no compute nodes, GPUs, switch nodes, switches, connections or partitions,
+the control plane `UNCONFIGURED` and the controller `HEALTHY`, Subscribe with heartbeats. Its
+requests are logged at the site, as RMS's are, and it is in `nmxc-endpoints.json` with
+`service: true`. An estate with NVLink switch trays was refused one, since their NMX-C is on the
+trays (D46); D104 allows it. **Why:** GPU Foundry's `dsx` site type requires an NMX-C endpoint and its Secret on
+every site, and an HGX site has no switch tray to serve one; an address on the service network is
+how a site names a management service that is no device's (RMS), and declaring it in the
+estate keeps it stable without a stack's outputs, which an estate with `stacks: []` has none of.
+**Reversed if:** NMX-C is modelled as a device (an appliance profile) with its own BMC and
+management port, or Foundry stops requiring the endpoint on sites without NVLink.
+
+### D85 — A fidelity override sizes the vm guests it selects
+*Built (2026-12-11).* A `spec.fidelity.overrides[]` entry at `level: vm` may name `memoryMB` (at
+least 256) and `cpus`. They size the guests it selects, over `spec.adapters.vm`'s size and over
+the profile's `fidelity.vm.cost`. vCPUs and memory are resolved apart: each is the last matching
+override's that names it, so a later override that changes only `os` keeps the size, and a
+device the overrides leave off `vm` has none. A device's children inherit the size with the
+level. The fidelity report says when a guest is sized by its override. An override at another
+level that names a size is refused. **Why:** `spec.adapters.vm` sizes every guest alike, yet one
+estate needs different sizes. NICo's imager holds the image it writes in RAM, so the servers it
+installs need several GB, while storage nodes and `os: twin` hosts run in one or two. Raising the
+global size for the servers raised them all. In the NCP validation site that was ≈ 50 GB of a
+100 GB budget. The override already selects exactly those devices. **Reversed if:** sizes move
+to the profile per estate (a profile variant), or the vm adapter sizes guests from what they
+run.
+
+### D86 — The design is written for twin-configured switches too
+*Built (2026-12-11).* `stack-inputs/day0/` (D77) is written at `up` for every estate whose
+switches the TAP substrate runs, not only for one with a `bringUp: factory` fabric. For switches
+the twin configures, `plan.json` (`plan: given`) is the plan it applied, so a tool reads the
+configuration in place as the design. The day-0 observer, ZTP, ONIE and the factory faults stay
+factory-only, and `GET /v1/fabric/day0` (with `dctwin fabric status`) still reports `factory:
+false` for such an estate (`TestDay0FilesForTwinConfiguredFabric`). A peer that is not in the
+design, an emulated BlueField under HBN, is named by its physical port (`p0`, `p1`) as in
+`cabling.csv`, not by HBN's interface (`p0_if`), so every peer in `plan.json` is a cable end in
+`cabling.csv` (`TestDay0DesignNamesBlueFieldPeersByPhysicalPort`). `plan.json` carries each switch's
+management (`eth0`) MAC beside its serial, as `expected-switches.json` does, since a site
+reserves a switch's address by that MAC. **Why:** a site's fabric
+software reads its design (cabling, expected switches, the address plan) whoever brought the
+switches up. GPU Foundry's fabric import on the NCP validation site, whose switches the twin
+configures, stopped at "no design" because only `switches.json` and `expected-machines.json`
+were there. The design is the one the twin already builds for factory switches. **Reversed
+if:** a twin-configured fabric is handed a design of its own form, or the design moves to an
+estate-level output apart from the substrate.
+
+### D87 — A BlueField serves its host's instance metadata from NICo's own agent, in each tenant VRF
+*Built (2026-12-11): the agent's flag and configuration, and the address and translation in each
+VPC's VRF; `TestHBNAgentServesMetadata`, and `TestMetadataInTenantVRFs` in namespaces of its own.
+Not yet run with NICo's agent and a tenant's cloud-init on the substrate.*
+NICo's `forge-dpu-agent` in an emulated BlueField (D71) runs with `--enable-metadata-service`, as
+the DPU OS's unit runs it (`bluefield/misc/forge-dpu-agent.service`), and its `agent.toml` names
+`[metadata-service] address = "0.0.0.0:7777"`, NICo's default. So the instance metadata, the
+user-data and phone-home a tenant's cloud-init reads are NICo's own FMDS router
+(`crates/fmds/src/rest_server.rs`), fed by the network configuration the agent fetches from
+nico-api; the twin serves none of it. While the agent runs, the substrate keeps, in the
+BlueField's namespace, every five seconds: `169.254.169.254/32` on each VRF device but `mgmt`, so
+the address is local in every VPC's VRF and answers ARP on its SVIs and on `pf0hpf_if`, and in no
+other table; an nftables table `ip dctwin_metadata` that translates TCP to `169.254.169.254:80` to
+`:7777`; and `net.ipv4.tcp_l3mdev_accept=1`, so the agent's listener, bound to no VRF, takes a
+connection in the VRF it came in by and answers in it. An address ifreload removes when the agent
+re-renders the DPU is put back on the next pass; `StopHBNAgent` removes both. **Why:** on a
+NICo site the DPU, not the host or the site, answers `169.254.169.254` in the tenant's VPC
+(BOOT02-01, `BmCloudInitCheck`, `VmCloudInitCheck`), and serving it from NICo's own agent keeps
+the data NICo's: what the instance was allocated with, not a copy the twin would have to keep in
+step. GPU Foundry's stand-in (`hack/lab/m14-dpu-standin.sh`) proved the path by hand: the flag,
+the address on `pf0hpf_if` and the SVIs, and `:80` redirected to `:7777`. The address is on the
+VRF device rather than on each port, so one address per VPC covers FNN's routed port and ETV's
+SVIs alike. On HBN a DPF site runs NICo's FMDS as its own pod behind `169.254.169.253/30` on the
+host's SVI (the agent renders that address there when it is containerized); the twin runs no DPF,
+so the agent's embedded service (the same router) stands in for the pod. **Reversed if:** the
+twin runs NICo's `nico-fmds` beside the agent as DPF does (then its address is the pod's, on
+`pf0dpu1_if`, and the translation goes), or NICo's agent stops serving metadata itself.
+
+### D88 — A BMC's IPMI over LAN is turned off and on through Redfish, and stays as set
+*Built (2026-12-11).* `ManagerNetworkProtocol` takes a PATCH of `IPMI`, `SSH` and `HTTP`'s
+`ProtocolEnabled` (canonical `bmc.protocol`), as libredfish's `enable_ipmi_over_lan` sends it on
+every vendor but Dell; on an iDRAC the Manager attribute `IPMILan.1.Enable` does the same. The
+state is the device's owned state (`DeviceState.Protocols`, D19), kept across BMC resets and
+adapter restarts as lockdown is, and shown on the generated tree's and every captured tree's
+`NetworkProtocol` and in the device view (`protocols`). While IPMI is off the `ipmi` adapter
+answers nothing on the BMC's IPMI port (not even RMCP's presence ping) and its sessions end; on
+again, it answers. IPMI is turned on only on a BMC whose profile serves it, plain HTTP is never
+turned on, and HTTPS is not turned off (it is the service the request reached): each is a 400
+`PropertyValueNotInList`. SSH is recorded and shown only, since the twin's BMCs run no SSH.
+**Why:** CNP10-01 asks that a BMC serve Redfish over TLS only with IPMI disabled, and NICo's
+lockdown is how a site turns IPMI off; the profile's `ipmi: true` was the only switch, so no stack
+could turn it off. **Reversed if:** a captured BMC answers these PATCHes otherwise (a settings job,
+a refusal), or the suite probes the port with something that needs an ICMP port unreachable
+rather than silence (then the adapter closes the socket while IPMI is off).
+### D89 — A Cumulus switch takes an image upgrade over NVUE and keeps its identity
+*Built (2026-12-11).* A Cumulus switch's NVUE serves the system image actions of Cumulus's
+optimized image upgrade: `POST system/image {"@fetch": {"state": "start", "parameters":
+{"remote-url": <url>}}}` (the switch's curl downloads it into `/var/images`, in VRF `mgmt` when it
+has one), `POST system/image/files/<file> {"@install": …, "parameters": {"force": …}}` (into the
+partition the switch is not running), `POST system/image {"@boot-next": …, "parameters":
+{"partition": "other" | "partition1" | "partition2", "rollback": …}}`, and `GET system/image`
+(`current`, `next`, `partition1`, `partition2` with `build-id`, `description`, `disk`, `release`)
+and `system/image/files`. Each action answers with its id; `GET action/<id>` is its state
+(`running`, `action_success`, `action_error`), as NVUE's actions are polled. The switch's `nv`
+runs the same three actions (`nv action fetch system image <url>`, `… install system image files
+<file> [force]`, `… boot-next system image other [rollback]`) and `nv show system image`. The next
+reboot (`@reboot`, or the switch's `reboot`) boots the chosen partition: its release becomes the
+switch's build (what NVUE reports, its grammar, `/etc/os-release` through
+`/var/lib/dctwin/image/status.json`), while its configuration, serial, MACs and hostname are kept.
+An image's release is read from its file name (`cumulus-linux-<x.y.z>-…`), not its metadata. An
+ONIE install (D75) starts the partitions again. **Why:** CNP08-05 asks that a switch's
+identifiers survive a firmware update, and Cumulus's documented upgrade keeps "the current switch
+configuration"; NVUE's documentation gives the CLI forms and the action pattern but not these
+actions' REST parameter names, so those are the twin's (`remote-url`, `force`, `partition`), as is
+the files listing's shape. **Reversed if:** a captured NVUE answers these actions with other
+parameter names or shapes, or the suite drives the update another way (ONIE, `cl-image-upgrade`).
+
+### D90 — UFM keeps an event history and its subnet manager's log, filled by the twin's fabric
+*Built (2026-12-11).* Each served UFM answers `GET app/logs/history_events?page_number=&rpp=`
+(newest first, `{"content": [...], "page_number", "rpp", "total_pages", "total_records"}`, each
+entry with UFM's fields: `id`, `name`, `event_type`, `severity`, `timestamp`, `counter`,
+`category`, `object_name`, `object_path`, `write_to_syslog`, `description`, `type`) and
+`GET app/logs/<Event|SM|UFM>?length=<1..10000>` (`{"content": "<the last lines>"}`: event.log,
+OpenSM's opensm.log, ufm.log), logged as `log.read`. They are filled from the twin's own
+fabric: the SM coming up with the UFM (MASTER, `SUBNET UP`), every change of a port's link as the
+engine has it (a pulled cable, a powered-off host, a port fault: "Link is Down"/"Link is Up" per
+port, and the SM's `GID out of service`/`GID in service` notice for a host port or link state
+change trap 128 for a switch port, then `SUBNET UP`), and every partition key change made
+through the UFM (added, membership changed, QoS, removed; the SM rereading partitions.conf). A
+watcher follows the engine's events and looks at the fabric at most every 200 ms after one. The
+history (2000 events) and each log (5000 lines) persist in the UFM's state file, as its database
+and log files outlive a restart. **Why:** OBS13-01 and OBS12-01 read UFM's event history and
+SM log, and NICo's provider scripts read them where a UFM serves them; the twin's UFM served
+neither. Filling them from the engine keeps them true to what the fabric did rather than
+canned. **Reversed if:** a UFM capture shows other event numbers, names or page fields (the
+twin's are modelled on UFM's event list and OpenSM's messages, not checked against one), or a
+stack's own SM in ibsim (D47) should own the SM log.
+
+### D91 — The fabric's internet egress is an attach the twin NATs through a user-space NAT
+*Built (2026-12-11).* An attach with `egress: true` (`spec.adapters.network.attach[]`, a `netns`,
+with `routes` for the fabric's prefixes) is the border's way to the internet. The twin cables the
+namespace to the border switch's port as any attach (making the namespace when there is none,
+and removing it when it stops if it made it), then gives it the internet with slirp4netns, the
+user-space NAT rootless Podman uses, started from the twin's own network namespace (or
+`egressFrom`, a namespace path): a TAP `egress0` on `100.127.255.0/24` (RFC 6598) with the
+default route. The namespace forwards, and nftables in it masquerades what leaves through
+`egress0`. The border switch routes `0.0.0.0/0` to the attach (unless `serves` names other
+prefixes) and, on a switch the twin configures, its BGP carries the route across the fabric; on
+a factory switch the site's own configuration routes it, and a tenant VPC reaches it as the
+site's NICo leaks the default route into the VPC, as a real border's is. Nothing is added to the
+host's routes, firewall or sysctls. **Why:** BMAAS06-01 (Ethernet) pings 8.8.8.8 from a tenant
+machine, and a site has a border; kernel NAT out of the twin needs a veth into the host's
+namespace and the host's firewall, which a shared host forbids, while slirp4netns opens ordinary
+sockets where it runs. TCP and UDP need no privilege; ICMP needs slirp4netns to open ICMP sockets
+there, so CAP_NET_RAW (the tap substrate runs as root, D82) or a `net.ipv4.ping_group_range`
+admitting it: on pnap (`1 0`) a rootless slirp4netns carries TCP but not ping, measured.
+**Reversed if:** the twin runs where it may own a real uplink (a host of its own, a pod with its
+own interface), when kernel NAT on that uplink is simpler and faster; or the suite needs inbound
+reachability from the internet (slirp4netns forwards only what is set up explicitly).
+
+### D92 — A `vm` host's GPUs are PCI functions with the product's identity, from a patched QEMU device
+*Built (2026-12-11).* Each NVIDIA accelerator of a `vm` host is one PCI function in its guest:
+`dctwin-gpu`, a PCI Express endpoint added to the twin's QEMU by
+`scripts/qemu/0002-hw-misc-dctwin-gpu.patch` (built by `scripts/qemu/build.sh` with the NVMe
+patch), whose vendor, device, subsystem and class codes, revision, BAR sizes and Device Serial
+Number are properties. It carries the product's IDs (NVIDIA `0x10de`; an H100 SXM5 80GB
+`0x2330`, subsystem `10de:16c1`; from the component's `pci:` block, else the twin's table by NVML
+name), a GPU's BAR shape (16 MiB of registers; a 64-bit prefetchable aperture at the memory
+rounded up to a power of two, 128 GiB for an H100; 32 MiB more), an MSI capability and a DSN
+derived by identity/v1, and nothing behind its BARs: no RAM backs them, reads return zero, no
+interrupt is raised. Each sits on a root port of its own `pxb-pcie` expander bridge whose bus
+number puts it at the address every other surface gives the GPU (`mokka.BusID`: `18:00.0`,
+`28:00.0`, … `88:00.0`, which the dcgm-exporter impersonation, the fault catalogue's kernel lines
+and Mokka's profiles already use), the bridge on the NUMA node of its socket when the guest has
+a node per socket (the profile's CPU count, given at least that many vCPUs: GPUs 0–3 on node 0,
+4–7 on node 1 for an HGX). OVMF's 64-bit window is sized for the BARs through
+`opt/ovmf/X-PciMmio64Mb`. A QEMU without the device (the distribution's) presents no GPU, and the
+fidelity report says so. **Why:** NICo's scout counts devices with vendor `0x10de` bound to a
+driver named `nvidia` before it asks `nvidia-smi` anything, and AI Cloud Validation's PCI check
+runs `lspci -d 10de: -nn`; both read the guest's real PCI tree. QEMU's own devices fix their
+IDs (`edu` is `1234:11e8`, `pci-testdev` `1b36:0005`) and take no ID properties; only `vfio-pci`
+takes `x-pci-vendor-id`, and it needs a host device (or, as `vfio-user-pci` in QEMU 10.1+, a
+vfio-user server the twin would have to write). A 180-line device in the patch set the twin
+already builds is the lightest thing that carries the identity, and expander bridges place a
+function at a chosen bus number with no firmware change. **Reversed if:** upstream QEMU gains a
+generic device with ID properties, or a host's GPUs are passed through (`vfio-pci`, phase 9).
+
+### D93 — A tenant image's GPU layer is Mokka, its profile rendered in the guest from fw_cfg
+*Built (2026-12-11).* The twin hands a `vm` host's guest its GPUs through QEMU's fw_cfg at each
+power-on: `opt/dctwin/gpu/host` (`dctwin-gpu-host/v1`: the host as `internal/mokka.HostOf` reads
+it — names, identity/v1 UUIDs and serials, bus ids, memory, VBIOS, NVLink fabric — the PCI
+functions of D92, the NUMA node count, and whether a host Fabric Manager runs) and
+`opt/dctwin/gpu/overrides` (Mokka's override document for the GPUs as the model holds them, so a
+GPU a fault has taken off the bus boots lost). A tenant image carries the twin's GPU layer
+(`scripts/gpu-overlay`: `stage.sh` assembles the bundle, `install.sh` installs it on the image's
+own system): NVIDIA's Mokka 0.5.0 (its node agent, mock `libnvidia-ml` and `libcuda`, and
+NVIDIA's own `nvidia-smi`, from its released image at its pinned digest) with Mokka's profiles at
+the pinned commit; `dctwin-gpu.service`, which on a twin guest renders the profile over Mokka's
+profile of the product (`dctwin-gpu render`, `internal/mokka.Render`, as `dctwin-mokka render`
+does for container hosts), starts the node agent and copies the overrides into its tree;
+`/usr/bin/nvidia-smi`; `/usr/bin/dcgmi`, a stand-in (`discovery -l`, `diag -r N` passing healthy
+GPUs and failing those Mokka holds failed; **impersonated**, D24); the Fabric Manager's log of a
+healthy start, for an HGX (**impersonated**); and `nvidia.ko`, a stand-in driver built for the
+image's kernel that binds the functions under the name `nvidia` and drives nothing, nouveau
+blacklisted. So `nvidia-smi` in every form scout and AI Cloud Validation run (the table, `-L`,
+`-q`, `--query-gpu`, `nvlink -s`/`-e`, `topo -m`) answers with the model's GPUs at the addresses
+`lspci` lists. **Why:** fw_cfg is read by the guest with no network and no credentials, before
+any service runs, and the twin sets it per power-on from committed state; the BMC's Redfish GPU
+inventory is the dialect's capture with the model's identity overlaid only where the dialect
+binds it, and a tenant has no BMC credentials. Rendering in the guest keeps Mokka's base profiles
+in the image, with Mokka, rather than in the twin. Mokka's NVML is what scout, DCGM, Fleet
+Intelligence and the container toolkit load, so one mock serves every NVML consumer, where an
+`nvidia-smi` of the twin's own would serve only that binary. The identity is the same
+derivation the dcgm-exporter impersonation, container hosts' Mokka (D49) and Fleet Intelligence's
+run use, so serials and UUIDs agree across surfaces; Redfish's GPU Processors should serve it too.
+**Not done:** a fault committed while the host runs reaches the guest at its next power-on, not
+live (container hosts have `dctwin-mokka sync`; a `vm` guest has no channel for it yet); the
+container toolkit (`docker run --gpus all … nvidia-smi`), the CUDA toolkit (`nvcc`) and
+InfiniBand (`ibstat`) are not part of the layer; Secure Boot refuses the unsigned stand-in driver.
+**Verified** (`TestGPUGuestUnderKVM`, KVM on the lab host, QEMU 11.1.2 with both patches, Ubuntu
+24.04 cloud image, 2026-12-11, PASS in 176 s): the adapter's own machine for the HGX
+`b01/server-01` lists eight `3D controller [0302]: NVIDIA Corporation GH100 [H100 SXM5 80GB]
+[10de:2330]` at `18:00.0` … `88:00.0`, NUMA nodes 0,0,0,0,1,1,1,1, 128G BAR 1, Gen5 x16, a DSN,
+`Kernel driver in use: nvidia`, eight devices with vendor `0x10de` and driver `nvidia`; `nvidia-smi
+-L` lists the model's eight UUIDs; scout's fourteen-column query returns eight rows with the
+model's serials and bus ids (its `platform.*` columns `[N/A]`, as an HGX's are); BMAAS08-01's
+count is 8, the driver 580.65.06; `nvlink -s` has no inactive link; `topo -m` shows NV18;
+`dcgmi discovery -l` finds 8 and `diag -r 2` passes; the Fabric Manager log is written.
+**Reversed if:** a guest channel for runtime state exists (the in-host agent, Q16), or NVIDIA
+publishes a mock that needs no profile.
+
+### D94 — A rack's BMCs can be on a management network of their own, apart from the switches'
+
+**Context.** A site's DHCP for switches (ZTP, Kea) and NICo's for BMCs are two servers. NICo's
+DHCP leases every MAC relayed to it on an underlay segment (its `machine_interface.rs` at
+02b92f18); expected machines gate machine creation, not leases. With one management VLAN per rack
+relayed to both, NICo leased the leaves' `eth0`, and they never reached the site's ZTP. NICo's own
+documentation puts BMCs on an OOB network relayed only to its DHCP.
+
+**Decision.** A `management` network may name a `purpose`: `switch-management` or `bmc`. Two such
+networks on one rack split its management ports by device. A switch's management port goes to
+`switch-management`; every other device's goes to `bmc`: server BMCs, BlueField BMCs and OOB ports,
+PDUs and storage systems. Each is its own segment and its own VLAN on the rack's management
+switch, relayed to its own `server`. A real switch numbers a `bmc` segment's VLAN 2000 + the
+segment's index, and every other segment's 1000 + it. So a rack's two management VLANs differ by
+id, and a rack's id is the same on every switch that carries it. The day 0 design
+(`stack-inputs/day0`, D77) names each VLAN's `purpose` in `plan.json` and the design, and each
+switch management network's purpose in `managementNetworks`; `cabling.csv` does not change. A
+network with no purpose keeps every management port, as before. It cannot share a rack with one
+that has a purpose, and two networks of one purpose cannot either.
+
+**Reversed if:** a site needs a third management class (PDUs apart from BMCs), or the split is by
+port rather than by device.
+
+
+### D95 — On a real NOS, a BlueField's Arm shares its BMC's switch port raw
+
+**Context.** NICo's DPU stand-in (D58) gives a BlueField's Arm a userspace NIC with its `oob0`
+MAC behind its BMC's switch port (D52). It plugged that NIC into the twin's relay of the port's
+segment. Where a real NOS serves the port (the tap substrate, D20), the twin runs no relay there:
+the switch relays. On the tap substrate a BMC's port is one TAP whose device is the switch port,
+read by gVisor's fdbased link and filtered in the kernel to the BMC's MAC. So the Arm had no way
+onto the port, and on a site whose BMC VLANs a real switch relays to an external NICo (D94), no
+BlueField could boot.
+
+**Decision.** A BlueField's BMC port on a real NOS is a shared port. Its NIC reads and writes its
+TAP itself, not through fdbased. It sorts each frame it reads by destination: the BMC's MAC goes
+to the BMC's stack, the sharing client's MAC to the client, and group addresses to both.
+`netsim.PortSharer.SharePort` gives the stand-in that share and adds its MAC to the TAP's kernel
+filter. The stand-in's NIC then sends its frames onto the port as they are. The switch relays its
+DHCP to the network's `server` and routes its TCP, as it does the BMC's. No twin relay or gateway
+is in the path, and the stand-in takes its router from the lease. Every other BMC port keeps
+fdbased. On a model switch the twin's relay still takes the Arm as a second client (D52).
+
+**Reversed if:** a profile cables the BlueField's `oob0` to a switch port of its own, or a real
+NOS's port carries a host and its BMC together.
+
+### D96 — A BMC keeps its accounts, lockdown and protocols across a twin restart
+
+**Context.** The twin rebuilds its model from the estate at every `dctwin up`. Every BMC came back
+with its factory accounts, as if each had been reset to defaults. NICo's site explorer rotates a
+BlueField BMC's factory root password to its site-wide one at first contact and stores it per
+BMC MAC. After a twin restart NICo's password no longer worked, and its explorer stopped trying
+so as not to lock the account out. A real BMC keeps its users in non-volatile storage through a
+power cycle.
+
+**Decision.** What a stack sets on a BMC that its NVRAM would keep is saved in the state
+directory (`bmc-nvram.json`) on every change: its accounts and passwords (created, deleted or
+updated), lockdown, and its network protocols (D88). When the twin starts on that state directory,
+after the adapters have seeded the factory and captured accounts, each saved record is put back
+on its device, with an `nvram` state event. A record is put back only on the device it came from,
+matched by path, serial and BMC MAC, so a changed seed or profile starts from the factory.
+Sessions and lockouts don't survive, as after a BMC reboot. A fresh state directory is a factory
+reset, and so is a BlueField BMC's `ResetToDefaults` (D51), which goes through the same account
+update and is saved like any other change.
+
+**Reversed if:** the twin keeps its whole model across restarts (then this is part of it).
+
+### D97 — Each management segment's gateway is on one real switch
+
+**Context.** A management network's segments are per rack (D23): a rack's segment holds every
+management port of that rack, whichever switch the port is cabled to. On the OOB fabric that is
+two switches. A factory leaf's, spine's or core's `eth0` is cabled to its rack's management
+switch, and that switch's own `eth0` to the OOB aggregation switch. On model switches the twin's
+relay spans both. On real switches (the tap substrate) each held the segment's gateway
+(`10.30.<rack>.1/24`) on a VLAN of its own, with no L2 between them. Kea's OFFER to that gateway
+was routed to the aggregation switch, which owns it but isn't on the leaf's VLAN. No leaf, spine
+or core in the NCP site's estate ever leased, so none ran ZTP.
+
+**Decision.** In the tap plan, a gateway two real switches would hold stays on one of them: the
+one nearest the ports, the rack's management switch. The switch that serves another's
+management port (upstream: the aggregation switch) gives the rack's segment up. Every management
+port it served on that network moves to one VLAN of its own, on a segment of the network's own
+(`dhcp.UplinkSegment`): the top `/24` of the CIDR, above every `/24` a rack can take, with VLAN
+id 1000 + that `/24`'s index (`10.30.255.1/24`, `Vlan1255`, in the NCP site). It relays to the
+same server. Where neither switch serves the other, the first by path keeps the segment and the
+others move. Model-switch segments don't change. `plan.json`'s `managementNetworks` gives one
+entry per segment, naming its `gatewaySwitch` and the factory `switches` that lease on it. NVCM
+numbers each switch's reserved address within the network it leases on.
+
+**Reversed if:** the OOB fabric carries a rack's segment at L2 from the rack switch to the
+aggregation switch, with the gateway on one side only.
+
+### D98 — BGP prefix limits on a unicast family
+
+**Decision:** NVUE's `prefix-limits` on a BGP neighbour's or peer group's `ipv4-unicast` and
+`ipv6-unicast` family is in the schema the twin emulates: `inbound maximum`, `warning-threshold`
+(percent), `warning-only` and `reestablish-wait` (seconds). It renders to FRR's
+`neighbor <peer> maximum-prefix <max> [<threshold>] [warning-only | restart <minutes>]`, the
+wait rounded up to whole minutes because FRR counts minutes. FRR enforces it: past the maximum
+the session closes. `l2vpn-evpn` has no prefix limit and refuses one. NICo's leaf prerequisite,
+an unnumbered session toward each BlueField limited to the DPU's loopbacks, needs it.
+
+**Reversed if:** a Cumulus Linux release the twin emulates names the keys differently.
+
+### D99 — A service port names its host and the prefixes behind it
+
+**Decision:** in `plan.json`, each `kind: service` interface gives `peerAddress`, the attached
+host's address on the segment (the attach's `address`), and `routes`, the prefixes behind that
+host (the attach's `serves`, or `0.0.0.0/0` for an egress attach). The site routes them to
+`peerAddress` and announces them into BGP, as the twin does on a switch it configures itself.
+An attach that serves nothing has no `routes`. The twin also routes an attach's `routes` in the
+attached namespace, so the dsx-site example routes NICo's admin network (`10.180.0.0/16`, the
+DPUs' loopbacks) to the spine.
+
+**Reversed if:** the site learns the prefixes behind a service host from the host itself, by BGP.
+
+### D100 — A BMC's certificate names the address it is dialed at
+
+**Decision:** a device endpoint's TLS certificate (a server's Redfish BMC, a BlueField's BMC)
+is issued per handshake address. Its subject alternative names hold its host name, 127.0.0.1, its
+site address if it has one, and the address the client dialed: the connection's local address,
+which on the TAP substrate is the BMC's DHCP lease. A certificate is issued from the estate CA
+once per set of addresses and kept, so a lease that moves gets a new certificate at the next
+handshake. A client that dials a BMC by IP and trusts the estate CA verifies it without DNS. A
+certificate a stack installs on a BlueField's BMC still replaces the factory one.
+
+**Reversed if:** the twin publishes its BMCs' host names in a resolver the site uses, and the
+stacks it serves dial BMCs by name.
+
+### D101 — A BMC's PATCHed settings are NVRAM too
+
+**Decision:** the BMC NVRAM record (D96) also keeps the settings a stack PATCHed on the BMC's
+Redfish resources: its manager's OEM attributes (NICo's SysLockdown, KCS privilege and host
+interface on a Supermicro BMC), BIOS settings (applied and staged), Secure Boot, and the boot
+override and order. They are saved at every change and put back on the same device when the twin starts on the same state directory, as a
+real BMC keeps them across a power cycle. Sessions start empty (not absent), so the first login
+after a restart opens one.
+
+**Reversed if:** a stack expects a twin restart to be a factory reset of its BMCs.
+
+### D102 — A VRF ends in an unreachable default; eth0's lease default is VRF mgmt's
+
+**Decision:** every VRF an NVUE switch or an emulated HBN renders (the switch's mgmt, a
+tenant VRF) gets `unreachable default metric 4278198272` for IPv4 and IPv6, as Cumulus's
+ifupdown2 installs one (`vrf-default-route`). Debian's ifupdown2, which the NOS image runs,
+has no such policy. Without it, a lookup that found nothing in the VRF fell through to the main
+table, so a host's traffic left a tenant VRF that a real BlueField would have dropped it in
+(T21, T22). The DHCP default of a switch's eth0 is put in VRF mgmt's table: eth0's post-up
+moves the one dhclient already installed, and a dhclient exit hook moves every later one.
+dhclient runs outside the VRF because a container can't `ip vrf exec`. A factory switch's eth0,
+in no VRF, keeps its default in the main table for ZTP. The main table then has no default
+unless BGP gives one, so default-VRF traffic with no route is dropped instead of leaving by the
+management port.
+
+**Reversed if:** the NOS image carries Cumulus's ifupdown2 and runs dhclient in VRF mgmt.
+
+### D103 — A BlueField on its host's standby power outlives the host's power-off
+*Built (2026-12-13).* A host profile's `behaviours.power.dpuStandby: true` keeps its DPUs running
+while the host is off: the host's power-off leaves them on, they power on when the host's input
+power returns (with their BMC, not waiting for the host), and a twin started with
+`initialState: off` starts them on. They still go off with the host's input power (an AC loss, a
+feed, an outlet). A host power-on finds them running and does not reset them. Supermicro's
+SYS-821GE-TNHR with a BlueField-3 sets it. Before, a DPU always powered off with its host, so
+NICo's own forge-dpu-agent in the emulated HBN stopped whenever NICo powered a host off, and
+every DPU fell into HeartbeatTimeout with no BGP or interface signal for BmDpuNetworkCheck (T24).
+**Why:** a BlueField-3 is a computer of its own that NICo manages through its own BMC and
+agent; NICo reboots it through that BMC, not by cycling the host, and expects its heartbeat
+while the host is off. **Reversed if:** a server's slot is shown to cut the DPU's power in S5;
+that profile leaves `dpuStandby` unset.
+
+
+### D104 — An NMX-C service endpoint can sit beside NVLink switch trays
+
+**Context:** D84 gave a site without NVLink switch trays an NMX-C endpoint of its own, and refused
+one in an estate with trays, whose NMX-C is on the trays. A site of HGX servers that adds a GB300
+NVL72 rack has both: its stack was given the service endpoint before the rack came, and the rack's
+trays bring their own.
+
+**Decision:** the service endpoint is served beside the trays' own. It answers for no NVLink domain,
+as before; each tray's NMX-C answers for its rack's domain. Both are listed in the endpoints file,
+the service one marked `service`.
+
+**Reversed if:** a stack treats an endpoint of no domain beside tray endpoints as an error.
+
+### D105 — A BMC's IPMI serves Serial over LAN, bridged to the host's serial console
+
+**Context:** NICo's ssh-console gives a tenant (`ssh <instance-id>@nico-ssh-console-rs`) and an
+operator the host's serial console. For Supermicro and NVIDIA BMCs it runs `ipmitool -I lanplus
+sol activate` against the BMC's address, port 623, and `sol deactivate` first to clear a stale
+session. The twin's IPMI answered only IPMI payloads, and on the TAP substrate only on a loopback
+port, so neither reached a host's console.
+
+**Decision:** the IPMI adapter serves the SOL payload (type 1), one instance per BMC: Activate and
+Deactivate Payload (from any session: another session's SOL ends), Get Payload Activation Status,
+Get Channel Payload Support, and the SOL configuration parameters (enabled, 115200, the session's
+own port; a Set is accepted and kept nowhere). Characters move in acknowledged packets with SOL's
+4-bit sequence, retried 7 times at 1 s, encrypted and authenticated with the session's keys.
+- The console behind it is a `vm` host's QEMU serial socket, held while the payload is active and
+  redialled across power cycles. A host at `model` has no guest: its SOL activates and prints
+  nothing. An `os: twin` host's console is the in-host agent's, so its SOL answers disabled, as
+  does a BMC whose profile sets `bmc.console: none` or `ssh`.
+- On the TAP substrate a BMC also answers IPMI on its own address at 623, as it answers Redfish
+  on 443: the site's ipmitool reaches it where it reaches Redfish.
+
+**Reversed if:** a stack needs SOL's break, flush or modem-line operations, or more than one
+instance per BMC.
+
+### D106 — A `vm` host's InfiniBand ports are ConnectX functions an mlx5 stand-in reports
+
+**Context:** NVIDIA's validation suite checks that a bare-metal host's InfiniBand is up
+(BMAAS06-01: `ibstat` shows an `mlx5_*` CA with an Active port), and NICo's scout inventories a
+host's PCI tree. A `vm` host had its InfiniBand ports in the model, on the fabric UFM and ibsim
+serve, but nothing of them in its guest.
+
+**Decision:** each InfiniBand port of a `vm` host is a PCI function on its own root port, port i's
+behind GPU i's expander bridge (the bridge's second port, so the bus after the GPU's) as an HGX
+board puts each ConnectX behind its GPU's PCIe switch, and on pcie.0 only past the host's GPUs.
+pcie.0 has 32 slots and an HGX host's NVMe bays, GPU bridges, a BlueField's spare ports and NICs
+leave fewer than eight: with the HCAs there, QEMU refused every such host ("no slot/function
+available for pxb-pcie"), which `TestHGXHostPCIeFits` now starts. The function is QEMU's
+`dctwin-gpu` (D92) with a ConnectX identity: Mellanox's vendor ID, the device ID of the generation
+the port's speed gives (CX-6 200G, CX-7 400G, CX-8 800G), class 0x0207, a 32 MiB BAR 0 and the
+port GUID as its PCIe serial number. At power-on fw_cfg `opt/dctwin/ib/ports` gives a line per port:
+its GUID and the host's system image GUID, the LID and SM LID the fabric's subnet manager gave it
+(the ufm adapter's table, which is ibsim's SM when one runs), its state (Active/LinkUp when both
+ends of its cable are up, else Down/Polling), rate, CA type and firmware.
+- In the guest, the twin's layer (scripts/gpu-overlay) builds `mlx5_core.ko` from `mlx5-stub/` for
+  the running kernel, under `updates/` and in the initramfs (a hook), so it binds the functions in
+  the distribution driver's place. It registers each with the RDMA core as `mlx5_<n>`, one IB port,
+  node GUID from the serial number; `dctwin-ib.service` writes each port's line to the function's
+  `dctwin_ib` attribute, and a port's change of state is dispatched as an IB event.
+- The device keeps the kernel's name (a NAME_KERNEL udev rule): stock rdma-core renames by PCI path
+  (`ibp1s0`); a host on DOCA-OFED, as NVIDIA's are, keeps `mlx5_<n>`.
+- Tested on Ubuntu 24.04 (6.8): `ibstat`, `ibstatus`, `rdma dev`, `/sys/class/infiniband` and
+  `lspci -k` read as a host's, through a reboot.
+
+**Not:** no packet moves; verbs objects (PD, CQ, QP, MR) are refused, and with no userspace
+provider `ibv_devices`/`ibv_devinfo` list nothing; the port has no MAD service, so no subnet
+manager or `ibnetdiscover` in the guest sees it; a link change reaches the guest at its next
+power-on.
+
+**Reversed if:** a stack needs verbs (a provider over the stand-in, or soft-RoCE-like transport
+between hosts), or live port state (a fw_cfg-free channel, as the GPU layer would also need).
+
+### D107 — RMS activates the firmware it flashes; a host that fails to start says so in its SEL
+
+**Context:** NICo hands a rack's firmware to RMS and trusts RMS's Completed: its preingestion
+manager marks the tray done and resets nothing (`preingestion-manager/src/rack_firmware.rs`, "RMS
+owns inventory/version decisions"). The twin's RMS staged each image for the component's next reset
+or AC cycle, which nobody sent, so a tray kept reporting its old version after a completed update;
+an NVLink switch tray's BMC inventory was unbound (`firmware: {}`), so its BMC version never
+changed at all, and RMS skipped CPLD and BIOS, which NICo sends for switch trays. Separately, a
+`vm` host whose QEMU failed to start (D106's PCIe overflow) answered NICo's power-on with success
+and stayed Off with nothing on its BMC to say why; NICo retried every 5 s for hours.
+
+**Decision:** an RMS firmware or switch-image job activates what it staged before it reports
+Completed (`engine.ActivateFirmware`), and its result lists what was activated. The NVLink switch
+tray's dialect binds the captured inventory to the tray's components (MGX_FW_BMC_0 bmc, MGX_FW_CPU_0
+bios, CPLD_0 cpld, MGX_FW_FPGA_0 fpga, the ERoTs erot, the NVSwitches nvswitch), whose baselines
+are the capture's. A substrate start that fails writes a Critical SEL entry,
+`OpenBMC.0.1.SystemPowerOnFailed`, which IPMI's SEL carries as a power-unit soft power control
+failure; the Reset action itself still answers success, as a BMC's does.
+
+**Reversed if:** RMS is shown to leave activation to its caller, or a BMC is shown to fail the reset
+action itself when the host does not start.
+
+### D108 — NVLink telemetry: NMX-T on every switch tray, NVLink series in dcgm-exporter, reserved multicast groups
+
+**Context:** the suite's switch and fabric NVLink telemetry checks (TELEM08-01, OBS09-01) need
+NVSwitch port counters, and NICo's health service reads them from NMX-T, a Prometheus scrape at
+`http://<NVOS address>:9352/xcset/nvlink_domain_telemetry` (`crates/health/src/collectors/nmxt.rs`).
+The twin served no NMX-T, its dcgm-exporter served only NVLink bandwidth for TELEM07-01, and its
+NMX-C never answered `NMX_ST_RESOURCE_EXHAUSTED`, so NICo's retry of a partition with a multicast
+limit of 0 was never exercised.
+
+**Decision:** each NVLink switch tray serves NMX-T, plain HTTP, at its NVOS address on 9352 while
+the tray is on, routed with its NVUE. Every NVLink port has one series per family NICo maps
+(Effective_BER, Symbol_Errors, Link_Down, recovery events, tx_los, rx_los), labelled Port_Number,
+Node_GUID (NMX-C's switch_uid), link_partner_node_guid, the tray's serial and NVOS release. A port
+whose lane is down counts a link-down and loss of signal; other error counters are 0. dcgm-exporter
+adds the NVLink CRC, replay and recovery error totals per GPU; the recovery total counts the
+GPU's lane-down faults and a repair leaves it. NMX-C reserves a partition's multicast limit from the domain's 1024
+groups (the factory default partition reserves none, as NICo's sizing of 56 for 18 partitions
+assumes), reports what is left as `available_multicast_groups`, and refuses a create past it with
+`NMX_ST_RESOURCE_EXHAUSTED`.
+
+**Reversed if:** NMX-T is shown to serve the whole domain only from the primary tray, or the default
+partition is shown to reserve its limit.
+
+### D109 — An HGX host's GPUs in its captured Redfish tree, and a GPU reset
+
+**Context:** the suite's fleet-fact rows (BFX03, CAP05, STG04) read GPU and CPU serial numbers,
+per-GPU temperature and power, and GPU, NVSwitch and NIC firmware from a host's BMC. The Supermicro
+HGX capture NICo's tests use lists only its two CPUs (with no serial) as Processors and no per-GPU
+sensor. Its firmware inventory lists the HGX GPUs, NVSwitches and ConnectX-7s, but at captured
+levels the model did not track, so no update moved them. Nothing could reset one GPU.
+
+**Decision:** a captured tree whose Processors lists no GPU serves the model's NVIDIA GPUs as an HGX
+BMC aggregating its baseboard does:
+- `Processors/GPU_SXM_<n>` has ProcessorType GPU, the serial and UUID the guest's nvidia-smi reports
+  (Mokka's identity), the gpu firmware, health and state, and `#Processor.Reset` (ForceRestart).
+- `Chassis/HGX_GPU_SXM_<n>` has the sensors `_TEMP_0` (the host's accelerator-max reading, with
+  its thresholds) and `_Power_0` (the dcgm exporter's draw, or a fault's power.watts). There is no
+  reading while the host is off or the GPU is offline.
+- A captured CPU without a serial gets one derived from the model.
+
+The Supermicro dialect binds the BMC, the eight GPUs (Supermicro's `GPU<n>` and NVIDIA's
+`HGX_FW_GPU_SXM_<n>`), the four NVSwitches and the eight ConnectX-7s to the model's bmc, gpu,
+nvswitch and nic firmware. The HGX profiles' baselines are the captured levels. BIOS stays
+unbound: its member's version is a date string, not the system's BiosVersion. A bios or bmc that a
+dialect's map leaves unbound is seeded from the system and the manager.
+
+A GPU reset is `gpu.reset` (destructive), on a powered host only. It clears the faults on that GPU
+that clear on the new trigger `component.reset`, which are Xid 48, Xid 94 and an NVLink lane down
+(Xid 74), and logs the reset in the SEL. Xid 79 still needs an AC cycle.
+
+**Reversed if:** the Supermicro HGX BMC is shown to list its GPUs under another system, such as
+`HGX_Baseboard_0`, or under other ids.
+
+### D110 — A BMC's SEL records the power transitions and resets it carries out
+
+**Context:** NCP's BFX03-03 reads a host's BMC event log as the tenant holding it sees it, from the
+time it was handed over (Foundry T47). On the twin, a01/b01's log held only the capture's 82 static
+entries. A stop, start, reboot or power cycle wrote nothing. Two causes:
+- The engine wrote no SEL entry for a power change.
+- The Supermicro BMC's system event log is `Systems/1/LogServices/Log1`, and the twin appended
+  its own entries only to a log named SEL, EventLog or Sel. So the faults, failed power-ons and GPU
+  resets of D109 never showed up in Redfish on a Supermicro host either.
+
+**Decision:** every device with a BMC writes a SEL entry, stamped with the BMC's clock, for each
+power transition it carries out or observes:
+- The host's DC power coming on: `OpenBMC.0.1.DCPowerOn`, "Host system DC power is on."
+- The host's DC power going off: `OpenBMC.0.1.DCPowerOff`, "Host system DC power is off."
+- A warm reset with power kept on (ForceRestart, GracefulRestart, IPMI chassis reset, a reset the
+  guest asks for): `OpenBMC.0.1.SystemRestart`, "Host system was reset." This message id is the
+  twin's own; OpenBMC's registry has none for it.
+
+A power cycle writes off then on. An AC loss writes nothing while the BMC is down with it.
+
+IPMI's SEL maps these to power unit (0x09) offset 0 asserted and deasserted, and to system restart
+(sensor type 0x1D, offset 7).
+
+Log ids never repeat, a clear or a twin restart included: the NVRAM record (D96) reserves them in
+blocks of 64, so a restart skips up to that many. The entries themselves don't survive a twin
+restart. A Redfish dialect may name its `eventLog` Entries
+collection. Supermicro's is Log1. The twin's entries are served there after the captured ones,
+with numeric ids following the capture's highest, as Supermicro's own entries are numbered.
+Clearing another log, such as the manager's maintenance log, leaves the twin's entries in place.
+
+**Reversed if:** a client is shown to need the vendor's own message text, for example
+Supermicro's `[SYS-xxxx]` codes, in place of the OpenBMC registry's.

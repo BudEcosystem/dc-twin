@@ -494,3 +494,24 @@ func TestRebooted(t *testing.T) {
 		t.Errorf("a reboot that failed: %v taken as rebooted", err)
 	}
 }
+
+// nv action fetch / install / boot-next system image (D89): carried out by the switch's NVUE
+// and awaited until it has, then `nv show system image` shows the next partition.
+func TestImageActions(t *testing.T) {
+	f := newFixture(t)
+	const img = "cumulus-linux-5.14.0-mlx-amd64.bin"
+	f.must(t, "root", "action", "fetch", "system", "image", "http://10.0.1.251/"+img)
+	if out := f.must(t, "root", "action", "install", "system", "image", "files", img); !strings.Contains(out, "partition2") {
+		t.Errorf("install: %q", out)
+	}
+	f.must(t, "root", "action", "boot-next", "system", "image", "other")
+	if out := f.must(t, "root", "show", "system", "image", "-o", "json"); !strings.Contains(out, `"next": "2"`) || !strings.Contains(out, "5.14.0") {
+		t.Errorf("show system image: %s", out)
+	}
+	if rc, _, errw := f.nv("root", "action", "install", "system", "image", "files", "cumulus-linux-9.9.9-mlx-amd64.bin"); rc == 0 || !strings.Contains(errw, "fetch it first") {
+		t.Errorf("installing what was not fetched: %d %q", rc, errw)
+	}
+	if rc, _, _ := f.nv("root", "action", "boot-next", "system", "image", "partition9"); rc == 0 {
+		t.Error("boot-next partition9 succeeded")
+	}
+}

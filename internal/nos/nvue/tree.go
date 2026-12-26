@@ -114,9 +114,31 @@ var policy = obj(map[string]*node{
 	"outbound": obj(map[string]*node{"route-map": lf(kString), "prefix-list": lf(kString)}),
 })
 
+// a unicast family's limit on the prefixes a peer may send (`nv set vrf <vrf> router bgp neighbor
+// <peer> address-family ipv4-unicast prefix-limits inbound maximum <n>`, Cumulus Linux 5.x's
+// BGP max-prefix): past maximum FRR closes the session; warning-threshold is the percentage at
+// which it logs, warning-only logs instead of closing, and reestablish-wait (seconds) brings the
+// session back after a close. EVPN has none
+var prefixLimits = obj(map[string]*node{
+	"inbound": obj(map[string]*node{
+		"maximum":           lf(kInt),
+		"warning-threshold": lf(kInt),
+		"warning-only":      lf(kOnOff),
+		"reestablish-wait":  lf(kString),
+	}),
+})
+
 // a BGP peer's or peer group's address family
-func peerAF() *node {
-	return obj(toggle(map[string]*node{
+func peerAF(unicast bool) *node {
+	n := peerAFKids()
+	if unicast {
+		n["prefix-limits"] = prefixLimits
+	}
+	return obj(toggle(n))
+}
+
+func peerAFKids() map[string]*node {
+	return (map[string]*node{
 		"policy":                    policy,
 		"default-route-origination": obj(enable),
 		"aspath": obj(map[string]*node{
@@ -124,10 +146,10 @@ func peerAF() *node {
 			// FRR's remove-private-AS (remove) and its replace-AS form (replace)
 			"private-as": oneOf("remove", "replace"),
 		}),
-	}))
+	})
 }
 
-var peerAFs = obj(map[string]*node{"ipv4-unicast": peerAF(), "ipv6-unicast": peerAF(), "l2vpn-evpn": peerAF()})
+var peerAFs = obj(map[string]*node{"ipv4-unicast": peerAF(true), "ipv6-unicast": peerAF(true), "l2vpn-evpn": peerAF(false)})
 
 // what a BGP neighbour and a peer group have in common
 var peerCommon = map[string]*node{

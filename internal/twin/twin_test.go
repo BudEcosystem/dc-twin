@@ -28,6 +28,39 @@ func TestLabEstateComesUp(t *testing.T) {
 	}
 }
 
+// An estate that lists no stack still gets stack-inputs/expected-machines.json (D38): the
+// software under test may be installed by other tooling (GPU Foundry's NICo, `stacks: []`).
+func TestStackInputsWithoutAStack(t *testing.T) {
+	dir := t.TempDir()
+	tw, err := Up("../../examples/estates/lab-model.yaml", Options{StateDir: dir, Adapters: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tw.Down()
+	if n := len(tw.Estate.Spec.Stacks); n != 0 {
+		t.Fatalf("lab-model lists %d stacks; the test wants none", n)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "stack-inputs", "expected-machines.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var list []ExpectedMachine
+	if err := json.Unmarshal(b, &list); err != nil {
+		t.Fatal(err)
+	}
+	bmcs := 0
+	tw.Engine.Read(func(m *model.Model) {
+		for _, d := range m.Devices {
+			if d.HasBMC() {
+				bmcs++
+			}
+		}
+	})
+	if len(list) == 0 || len(list) != bmcs {
+		t.Errorf("%d expected machines, %d devices with a BMC", len(list), bmcs)
+	}
+}
+
 // An estate with a stack gets stack-inputs/expected-machines.json (D38): every BMC, and on each
 // NVLink switch tray the MAC of its NVOS management port (mgmt0), which is not the BMC's (D46).
 func TestStackInputsCarryNVOSMACs(t *testing.T) {

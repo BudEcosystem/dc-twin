@@ -62,6 +62,19 @@ type AdapterOptions struct {
 	Redfish RedfishOptions `json:"redfish,omitempty"`
 	Network NetworkOptions `json:"network,omitempty"`
 	VM      VMOptions      `json:"vm,omitempty"`
+	NMXC    NMXCOptions    `json:"nmxc,omitempty"`
+}
+
+// NMXCOptions configure the NMX-C adapter.
+type NMXCOptions struct {
+	// Service declares the site's own NMX-C endpoint, apart from any switch tray (D84): its IPv4
+	// address on the service network, or `auto` for the service network's twenty-first address.
+	// It is served on port 9370 over TLS, at that address and at the names `nmx-c` and
+	// `nmx-c.<site>` through the site gateway, and answers for no NVLink domain: no compute
+	// nodes, GPUs, switches or partitions, as on a site of HGX servers with no NVLink switch
+	// trays. An estate with NVLink switch trays may declare one too: it is served beside the
+	// trays' own, each of which answers for its rack's domain (D104).
+	Service string `json:"service,omitempty"`
 }
 
 // VMOptions size and boot the `vm` substrate's machines (QEMU). The fidelity report prints
@@ -191,6 +204,15 @@ type Attachment struct {
 	// SSH, NVUE or gNMI, a tool's API), is dialled from the host's network namespace, as a
 	// management server reaches them. At most one host.
 	SiteGateway bool `json:"siteGateway,omitempty"`
+	// Egress makes the host the fabric's way to the internet (D91): the twin makes its network
+	// namespace when there is none, gives it the internet through a user-space NAT (slirp4netns)
+	// and masquerades what the fabric sends it. Its Routes are where the fabric's (and tenants')
+	// addresses are; it serves 0.0.0.0/0 on its port unless Serves names other prefixes. A
+	// namespace (Netns) only.
+	Egress bool `json:"egress,omitempty"`
+	// EgressFrom is the network namespace the NAT reaches the internet from, a path
+	// (/proc/<pid>/ns/net, /var/run/netns/<name>); empty, the twin's own.
+	EgressFrom string `json:"egressFrom,omitempty"`
 }
 
 type FidelitySpec struct {
@@ -202,6 +224,11 @@ type FidelityOverride struct {
 	Select string `json:"select"`
 	Level  string `json:"level"`
 	OS     string `json:"os,omitempty"`
+	// MemoryMB and CPUs size the `vm` guests this override selects (D85), in place of their
+	// profile's fidelity.vm.cost and of spec.adapters.vm's, which size every guest alike. Only on
+	// an override whose level is vm.
+	MemoryMB int `json:"memoryMB,omitempty"`
+	CPUs     int `json:"cpus,omitempty"`
 }
 
 type Site struct {
@@ -254,6 +281,10 @@ type Network struct {
 	Fabric string `json:"fabric,omitempty"`
 	// Server is where relayed DHCP goes when dhcp: stack (host:port); normally a stack output.
 	Server string `json:"server,omitempty"`
+	// Purpose splits a rack's management ports between two management networks (D94):
+	// `switch-management` takes the switches' management ports, `bmc` every other device's (BMCs,
+	// PDUs, storage systems). Empty: the network takes every management port of its racks.
+	Purpose string `json:"purpose,omitempty"`
 	// Overlay makes the network a second network on another network's ports, a segment the same
 	// NICs and switches carry tagged (GB trays' storage VXLAN on their BlueField's frontend ports,
 	// docs/reviews/2026-11-08-storage-deep-dive.md 5.5). Its role need not be its ports'.
@@ -477,6 +508,9 @@ type ComponentSpec struct {
 	// SerialShare is how many consecutive accelerators share one board serial (2 on a GB200/GB300
 	// tray, whose superchips carry two GPUs each); 0 or 1: each has its own.
 	SerialShare int `json:"serialShare,omitempty"`
+	// PCI is an accelerator's PCI identity, which a `vm` host's guest lists it by (D92); absent,
+	// the twin's table for the model's product (vm.PCIIdentityFor), else no PCI function.
+	PCI *PCIIdentity `json:"pci,omitempty"`
 	// A drive's facts (kind drive). CapacityBytes wins over a size in Model ("NVMe 3.84 TB");
 	// Media is ssd or hdd; Protocol nvme, sata or sas (default: nvme when Model says NVMe, else
 	// sata); FormFactor m.2, u.2, e1.s, e3.s, 2.5 or 3.5; Role boot, data or cache (default: the
@@ -496,6 +530,17 @@ type ComponentSpec struct {
 	// RAIDTypes are a storage controller's supported RAID types (kind storage-controller), as
 	// Redfish names them (RAID0, RAID1, RAID5, RAID6, RAID10, RAID50, RAID60).
 	RAIDTypes []string `json:"raidTypes,omitempty"`
+}
+
+// PCIIdentity is a PCI function's identity: IDs as "0x" hex. VendorID defaults to the component's
+// vendor's (NVIDIA: 0x10de), SubsystemVendorID to VendorID and ClassCode to 0x030200 (a 3D
+// controller).
+type PCIIdentity struct {
+	VendorID          string `json:"vendorID,omitempty"`
+	DeviceID          string `json:"deviceID"`
+	SubsystemVendorID string `json:"subsystemVendorID,omitempty"`
+	SubsystemID       string `json:"subsystemID,omitempty"`
+	ClassCode         string `json:"classCode,omitempty"`
 }
 
 type BMCSpec struct {
@@ -757,7 +802,7 @@ type FabricTemplate struct {
 }
 
 type TemplateSpec struct {
-	// Generator names the core generator that implements the template (clos, rail, oob, spine).
+	// Generator names the core generator that implements the template (clos, clos3, rail, oob, spine).
 	Generator string                 `json:"generator"`
 	Params    map[string]FormatParam `json:"params,omitempty"`
 	Switch    map[string]string      `json:"switch,omitempty"`
@@ -867,6 +912,10 @@ type DialectSpec struct {
 	Manager     string         `json:"manager,omitempty"`
 	Chassis     string         `json:"chassis,omitempty"`
 	BMCPort     string         `json:"bmcInterface,omitempty"`
+	// EventLog is the Entries collection the twin appends its own SEL entries to, for a capture
+	// whose system event log is not named SEL, EventLog or Sel (Supermicro's Log1). The twin's
+	// entries there take numeric ids after the capture's highest, as the vendor's own do (D110).
+	EventLog string `json:"eventLog,omitempty"`
 	// Bind names where the captured tree holds the device's primary identity, as
 	// "<resource path>#<property>": serial, uuid, bmcMAC. Those values become the model's.
 	Bind map[string]string `json:"bind,omitempty"`

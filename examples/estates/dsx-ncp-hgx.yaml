@@ -1,0 +1,180 @@
+# The DSX site for NCP validation, on HGX (docs/stacks/ncp-validation-site.md, phase 0). GPU Foundry
+# installs the site's software (NICo, RMS, DPF, Kea, the DSX Exchange broker) into its own kind
+# cluster with `foundryctl site install --type=dsx`; the twin supplies only what would be physical.
+# So there is no stack here, and the twin runs no NICo.
+#
+#   - Three Supermicro HGX servers with a BlueField-3 each, at vm with the BlueField at model and
+#     HBN: organisation A's bare-metal machine and A's DPU hypervisor in hall A, organisation B's
+#     machine in hall B. Each hall is one availability zone.
+#   - The data fabric (frontend, provisioning, storage) on Cumulus-on-FRR across both halls; the
+#     DPUs' HBN peers with its leaves. clos-3tier gives the core tier NET01-01 asks for (one core).
+#   - NMX-C: the site's own endpoint on the service network (nmxc.service: auto, port 9370, and
+#     nmx-c through the site gateway), for the dsx type's foundry-dsx-nmxc on a site without trays.
+#   - Day 0 is the site's (GPU Foundry's): every switch leaves the factory (ZTP on, the vendor's
+#     factory login) but the OOB aggregation switch, which the twin configures as the management
+#     router. It relays the rack management switches' first DHCP to the site's Kea (10.95.0.11);
+#     once the site has configured them, they relay the BMCs' DHCP to NICo (10.95.0.10) and the
+#     other switches' to Kea. stack-inputs/day0 holds the design (D86). `dctwin switch reset
+#     <path> --factory` puts a switch back. The spine's ports toward dsx-site and dsx-harness are
+#     plan.json's service interfaces, up once the site has configured the spine.
+#   - InfiniBand: eight rails over the servers' ConnectX ports under UFM, for P_Key and M_Key.
+#   - A storage system of two nodes at vm (NFS, NVMe/TCP, S3) on the data fabric.
+#   - A GB300 NVL72 rack (c01) beside b01 in hall B: 9 NVLink switch trays (NVSwitch firmware
+#     through their BMCs), one NVLink domain of 18 compute trays (placement, IMEX), two of them at vm
+#     for NICo to lease, the rest and the switch trays at model.
+#
+# Addresses the twin cannot know are Foundry's (its site values). Set them before `up`:
+#   10.95.0.0/24       the site cluster's MetalLB pool (NICo's API, DHCP, PXE, DNS, NTP)
+#   10.95.0.10:67      NICo's DHCP (forge-dhcp-server's LoadBalancer address)
+#   10.95.0.12:1883    the DSX Exchange broker
+#   10.200.0.0/16      tenant VPC prefixes the border leaks to the harness
+#   10.180.0.0/16      NICo's admin network: the DPUs' loopbacks, which the leaves learn from HBN
+#   dsx-site           the network namespace on this host routed into the site guest (host plumbing)
+#   dsx-harness        the network namespace the harness runs in
+#   QEMU_DIR           the bin directory of scripts/qemu/build.sh's QEMU (NVMe namespace management)
+#   HBN_BINARIES       NICo's forge-dpu-agent and forge-dhcp-server, built at Foundry's NICo pin
+#   --allow-tcg        `dctwin up` and `validate` need it: rack c01's two Grace trays are aarch64 guests,
+#                      under TCG on an x86 host (slow: about an hour for NICo to accept a tray)
+#   dsx-egress         the border's internet egress (D91), made by the twin; slirp4netns from the
+#                      host's namespace (egressFrom), so the twin must run as root (CAP_NET_RAW, ping)
+#
+# To prove on a trial `up` (not shown by `dctwin validate`):
+#   - oob-flat's rack management switches stay model switches; only oob-agg-1 runs NVUE. The BMCs'
+#     DHCP is relayed by the twin relay at each rack switch, so NICo's DHCP at 10.95.0.10 must be
+#     reachable from the twin's relay, and the site cluster must reach each BMC's lease through
+#     oob-agg-1's attach;
+#   - the two storage nodes at vm on the tap substrate, beside HBN (no example estate has both);
+#   - two attaches from one network namespace (dsx-site), on two fabrics.
+apiVersion: dc-twin/v1alpha1
+kind: Estate
+metadata: { name: dsx-ncp-hgx }
+spec:
+  seed: 2412
+  clock: wall
+  timeScale: 0.05
+  packs: [generic@0.1.0, nvidia@0.1.0, oem-supermicro@0.1.0, liteon@0.1.0]
+  fidelity:
+    default: model
+    # The servers are sized for NICo's imager, which downloads the tenant image into a RAM disk
+    # of half the machine's memory (D85): 10 GB holds a 3.3 GB reclaim image with room to spare
+    # (below about 7 GB it fails and writes a partial image).
+    # Every other vm guest (the storage nodes) keeps adapters.vm's 2 GB.
+    overrides:
+      - { select: "a01/server-*", level: vm, os: stack, memoryMB: 10240, cpus: 4 }
+      - { select: "b01/server-*", level: vm, os: stack, memoryMB: 10240, cpus: 4 }
+      - { select: "a01/server-*/bf3-*", level: model }
+      - { select: "b01/server-*/bf3-*", level: model }
+      - { select: "s01/node-*", level: vm, os: twin }
+      # the GB300 NVL72 rack (hall B, c01): two compute trays at vm (Grace, aarch64 under TCG on this
+      # x86 host, so slow) for NICo to lease, for CNP01-04's placement in one NVLink domain; the
+      # other 16 trays, the 9 NVLink switch trays (NVSwitch firmware, BFX03-02) and the shelves
+      # at model
+      - { select: "c01/compute-tray-0{1..2}", level: vm, os: stack, memoryMB: 10240, cpus: 4 }
+      - { select: "c01/compute-tray-*/bf3-*", level: model }
+  adapters:
+    # NICo's host cleanup rebuilds each NVMe drive's namespaces (delete-ns, create-ns, attach-ns):
+    # only a QEMU built by scripts/qemu/build.sh implements them (S-15). Distribution QEMU fails it
+    # with Invalid Command Opcode (NVMECleanFailed). Point qemu at that build's bin directory.
+    vm: { memoryMB: 2048, cpus: 2, qemu: QEMU_DIR }
+    nmxc: { service: auto }
+    network:
+      substrate: tap
+      hbn: true
+      nos: { hbnBinaries: HBN_BINARIES, memory: 512m }
+      attach:
+        # the site cluster on the OOB network: BMCs, switch management, UFM, the storage system's
+        # management; NICo's DHCP and the broker are routed to it (serves)
+        - { netns: dsx-site, port: "oob-agg-1:eth127", address: 10.90.1.10/24, gateway: 10.90.1.1, interface: oob0,
+            routes: [10.30.0.0/16, 10.31.0.0/16, 10.255.0.0/16], serves: [10.95.0.0/24] }
+        # the site cluster on the data fabric: the hosts' and DPUs' PXE, DHCP, DNS, NTP and NICo's API;
+        # it reaches NICo's admin network (the DPUs' loopbacks, 10.180.0.0/16) through the spine
+        - { netns: dsx-site, port: "spine-1:eth63", address: 10.91.0.10/24, gateway: 10.91.0.1, interface: fab0,
+            routes: [10.40.0.0/16, 10.50.0.0/16, 10.60.0.0/16, 10.180.0.0/16, 10.200.0.0/16], serves: [10.95.0.0/24] }
+        # the harness, which is also the BMC bastion: SSH to tenant machines at their VPC addresses
+        - { netns: dsx-harness, port: "spine-1:eth62", address: 10.91.1.10/24, gateway: 10.91.1.1, interface: fab0,
+            routes: [10.200.0.0/16] }
+        # the site's internet egress (D91): a namespace the twin makes, cabled to the spine (the
+        # site's day 0 configures service ports there), NATed to the internet by slirp4netns run
+        # from the host's own namespace, so nothing is added to the host's routes or firewall.
+        # plan.json names the port with 0.0.0.0/0 behind it (D99); the site's day 0 redistributes
+        # that default into the underlay, and a tenant VPC that accepts 0.0.0.0/0 from the
+        # underlay reaches the internet (BMAAS06-01)
+        - { netns: dsx-egress, port: "spine-1:eth61", address: 10.91.2.10/24, gateway: 10.91.2.1, interface: fab0,
+            egress: true, egressFrom: /proc/1/ns/net,
+            routes: [10.40.0.0/16, 10.50.0.0/16, 10.60.0.0/16, 10.180.0.0/16, 10.200.0.0/16] }
+  sites:
+    - name: site-1
+      halls:
+        # availability zone A
+        - name: hall-a
+          rows:
+            - name: a
+              positions: 4
+              racks:
+                - { name: a01, position: 1, format: generic/hgx-8gpu, params: { server: oem-supermicro/sys-821ge-tnhr-bf3, servers: 2 }, feeds: [A, B] }
+                - { name: s01, position: 2, format: generic/storage-rack, params: { nodes: 2 }, feeds: [A, B] }
+                - { name: n01, position: 4, format: generic/network-rack, params: { ufm: nvidia/ufm-appliance }, feeds: [A, B] }
+        # availability zone B
+        - name: hall-b
+          rows:
+            - name: b
+              positions: 4
+              racks:
+                - { name: b01, position: 1, format: generic/hgx-8gpu, params: { server: oem-supermicro/sys-821ge-tnhr-bf3, servers: 1 }, feeds: [A, B] }
+                # a GB300 NVL72 rack beside b01, for the rack-scale rows (CNP01-04, BFX03-02): in this
+                # row, so its management switches uplink to oob-agg-1 as every other rack's do
+                - { name: c01, position: 2, format: nvidia/gb300-nvl72, feeds: [A, B] }
+  networks:
+    # dhcp: stack: the twin serves no DHCP here. Each rack has two management VLANs (D94):
+    # oob, the switches' management ports (VLAN 1000 + the rack's index), relayed to the site's Kea
+    # at 10.95.0.11 for ZTP; and bmc, every BMC, BlueField BMC and PDU (VLAN 2000 + it), relayed to
+    # NICo's DHCP at 10.95.0.10, which leases every MAC relayed to it. The OOB aggregation switch,
+    # the one switch the twin configures, relays each factory management switch's first DHCP (its
+    # eth0) to Kea; the site's day 0 puts the relays on the rack management switches.
+    oob:          { role: management,   dhcp: stack, cidr: 10.30.0.0/16, fabric: oob, server: "10.95.0.11:67", purpose: switch-management }
+    bmc:          { role: management,   dhcp: stack, cidr: 10.31.0.0/16, fabric: oob, server: "10.95.0.10:67", purpose: bmc }
+    provisioning: { role: provisioning, dhcp: none,  cidr: 10.40.0.0/16, fabric: frontend }
+    frontend:     { role: frontend,     dhcp: none,  cidr: 10.50.0.0/16, fabric: frontend }
+    storage:      { role: storage,      dhcp: none,  cidr: 10.60.0.0/16, fabric: frontend }
+    backend-ib:   { role: scale-out,    fabric: backend-ib }
+    service:      { role: service,      dhcp: none,  cidr: 10.90.0.0/16 }
+  fabrics:
+    # Day 0 by the site (18 — Z7d, as dsx-day0): every switch leaves the factory but the OOB
+    # aggregation switch, which the twin configures as the site's management router. The rack
+    # management switches' eth0 are cabled to it; the leaves', spine's and core's eth0 to their
+    # rack's management switch, so they lease once the site has configured that switch.
+    - name: oob
+      template: oob-flat
+      nos: generic/nvue-frr
+      bringUp: factory
+      factory: { install: preinstalled, ztp: enabled, bootTime: 60s, plan: given, select: "a01/mgmt-switch* s01/mgmt-switch* b01/mgmt-switch* n01/mgmt-switch-* c01/mgmt-switch-*" }
+    - name: frontend
+      template: clos-3tier
+      nos: generic/nvue-frr
+      params: { leafsPerRack: 1, spines: 1, cores: 1 }
+      placeIn: n01
+      bringUp: factory
+      factory: { install: preinstalled, ztp: enabled, bootTime: 60s, plan: given }
+    - { name: backend-ib, template: rail-optimised, nos: none, technology: infiniband, manager: nvidia/ufm, params: { rails: 8, spines: 0 }, select: "a01 b01 c01", placeIn: n01 }
+  storageSystems:
+    - name: site-fs
+      template: generic/storage-cluster
+      select: "s01"
+      networks: { data: storage, management: oob }
+      protocols: [nfs, s3, nvme-tcp]
+      params: { protection: "4+2", failoverSeconds: 30 }
+      fidelity: vm
+  facility:
+    # the NVL72 rack draws up to 142 kW on its own: each feed can carry the site alone
+    power: { feeds: [{ name: A, capacityW: 400000 }, { name: B, capacityW: 400000 }] }
+    cooling:
+      loops: [{ name: cdu-c1, profile: generic/cdu-inrow, racks: [c01], capacityKW: 200 }]
+    bms: { dialect: nvidia/dsx-exchange, broker: "10.95.0.12:1883" }
+  # NICo's DPU software on the BlueFields (D58, D71): NICo is the site's (GPU Foundry's), not run
+  # by the twin; the stand-in boots each BlueField from NICo's carbide-pxe over the DPU's
+  # out-of-band port, which shares its BMC's switch port on the rack's BMC VLAN (D95), and hands
+  # it to NICo's own forge-dpu-agent in the emulated HBN. The hosts are at vm and run NICo's
+  # real iPXE and scout, so nico-scout is not enabled.
+  stacks:
+    - name: nvidia-dsx-os@0.1.0
+      impersonators: [nico-dpu-agent]

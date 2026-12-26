@@ -38,6 +38,8 @@ type hbnAgent struct {
 	mu   sync.Mutex
 	lns  []io.Closer
 	dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// stop ends the agent's metadata loop (D87); done is closed when it has returned
+	stop, done chan struct{}
 }
 
 func (h *hbnAgent) close() {
@@ -47,11 +49,16 @@ func (h *hbnAgent) close() {
 		l.Close()
 	}
 	h.lns = nil
+	if h.stop != nil {
+		close(h.stop)
+		h.stop = nil
+	}
 }
 
 var _ netsim.HBNAgents = (*Substrate)(nil)
 
 // StartHBNAgent starts NICo's forge-dpu-agent and forge-dhcp-server in an emulated BlueField (D71),
+// the agent serving the host's instance metadata at 169.254.169.254 in every tenant VRF (D87),
 // as DPF runs them: containerized, configuring HBN through NVUE's REST API, under HBN's
 // supervisord, from the binaries the estate mounts (spec.adapters.network.nos.hbnBinaries). The
 // DPU's management VRF holds oob_net0 with nico-api's and the PXE service's addresses and a site
@@ -117,29 +124,7 @@ func (s *Substrate) StartHBNAgent(path string, a netsim.HBNAgent) error {
 		h.close()
 		return fmt.Errorf("%s: oob_net0: %w", path, err)
 	}
-	conf := fmt.Sprintf(`[forge-system]
-api-server = "%s"
-root-ca = "/opt/forge/forge_root.pem"
-
-[period]
-main-loop-active-secs = 5
-main-loop-idle-secs = 30
-network-config-fetch-secs = 30
-version-check-secs = 1800
-`, a.APIURL)
-	sv := fmt.Sprintf(`[program:forge-dhcp-server]
-command=/opt/forge/bin/forge-dhcp-server --mode dpu --grpc-listen-addr 127.0.0.1:50051
-autorestart=true
-redirect_stderr=true
-stdout_logfile=/var/log/forge-dhcp-server.log
-
-[program:forge-dpu-agent]
-command=/opt/forge/bin/forge-dpu-agent --config-path /etc/forge/agent.toml run --dhcp-grpc-server http://127.0.0.1:50051 --skip-upgrade-check
-environment=AGENT_PLATFORM_TYPE="containerized",HBN_CONFIG_MODE="nvue-rest",NVUE_HTTPS_ADDRESS="127.0.0.1:8765",NVUE_USERNAME="cumulus",NVUE_PASSWORD="%s",RUST_LOG="info"
-autorestart=true
-redirect_stderr=true
-stdout_logfile=/var/log/forge-dpu-agent.log
-`, sw.nvuePassword)
+	conf, sv := hbnAgentConfig(a.APIURL, sw.nvuePassword)
 	out, code, err := s.docker.Exec(s.ctx, sw.c.ID, "sh", "-c", hbnAgentSetup, "sh", string(a.RootCA), string(a.Discovery), hbnDNS, conf, sv)
 	if err == nil && code != 0 {
 		err = fmt.Errorf("exit %d: %s", code, strings.TrimSpace(out))
@@ -153,6 +138,12 @@ stdout_logfile=/var/log/forge-dpu-agent.log
 		s.agents = map[string]*hbnAgent{}
 	}
 	s.agents[path] = h
+	h.stop, h.done = make(chan struct{}), make(chan struct{})
+	s.wg.Add(1)
+	go func(stop <-chan struct{}, done chan<- struct{}) {
+		defer close(done)
+		s.metadataLoop(s.ctx, path, sw.ns, stop)
+	}(h.stop, h.done)
 	s.mu.Unlock()
 	s.log.Info("tap: NICo's DPU agent runs in the emulated HBN (D71)", "dpu", path, "api", a.APIURL)
 	return nil
@@ -167,9 +158,11 @@ func (s *Substrate) StopHBNAgent(path string) {
 	s.mu.Unlock()
 	if h != nil {
 		h.close()
+		<-h.done // a pass under way would put back what removeMetadata takes away
 	}
 	if sw != nil {
 		_, _, _ = s.docker.Exec(s.ctx, sw.c.ID, "sh", "-c", "rm -f "+hbnSupervisor+"; supervisorctl -c /etc/supervisor/supervisord.conf update")
+		removeMetadata(sw.ns)
 	}
 }
 

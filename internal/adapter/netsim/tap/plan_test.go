@@ -41,7 +41,7 @@ func compileModelFor(t *testing.T, est *schema.Estate, hostArch string) *model.M
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := compile.Compile(est, reg, compile.Options{HostArch: hostArch})
+	res, err := compile.Compile(est, reg, compile.Options{HostArch: hostArch, AllowTCG: true}) // a test plans, it runs no guest
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -616,5 +616,141 @@ func TestPlanSiteGateway(t *testing.T) {
 	est.Spec.Adapters.Network.Attach[0].SiteGateway = true
 	if _, err := BuildPlan(m, est, nil, "x86_64"); err == nil || !strings.Contains(err.Error(), "at most one host") {
 		t.Fatalf("two hosts: %v", err)
+	}
+}
+
+// A clos-3tier frontend on generic/nvue-frr (D83): the cores are real switches with a loopback
+// and an AS of their own (the spines keep 65000), numbered eBGP to every spine, and NVUE renders
+// their FRR configuration; the day-0 design names them super-spines.
+func TestPlanClos3TierNVUE(t *testing.T) {
+	est := loadEstate(t, "tap-vm-nos.yaml")
+	for i := range est.Spec.Fabrics {
+		if f := &est.Spec.Fabrics[i]; f.Name == "frontend" {
+			f.Template = "clos-3tier"
+			f.Params = map[string]any{"leafsPerRack": 1, "spines": 2, "cores": 2}
+		}
+	}
+	m := compileModelFor(t, est, "x86_64")
+	p, err := BuildPlan(m, est, nil, "x86_64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tiers := map[string][]*SwitchPlan{}
+	loopbacks := map[netip.Addr]bool{}
+	for _, sp := range p.Switches {
+		tiers[strings.SplitN(sp.Device.Name, "-", 2)[0]] = append(tiers[strings.SplitN(sp.Device.Name, "-", 2)[0]], sp)
+		if !sp.Config.Loopback.IsValid() || loopbacks[sp.Config.Loopback] {
+			t.Errorf("%s: loopback %s", sp.Config.Hostname, sp.Config.Loopback)
+		}
+		loopbacks[sp.Config.Loopback] = true
+	}
+	if len(tiers["core"]) != 2 || len(tiers["spine"]) != 2 || len(tiers["leaf"]) != 2 {
+		t.Fatalf("tiers: core %d, spine %d, leaf %d", len(tiers["core"]), len(tiers["spine"]), len(tiers["leaf"]))
+	}
+	for _, sp := range tiers["core"] {
+		c := sp.Config
+		if c.ASN != coreASN || len(c.Routed) != 2 {
+			t.Errorf("%s: AS %d, %d routed links, want %d and 2", c.Hostname, c.ASN, len(c.Routed), coreASN)
+		}
+		for _, r := range c.Routed {
+			if r.PeerASN != 65000 || !strings.Contains(r.PeerName, "-spine-") {
+				t.Errorf("%s: %+v", c.Hostname, r)
+			}
+		}
+		tree, err := nvue.Startup(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := nvue.Render(tree, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{fmt.Sprintf("router bgp %d", coreASN), "bgp router-id " + c.Loopback.String(), "remote-as 65000", "redistribute connected"} {
+			if !strings.Contains(f.FRR, want) {
+				t.Errorf("%s frr.conf lacks %q:\n%s", c.Hostname, want, f.FRR)
+			}
+		}
+	}
+	for _, sp := range tiers["spine"] {
+		up, down := 0, 0
+		for _, r := range sp.Config.Routed {
+			switch r.PeerASN {
+			case coreASN:
+				up++
+			case 65000:
+				t.Errorf("%s: an iBGP link %+v", sp.Config.Hostname, r)
+			default:
+				down++
+			}
+		}
+		if sp.Config.ASN != 65000 || up != 2 || down != 2 {
+			t.Errorf("%s: AS %d, %d core and %d leaf links", sp.Config.Hostname, sp.Config.ASN, up, down)
+		}
+	}
+	roles := map[string]string{}
+	for _, s := range p.Day0Design(m).Switches {
+		roles[s.Hostname] = s.Role
+	}
+	if roles["n01-core-1"] != "super-spine" || roles["n01-spine-1"] != "spine" || roles["n01-leaf-r01-1"] != "leaf" {
+		t.Errorf("design roles: %v", roles)
+	}
+}
+
+// An egress attach (D91) is the fabric's way to the internet: a namespace reaching the fabric by
+// its routes, at the spine of tap-dpu's estate (the tenant machines behind BlueFields), whose port
+// the spine routes 0.0.0.0/0 to, its BGP carrying the route across the fabric; at most one, never
+// a container's, and never without routes.
+func TestPlanEgress(t *testing.T) {
+	est := loadEstate(t, "tap-dpu.yaml")
+	m := compileModelFor(t, est, "x86_64")
+	eg := &est.Spec.Adapters.Network.Attach[0]
+	eg.Egress, eg.Routes = true, []string{"10.0.0.0/8"}
+	p, err := BuildPlan(m, est, nil, "x86_64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ap *AttachPlan
+	for _, a := range p.Attach {
+		if a.Egress {
+			ap = a
+		}
+	}
+	if ap == nil || ap.Netns != "dctwin-probe-test" || len(ap.Routes) != 1 {
+		t.Fatalf("the egress attach: %+v", ap)
+	}
+	tree, err := nvue.Startup(ap.Switch.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := nvue.Render(tree, ap.Switch.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frr := files.FRR
+	if !strings.Contains(frr, "ip route 0.0.0.0/0 10.90.1.10") || !strings.Contains(frr, "redistribute static") {
+		t.Errorf("the spine does not route 0.0.0.0/0 to the egress and carry it in BGP:\n%s", frr)
+	}
+
+	nosEst := loadEstate(t, "tap-nos.yaml")
+	nosModel := compileModel(t, nosEst)
+	for _, c := range []struct {
+		edit func(a, b *schema.Attachment)
+		want string
+	}{
+		{func(a, b *schema.Attachment) { b.Routes = nil }, "routes must name the fabric's prefixes"},
+		{func(a, b *schema.Attachment) { a.Egress = true; a.Routes = []string{"10.30.0.0/16"} }, "a netns"},
+		{func(a, b *schema.Attachment) { b.SiteGateway = true }, "different hosts"},
+		{func(a, b *schema.Attachment) { b.Egress = false; b.EgressFrom = "/proc/1/ns/net" }, "only on an egress attach"},
+		{func(a, b *schema.Attachment) {
+			a.Container, a.Netns, a.Egress, a.Routes = "", "other", true, []string{"10.30.0.0/16"}
+		}, "at most one"},
+	} {
+		est := loadEstate(t, "tap-nos.yaml")
+		a, b := &est.Spec.Adapters.Network.Attach[0], &est.Spec.Adapters.Network.Attach[1]
+		b.Egress, b.Routes = true, []string{"10.30.0.0/16"}
+		c.edit(a, b)
+		if _, err := BuildPlan(nosModel, est, nil, "aarch64"); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("want %q, got %v", c.want, err)
+		}
 	}
 }

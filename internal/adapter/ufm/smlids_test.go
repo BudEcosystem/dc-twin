@@ -102,6 +102,30 @@ func TestLIDsFromTheSubnetManager(t *testing.T) {
 			t.Fatalf("peer_lid of %s is the twin's own (%d)", p.GUID, p.PeerLID)
 		}
 	}
+	// what a host's emulated HCA is told (D106): the SM's LID for a channel adapter port, none
+	// for a switch's or an unknown GUID
+	hcaChecked := false
+	for _, p := range got {
+		if !strings.HasPrefix(p.Desc, "Computer") || p.GUID == unreached {
+			continue
+		}
+		lid, smLID, ok := a.HCALID("0x" + p.GUID)
+		if !ok || lid != sm.ports[p.GUID].LID || (smLID != 0 && smLID < 1000) {
+			t.Fatalf("HCALID(%s) = %d, %d, %v; the SM's lid %d", p.GUID, lid, smLID, ok, sm.ports[p.GUID].LID)
+		}
+		hcaChecked = true
+	}
+	for _, p := range got {
+		if !strings.HasPrefix(p.Desc, "Computer") {
+			if _, _, ok := a.HCALID(p.GUID); ok {
+				t.Fatalf("HCALID of switch port %s answered", p.GUID)
+			}
+			break
+		}
+	}
+	if _, _, ok := a.HCALID("0x0123456789abcdef"); ok || !hcaChecked {
+		t.Fatalf("HCALID of an unknown GUID answered, or no channel adapter checked (%v)", hcaChecked)
+	}
 	if line := a.Report().Lines[0]; !strings.Contains(line, "LIDs the subnet manager assigned, read from ibsim") {
 		t.Fatalf("report: %s", line)
 	}

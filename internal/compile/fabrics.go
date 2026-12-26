@@ -12,9 +12,22 @@ import (
 	"github.com/BudEcosystem/dc-twin/internal/selector"
 )
 
-// rackOrdinal is a pure function of a rack's place in the hall (row and position), so adding
-// or removing a rack never moves another rack's links (03 — Changing a running estate).
-func rackOrdinal(r *model.Rack) int { return r.Row.Index*maxPositions + r.Position - 1 }
+// rackOrdinal is a pure function of a rack's place in the estate (its hall, row and position), so
+// adding or removing a rack never moves another rack's links (03 — Changing a running estate).
+// Halls are numbered one after another, each taking maxPositions per declared row, as the DHCP
+// segment addressing numbers them (internal/adapter/dhcp, hallBase): a rack at position 1 of
+// hall-b's first row does not take the ports of the rack at position 1 of hall-a's. In a one-hall
+// estate the ordinal is row×16 + position − 1, as it always was.
+func (c *compiler) rackOrdinal(r *model.Rack) int {
+	rows := 0
+	for _, h := range c.m.Halls {
+		if h == r.Hall {
+			break
+		}
+		rows += len(h.Rows)
+	}
+	return (rows+r.Row.Index)*maxPositions + r.Position - 1
+}
 
 // maxPositions is the widest a row may be: rackOrdinal gives each row this many positions.
 const maxPositions = 16
@@ -84,6 +97,8 @@ func (c *compiler) fabrics() {
 		switch t.Spec.Generator {
 		case "clos":
 			c.genClos(f, place)
+		case "clos3":
+			c.genClos3(f, place)
 		case "rail":
 			c.genRail(f, place)
 		case "oob":
@@ -360,7 +375,7 @@ func (c *compiler) genOOB(f *model.Fabric, place *model.Rack, factory bool) {
 				per = 63
 			}
 			for i, m := range mgmt {
-				n := rackOrdinal(r)*2 + i
+				n := c.rackOrdinal(r)*2 + i
 				k := n / per
 				for len(aggs) <= k {
 					aggs = append(aggs, c.generated(f, place, fmt.Sprintf("oob-agg-%d", len(aggs)+1), aggProfile))
@@ -403,12 +418,65 @@ func appendRack(rs []*model.Rack, r *model.Rack) []*model.Rack {
 // genClos builds leafsPerRack leaves per rack and a spine tier; every frontend or
 // provisioning port goes to the rack's leaves, alternating, in a stable order.
 func (c *compiler) genClos(f *model.Fabric, place *model.Rack) {
-	L, S := intParam(f, "leafsPerRack", 2), intParam(f, "spines", 2)
-	leafProfile, spineProfile := strParam(f, "leaf"), strParam(f, "spine")
+	c.closLeaves(f, place, c.closSpines(f, place), 0)
+}
+
+// genClos3 is genClos with a core tier above the spines (generic/clos-3tier): `cores` core
+// switches in the placement rack, every spine cabled to every core. Spine s's uplink to core k is
+// the spine's port 128-k+1 counted down from its last (eth128 to core-1), core k's port to spine
+// s is its eth<s>; the leaves and their spine uplinks are clos-2tier's.
+func (c *compiler) genClos3(f *model.Fabric, place *model.Rack) {
+	K := intParam(f, "cores", 2)
+	coreProfile := strParam(f, "core")
+	var cores []*model.Device
+	for k := 1; k <= K; k++ {
+		cores = append(cores, c.generated(f, place, fmt.Sprintf("core-%d", k), coreProfile))
+	}
+	spines := c.closSpines(f, place)
+	for si, sp := range spines {
+		if sp == nil {
+			continue
+		}
+		top := len(ethPorts(sp))
+		for k, core := range cores {
+			if core == nil {
+				continue
+			}
+			up, down := sp.PortBy[fmt.Sprintf("eth%d", top-k)], core.PortBy[fmt.Sprintf("eth%d", si+1)]
+			if up == nil || down == nil || top-k <= 0 {
+				c.errf("fabric %s: %s has no uplink port for %s, or %s no port for it", f.Name, sp.Name, core.Name, core.Name)
+				continue
+			}
+			c.link(up, down, "cable", f.Name)
+		}
+	}
+	c.closLeaves(f, place, spines, K)
+}
+
+// ethPorts are a switch's front-panel ports, eth1 to ethN.
+func ethPorts(d *model.Device) []*model.Port {
+	var out []*model.Port
+	for i := 1; d.PortBy[fmt.Sprintf("eth%d", i)] != nil; i++ {
+		out = append(out, d.PortBy[fmt.Sprintf("eth%d", i)])
+	}
+	return out
+}
+
+// closSpines builds a Clos fabric's spine tier in the placement rack.
+func (c *compiler) closSpines(f *model.Fabric, place *model.Rack) []*model.Device {
+	S, spineProfile := intParam(f, "spines", 2), strParam(f, "spine")
 	var spines []*model.Device
 	for s := 1; s <= S; s++ {
 		spines = append(spines, c.generated(f, place, fmt.Sprintf("spine-%d", s), spineProfile))
 	}
+	return spines
+}
+
+// closLeaves builds leafsPerRack leaves per rack, cables the rack's ports to them and each leaf
+// to every spine; reserved is how many of each spine's last ports are its core uplinks.
+func (c *compiler) closLeaves(f *model.Fabric, place *model.Rack, spines []*model.Device, reserved int) {
+	L, S := intParam(f, "leafsPerRack", 2), len(spines)
+	leafProfile := strParam(f, "leaf")
 	roles := map[string]bool{}
 	for _, role := range strings.Fields(strParam(f, "roles")) {
 		switch role {
@@ -451,8 +519,8 @@ func (c *compiler) genClos(f *model.Fabric, place *model.Rack) {
 				if sp == nil {
 					continue
 				}
-				sport := fmt.Sprintf("eth%d", rackOrdinal(r)*L+li+1)
-				if sp.PortBy[sport] == nil {
+				sport := fmt.Sprintf("eth%d", c.rackOrdinal(r)*L+li+1)
+				if sp.PortBy[sport] == nil || (reserved > 0 && c.rackOrdinal(r)*L+li+1 > len(ethPorts(sp))-reserved) {
 					c.errf("rack %s: spine %s has no port %s", r.Name, sp.Name, sport)
 					continue
 				}

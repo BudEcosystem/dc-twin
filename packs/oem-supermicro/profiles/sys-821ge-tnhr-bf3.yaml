@@ -15,6 +15,7 @@ spec:
       count: 8
       model: "NVIDIA H100 80GB HBM3"
       memoryMiB: 81559   # what NVML reports (Mokka's hardware capture)
+      pci: { deviceID: "0x2330", subsystemID: "0x16c1" }   # GH100 [H100 SXM5 80GB], NVIDIA's board (D92)
       maxW: 700
       ports: [{ name: link, kind: scale-up, technology: nvlink, lanes: 7 }]
     - { name: nic, kind: nic, count: 8, model: "400G scale-out NIC" }
@@ -25,7 +26,7 @@ spec:
     - { name: fan, kind: fan, count: 10, model: "fan module" }
     - { name: nvme, kind: drive, count: 8, model: "NVMe 3.84 TB" }
     - { name: tpm, kind: tpm, count: 1, model: "TPM 2.0" }
-  bmc: { dialect: oem-supermicro/redfish, ipmi: true }
+  bmc: { dialect: oem-supermicro/redfish, ipmi: true, console: sol }
   ports:
     - { name: bmc0, kind: ethernet, speed: 1G, role: management }
     - { name: "nic-{0..7}", kind: infiniband, speed: 400G, role: scale-out }
@@ -40,9 +41,16 @@ spec:
     - { name: cpu-max, quantity: temperature, unit: C, warn: 90, crit: 100, source: cpu-max }
     - { name: power, quantity: power, unit: W, source: power }
   firmware:
-    - { component: bmc, baseline: "7.10.30.00", applyOn: reset }
+    - { component: bmc, baseline: "11.01.01", applyOn: reset }
     - { component: bios, baseline: "2.3.5", applyOn: reset }
-  behaviours: { power: { onSeconds: 45, offSeconds: 12 }, boot: { postSeconds: 150 }, bmc: { bootSeconds: 90 } }
+    # the HGX baseboard's parts and the scale-out NICs, at the captured tree's levels (D109); a
+    # GPU's or NVSwitch's image activates at the baseboard's power cycle, a ConnectX's at a reset
+    - { component: gpu, baseline: "96.00.61.00.01", applyOn: ac-cycle }
+    - { component: nvswitch, baseline: "96.10.35.00.01", applyOn: ac-cycle }
+    - { component: nic, baseline: "28.37.10.14", applyOn: reset }
+  # dpuStandby: the BlueField-3 keeps running on the chassis's standby power while the host is off,
+  # so its Arm OS (NICo's forge-dpu-agent, HBN's BGP to the leaf) keeps reporting (D103)
+  behaviours: { power: { onSeconds: 45, offSeconds: 12, dpuStandby: true }, boot: { postSeconds: 150 }, bmc: { bootSeconds: 90 } }
   faults: [generic/power, generic/bmc, generic/thermal, generic/link, generic/firmware, nvidia/xid, generic/storage]
   fidelity: { model: {}, vm: { arch: x86_64, firmware: uefi, tpm: true, cost: { ramGB: 8, vcpu: 4 } } }
   kubernetes: { resources: { "nvidia.com/gpu": 8 } }

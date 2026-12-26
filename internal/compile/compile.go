@@ -37,7 +37,7 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("estate refused (%d problems):\n  - %s", len(e.Problems), strings.Join(e.Problems, "\n  - "))
 }
 
-var coreTemplates = map[string]string{"clos-2tier": "generic/clos-2tier", "clos-3tier": "generic/clos-2tier", "rail-optimised": "generic/rail-optimised", "oob-flat": "generic/oob-flat"}
+var coreTemplates = map[string]string{"clos-2tier": "generic/clos-2tier", "clos-3tier": "generic/clos-3tier", "rail-optimised": "generic/rail-optimised", "oob-flat": "generic/oob-flat"}
 
 type compiler struct {
 	est      *schema.Estate
@@ -53,9 +53,10 @@ type compiler struct {
 }
 
 type override struct {
-	sel   *selector.Selector
-	level string
-	os    string
+	sel       *selector.Selector
+	level     string
+	os        string
+	mem, cpus int
 }
 
 func (c *compiler) errf(f string, a ...any)  { c.errs = append(c.errs, fmt.Sprintf(f, a...)) }
@@ -118,7 +119,16 @@ func Compile(est *schema.Estate, reg *pack.Registry, opt Options) (*Result, erro
 		if o.OS != "" && o.OS != "twin" && o.OS != "stack" {
 			c.errf("fidelity.overrides %q: os %q: twin or stack", o.Select, o.OS)
 		}
-		c.over = append(c.over, &override{sel: sel, level: o.Level, os: o.OS})
+		if o.MemoryMB < 0 || o.CPUs < 0 {
+			c.errf("fidelity.overrides %q: memoryMB and cpus are sizes, not negative", o.Select)
+		}
+		if (o.MemoryMB > 0 || o.CPUs > 0) && o.Level != "vm" {
+			c.errf("fidelity.overrides %q: memoryMB and cpus size vm guests; level is %q", o.Select, o.Level)
+		}
+		if o.MemoryMB > 0 && o.MemoryMB < 256 {
+			c.errf("fidelity.overrides %q: memoryMB %d: at least 256", o.Select, o.MemoryMB)
+		}
+		c.over = append(c.over, &override{sel: sel, level: o.Level, os: o.OS, mem: o.MemoryMB, cpus: o.CPUs})
 	}
 	for _, f := range sp.Facility.Power.Feeds {
 		c.m.Feeds[f.Name] = &model.Feed{Name: f.Name, Path: site.Name + "/facility/power/" + f.Name, CapacityW: f.CapacityW, Up: true}
@@ -503,23 +513,32 @@ func (c *compiler) layoutRack(r *model.Rack) {
 
 // ---------------------------------------------------------------- devices
 
-func (c *compiler) fidelity(path string, d *model.Device, inherit *model.Device) (string, string) {
-	level, os := c.est.Spec.Fidelity.Default, ""
+// fidelity is a device's level and in-host OS: the last matching override's, else its parent's,
+// else the default. A vm guest's size (D85) is the last matching override's that names it;
+// the size goes with the level, so a device the last match leaves off vm has none.
+func (c *compiler) fidelity(path string, d *model.Device, inherit *model.Device) (level, os string, mem, cpus int) {
+	level = c.est.Spec.Fidelity.Default
 	if inherit != nil {
-		level, os = inherit.Fidelity, inherit.OS
+		level, os, mem, cpus = inherit.Fidelity, inherit.OS, inherit.VMMemoryMB, inherit.VMCPUs
 	}
 	for _, o := range c.over {
 		if o.sel.MatchPath(path) && o.sel.MatchAttrs(d.Attr) {
 			level, os = o.level, o.os
+			if o.mem > 0 {
+				mem = o.mem
+			}
+			if o.cpus > 0 {
+				cpus = o.cpus
+			}
 		}
 	}
 	if level == "vm" && os == "" {
 		os = "twin"
 	}
 	if level != "vm" {
-		os = ""
+		os, mem, cpus = "", 0, 0
 	}
-	return level, os
+	return level, os, mem, cpus
 }
 
 func (c *compiler) newDevice(r *model.Rack, hall *model.Hall, parentPath, name string, p *schema.DeviceProfile, parent *model.Device) *model.Device {
@@ -534,7 +553,7 @@ func (c *compiler) newDevice(r *model.Rack, hall *model.Hall, parentPath, name s
 	if parent != nil {
 		d.Rack = nil
 	}
-	d.Fidelity, d.OS = c.fidelity(path, d, parent)
+	d.Fidelity, d.OS, d.VMMemoryMB, d.VMCPUs = c.fidelity(path, d, parent)
 	if _, ok := p.Spec.Fidelity[d.Fidelity]; !ok {
 		c.errf("%s: profile %s does not support fidelity %s", path, p.Metadata.Name, d.Fidelity)
 	}
@@ -598,7 +617,7 @@ func (c *compiler) newDevice(r *model.Rack, hall *model.Hall, parentPath, name s
 		for i := 0; i < cs.Count; i++ {
 			cname := fmt.Sprintf("%s-%0*d", cs.Name, cs.Pad, i)
 			comp := &model.Component{Path: path + "/" + cname, Name: cname, Group: cs.Name, Kind: cs.Kind, Model: cs.Model,
-				Vendor: cs.Vendor, Index: i, Device: d, MaxW: cs.MaxW, MemoryMiB: accelMemoryMiB(cs), SerialShare: cs.SerialShare, State: model.ComponentState{Counters: map[string]float64{}}}
+				Vendor: cs.Vendor, Index: i, Device: d, MaxW: cs.MaxW, MemoryMiB: accelMemoryMiB(cs), SerialShare: cs.SerialShare, PCI: cs.PCI, State: model.ComponentState{Counters: map[string]float64{}}}
 			d.Components = append(d.Components, comp)
 			switch cs.Kind {
 			case "drive":
@@ -977,24 +996,54 @@ func (c *compiler) networks() {
 		} else if ns.DHCP == "stack" && ns.Role != "service" {
 			c.errf("network %s: a relayed network names no fabric", name)
 		}
-		n := &model.Network{Name: name, Role: ns.Role, CIDR: ns.CIDR, DHCP: ns.DHCP, Fabric: ns.Fabric, Server: ns.Server}
+		switch ns.Purpose {
+		case "":
+		case "bmc", "switch-management":
+			if ns.Role != "management" {
+				c.errf("network %s: purpose %s is for a management network; role is %q", name, ns.Purpose, ns.Role)
+			}
+		default:
+			c.errf("network %s: purpose %q: bmc or switch-management", name, ns.Purpose)
+		}
+		n := &model.Network{Name: name, Role: ns.Role, CIDR: ns.CIDR, DHCP: ns.DHCP, Fabric: ns.Fabric, Server: ns.Server, Purpose: ns.Purpose}
 		roleNets[ns.Role] = append(roleNets[ns.Role], name)
 		c.m.Networks[name] = n
 	}
 	for role, nets := range roleNets {
 		if len(nets) > 1 {
 			// a role maps to at most one network per rack: the fabrics must select disjoint racks
+			// except two management networks splitting its management ports by purpose (D94)
 			seen := map[string]string{}
 			for _, nn := range nets {
-				f := c.m.Fabrics[c.m.Networks[nn].Fabric]
+				n := c.m.Networks[nn]
+				f := c.m.Fabrics[n.Fabric]
 				if f == nil {
 					continue
 				}
 				for _, r := range f.Racks {
-					if prev, dup := seen[r.Path]; dup {
+					key := r.Path + "|" + n.Purpose
+					if prev, dup := seen[key]; dup {
 						c.errf("rack %s: role %s maps to two networks (%s, %s)", r.Name, role, prev, nn)
 					}
-					seen[r.Path] = nn
+					seen[key] = nn
+				}
+			}
+			for _, nn := range nets {
+				n := c.m.Networks[nn]
+				f := c.m.Fabrics[n.Fabric]
+				if f == nil || n.Purpose != "" {
+					continue
+				}
+				for _, other := range nets {
+					o := c.m.Networks[other]
+					if of := c.m.Fabrics[o.Fabric]; o.Purpose != "" && of != nil {
+						for _, r := range f.Racks {
+							if rackIn(of.Racks, r) {
+								c.errf("rack %s: network %s takes all its management ports, and %s those of purpose %s", r.Name, nn, other, o.Purpose)
+								break
+							}
+						}
+					}
 				}
 			}
 		}
@@ -1006,6 +1055,9 @@ func (c *compiler) networks() {
 			}
 			for _, nn := range roleNets[p.Role] {
 				n := c.m.Networks[nn]
+				if n.Purpose != "" && n.Purpose != mgmtPurpose(d) {
+					continue // the other of the rack's two management networks takes it (D94)
+				}
 				f := c.m.Fabrics[n.Fabric]
 				r := d.RackOf()
 				if f == nil || r == nil || rackIn(f.Racks, r) || len(roleNets[p.Role]) == 1 {
@@ -1017,6 +1069,16 @@ func (c *compiler) networks() {
 		}
 	}
 	c.overlayNetworks(overlays)
+}
+
+// mgmtPurpose is which of two management networks splitting a rack's management ports takes a
+// device's (D94): a switch's go to switch-management, every other device's (BMCs, PDUs, storage
+// systems) to bmc.
+func mgmtPurpose(d *model.Device) string {
+	if d.BaseClass == "switch" {
+		return "switch-management"
+	}
+	return "bmc"
 }
 
 // overlayNetworks are the networks that ride another's ports (spec.networks.<n>.overlay): checked,
@@ -1297,8 +1359,8 @@ func (c *compiler) finish() {
 	for _, d := range c.m.Devices {
 		st := &d.State
 		st.Power = model.On
-		if initial == "off" {
-			st.Power = model.Off
+		if initial == "off" && !d.OnStandby() {
+			st.Power = model.Off // a DPU on its host's standby power runs while the host is off (D103)
 		}
 		st.AC, st.BMCUp = true, d.HasBMC()
 		st.Booted = "os"

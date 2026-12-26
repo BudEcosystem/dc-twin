@@ -458,6 +458,8 @@ func (r *day0Run) toolPlan(cabling string) day0.Plan {
 			Loopback: fmt.Sprintf("10.250.0.%d/32", i+1), RouterID: fmt.Sprintf("10.250.0.%d", i+1)}
 		if e.Role == "spine" {
 			s.ASN = 64600
+		} else if e.Role == "super-spine" {
+			s.ASN = 64599 // clos-3tier's cores: an AS of their own above the spines'
 		} else {
 			leaf++
 			s.ASN = 64600 + leaf

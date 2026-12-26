@@ -1,0 +1,55 @@
+#!/bin/sh
+# dctwin-ib (D106): tells the twin's stand-in mlx5_core what each HCA port is on the fabric. The
+# twin hands the machine its ports through fw_cfg (opt/dctwin/ib/ports: one line per port, its
+# GUID first); each line is written to the dctwin_ib attribute of the function whose node GUID
+# it names. Run at boot after the driver binds (dctwin-ib.service); on a machine that is not a
+# twin host there is no fw_cfg file and it does nothing.
+set -u
+F=/sys/firmware/qemu_fw_cfg/by_name/opt/dctwin/ib/ports/raw
+[ -r "$F" ] || modprobe qemu_fw_cfg 2>/dev/null
+[ -r "$F" ] || { echo "dctwin-ib: no fw_cfg file (not a twin host)"; exit 0; }
+# the distribution's mlx5_core, loaded before the layer was installed (its probe of the twin's
+# functions fails, or it holds them), gives way to the stand-in modprobe now resolves
+loaded=$(cat /sys/module/mlx5_core/srcversion 2>/dev/null)
+if [ -n "$loaded" ] && [ "$loaded" != "$(modinfo -F srcversion mlx5_core 2>/dev/null)" ]; then
+	modprobe -r mlx5_ib 2>/dev/null
+	modprobe -r mlx5_core 2>/dev/null || echo "dctwin-ib: the distribution's mlx5_core would not unload"
+fi
+modprobe mlx5_core || { echo "dctwin-ib: the stand-in mlx5_core did not load"; exit 1; }
+n=0
+for i in $(seq 1 50); do
+	ls /sys/class/infiniband/ 2>/dev/null | grep -q . && break
+	sleep 0.2
+done
+for d in /sys/class/infiniband/*; do
+	[ -w "$d/device/dctwin_ib" ] || continue
+	g=0x$(tr -d ':\n' <"$d/node_guid")
+	line=$(grep -i "^guid=$g " "$F" | head -n 1)
+	if [ -z "$line" ]; then
+		echo "dctwin-ib: $(basename "$d"): GUID $g is not in the twin's list"
+		continue
+	fi
+	printf '%s\n' "$line" >"$d/device/dctwin_ib" && n=$((n + 1))
+done
+# names in the order of the twin's list, the host's port order (nic-0 first): the kernel names
+# the functions in probe order, which across GPU bridges is not a host's PCI order, where mlx5_0
+# is nic-0's. Two passes through temporary names, since the names are swapped among themselves.
+if command -v rdma >/dev/null 2>&1; then
+	k=0
+	for d in /sys/class/infiniband/*; do
+		[ -w "$d/device/dctwin_ib" ] || continue
+		rdma dev set "$(basename "$d")" name "dctwin_tmp$k" && k=$((k + 1))
+	done
+	k=0
+	grep '^guid=' "$F" | while read -r guid _; do
+		g=${guid#guid=0x}
+		for d in /sys/class/infiniband/dctwin_tmp*; do
+			[ -e "$d" ] || continue
+			[ "$(tr -d ':\n' <"$d/node_guid")" = "$g" ] && rdma dev set "$(basename "$d")" name "mlx5_$k"
+		done
+		k=$((k + 1))
+	done
+else
+	echo "dctwin-ib: no rdma tool (iproute2): names stay in probe order"
+fi
+echo "dctwin-ib: $n HCA ports described"

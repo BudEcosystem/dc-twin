@@ -322,3 +322,49 @@ func TestStorageExportersServeTheModelsDrives(t *testing.T) {
 		t.Fatalf("after a drive failure node_nvme_info has %d drives", n)
 	}
 }
+
+// An NVL tray's GPUs carry NVLink series a TELEM07-01 script can count links by: bandwidth and
+// the error totals dcgm-exporter's counters file names, every GPU healthy at the start.
+func TestDCGMServesNVLinkSeries(t *testing.T) {
+	tw, a := upLab(t)
+	tray := endpoint(t, a, "a01/compute-tray-07")
+	fams, _, err := Scrape(tray.Local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"DCGM_FI_DEV_NVLINK_BANDWIDTH_TOTAL", "DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_COUNT_TOTAL",
+		"DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_COUNT_TOTAL", "DCGM_FI_DEV_NVLINK_REPLAY_ERROR_COUNT_TOTAL", "DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_COUNT_TOTAL"} {
+		f := fams[name]
+		if f == nil || len(f.Metric) != len(tray.accels) {
+			t.Fatalf("%s: %v", name, f)
+		}
+		for _, m := range f.Metric {
+			if valueOf(m) != 0 {
+				t.Fatalf("%s on a healthy tray: %v", name, m)
+			}
+		}
+	}
+	// a lane-down fault counts one recovery error, and its repair does not take it back
+	if _, err := tw.Engine.Inject(tray.accels[0].c.Path, "nvidia/nvlink/lane-down", nil, "lane", testSrc); err != nil {
+		t.Fatal(err)
+	}
+	recoveries := func() (n float64) {
+		fams, _, err := Scrape(tray.Local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range fams["DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_COUNT_TOTAL"].Metric {
+			n += valueOf(m)
+		}
+		return n
+	}
+	if n := recoveries(); n != 1 {
+		t.Fatalf("recovery errors after a lane went down: %v", n)
+	}
+	if n, err := tw.Engine.Clear("lane", "", testSrc); err != nil || n != 1 {
+		t.Fatalf("cleared %d, %v", n, err)
+	}
+	if n := recoveries(); n != 1 {
+		t.Fatalf("recovery errors after the repair: %v; a counter does not go back", n)
+	}
+}

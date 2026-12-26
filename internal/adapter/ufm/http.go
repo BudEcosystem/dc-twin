@@ -118,6 +118,8 @@ func canonical(method, rest string) string {
 		return "inventory.read"
 	case rest == "app/smconf", strings.HasPrefix(rest, "resources/ports"), strings.HasPrefix(rest, "resources/pkeys"):
 		return "network.read"
+	case strings.HasPrefix(rest, "app/logs/"):
+		return "log.read"
 	}
 	return "other"
 }
@@ -130,6 +132,10 @@ func (s *server) route(w http.ResponseWriter, r *http.Request, rest, user string
 		writeJSON(w, http.StatusOK, map[string]string{"ufm_release_version": s.a.cfg.Version})
 	case rest == "app/smconf" && m == http.MethodGet:
 		writeJSON(w, http.StatusOK, s.sm)
+	case rest == "app/logs/history_events" && m == http.MethodGet:
+		s.historyEvents(w, r)
+	case len(parts) == 3 && parts[0] == "app" && parts[1] == "logs" && logTypes[parts[2]] && m == http.MethodGet:
+		s.textLog(w, r, parts[2])
 	case rest == "app/tokens" && m == http.MethodGet:
 		s.listTokens(w, user)
 	case rest == "app/tokens" && m == http.MethodPost:
@@ -546,6 +552,14 @@ func (s *server) addGUIDs(w http.ResponseWriter, r *http.Request, set bool) {
 		}
 		p.Members[g] = &member{Membership: m, Index0: index0}
 	}
+	if s.st.Partitions[ks] == nil {
+		s.pkeyEventLocked(evPKeyAdd, ks, fmt.Sprintf("partition %s (%s) added", ks, p.Name))
+	}
+	verb := "added to"
+	if set {
+		verb = "set as the members of"
+	}
+	s.pkeyEventLocked(evPKeyGUIDs, ks, fmt.Sprintf("%d GUIDs %s partition %s: %s", len(guids), verb, ks, strings.Join(guids, ", ")))
 	s.st.Partitions[ks] = p
 	s.touchLocked()
 	writeOK(w)
@@ -582,6 +596,11 @@ func (s *server) createPKey(w http.ResponseWriter, r *http.Request) {
 	if b.Index0 != nil {
 		p.Index0 = *b.Index0
 	}
+	if s.st.Partitions[ks] == nil {
+		s.pkeyEventLocked(evPKeyAdd, ks, fmt.Sprintf("partition %s (%s) added", ks, p.Name))
+	} else {
+		s.pkeyEventLocked(evPKeyMod, ks, fmt.Sprintf("partition %s (%s) updated", ks, p.Name))
+	}
 	s.st.Partitions[ks] = p
 	s.touchLocked()
 	writeOK(w)
@@ -607,8 +626,10 @@ func (s *server) removeGUIDs(w http.ResponseWriter, raw string, guids []string) 
 	for _, g := range guids {
 		delete(p.Members, normGUID(g))
 	}
+	s.pkeyEventLocked(evPKeyGUIDs, ks, fmt.Sprintf("%d GUIDs removed from partition %s: %s", len(guids), ks, strings.Join(guids, ", ")))
 	if key != DefaultPKey && len(p.Members) == 0 {
 		delete(s.st.Partitions, ks)
+		s.pkeyEventLocked(evPKeyDel, ks, fmt.Sprintf("partition %s removed: no member left", ks))
 	}
 	s.touchLocked()
 	writeOK(w)
@@ -632,6 +653,7 @@ func (s *server) deletePKey(w http.ResponseWriter, raw string) {
 		return
 	}
 	delete(s.st.Partitions, ks)
+	s.pkeyEventLocked(evPKeyDel, ks, fmt.Sprintf("partition %s removed", ks))
 	s.touchLocked()
 	writeOK(w)
 }
@@ -665,6 +687,7 @@ func (s *server) updateQoS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.QoS = q
+	s.pkeyEventLocked(evPKeyMod, pkeyString(key), fmt.Sprintf("partition %s QoS: mtu_limit %d, service_level %d, rate_limit %v", pkeyString(key), q.MTULimit, q.ServiceLevel, q.RateLimit))
 	s.touchLocked()
 	writeOK(w)
 }

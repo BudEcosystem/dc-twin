@@ -67,14 +67,20 @@ type Interface struct {
 	PeerAddr string `json:"peerAddress,omitempty"`
 	PeerASN  uint32 `json:"peerAsn,omitempty"`
 	Vlan     string `json:"vlan,omitempty"` // an access port's VLAN, Vlan<id>
+	// Routes are a service port's prefixes behind its host (peerAddress): routed to it
+	// statically and announced into BGP (D99)
+	Routes []string `json:"routes,omitempty"`
 }
 
 // Vlan is an access segment of the design: its gateway and the servers its relay forwards to.
 type Vlan struct {
-	Name    string   `json:"name"` // Vlan<id>
-	ID      int      `json:"id"`
-	Network string   `json:"network"`
-	Gateway string   `json:"gateway"` // the gateway with the segment's prefix length
+	Name    string `json:"name"` // Vlan<id>
+	ID      int    `json:"id"`
+	Network string `json:"network"`
+	Gateway string `json:"gateway"` // the gateway with the segment's prefix length
+	// Purpose is the segment's network's when two networks split a rack's management ports
+	// (D94): bmc (BMCs, PDUs, storage systems) or switch-management (the switches' eth0)
+	Purpose string   `json:"purpose,omitempty"`
 	Relay   []string `json:"relay,omitempty"`
 	Ports   []string `json:"ports,omitempty"` // as the NOS names them
 }
@@ -99,6 +105,12 @@ type MgmtNet struct {
 	Rack    string `json:"rack"`
 	Prefix  string `json:"prefix"`
 	Gateway string `json:"gateway"`
+	Purpose string `json:"purpose,omitempty"` // as Vlan's (D94)
+	// GatewaySwitch is the switch that holds the gateway and relays the segment (empty: the
+	// twin's relay on a model switch); Switches the factory switches whose management ports
+	// lease on it, by hostname (D97)
+	GatewaySwitch string   `json:"gatewaySwitch,omitempty"`
+	Switches      []string `json:"switches,omitempty"`
 }
 
 // Observed is what the twin read from one switch, from the switch itself (the NOS observer).

@@ -83,8 +83,10 @@ type nic struct {
 	mac   net.HardwareAddr
 	cable *memCable
 	port  *netsim.HostPort
-	st    *stack.Stack
-	link  *channel.Endpoint
+	// shared is the NIC's share of a real switch's port (newSharedNIC), in place of port
+	shared netsim.SharedCable
+	st     *stack.Stack
+	link   *channel.Endpoint
 
 	dhcp chan []byte // DHCP replies to the guest's port 68
 
@@ -95,6 +97,21 @@ type nic struct {
 
 // newNIC makes a NIC with mac cabled to a switch port that cfg describes.
 func newNIC(mac net.HardwareAddr, cfg netsim.HostPortConfig) (*nic, error) {
+	n, err := newGuestNIC(mac)
+	if err != nil {
+		return nil, err
+	}
+	cfg.MAC = mac
+	hp, err := netsim.NewHostPort(n.cable, cfg)
+	if err != nil {
+		return nil, err
+	}
+	n.port = hp
+	go n.toPortLoop()
+	return n, nil
+}
+
+func newGuestNIC(mac net.HardwareAddr) (*nic, error) {
 	n := &nic{mac: mac, dhcp: make(chan []byte, 16)}
 	n.cable = &memCable{toPort: make(chan []byte, 256), closed: make(chan struct{}), toGuest: n.fromPort}
 	n.st = stack.New(stack.Options{
@@ -105,13 +122,46 @@ func newNIC(mac net.HardwareAddr, cfg netsim.HostPortConfig) (*nic, error) {
 	if terr := n.st.CreateNIC(guestNIC, ethernet.New(n.link)); terr != nil {
 		return nil, fmt.Errorf("guest NIC: %s", terr)
 	}
-	cfg.MAC = mac
-	hp, err := netsim.NewHostPort(n.cable, cfg)
+	return n, nil
+}
+
+// newSharedNIC makes a NIC with mac on a share of a real switch's port (D95): its frames leave
+// the port as they are, so the switch relays its DHCP and routes its traffic; no twin relay or
+// gateway is in the path.
+func newSharedNIC(mac net.HardwareAddr, port netsim.SharedCable) (*nic, error) {
+	n, err := newGuestNIC(mac)
 	if err != nil {
 		return nil, err
 	}
-	n.port = hp
+	n.shared = port
 	go n.toPortLoop()
+	// the guest's frames to the port, and the port's to the guest
+	go func() {
+		buf := make([]byte, 65536)
+		for {
+			k, err := n.cable.ReadFrame(buf)
+			if err != nil {
+				return
+			}
+			if port.WriteFrame(buf[:k]) != nil {
+				select {
+				case <-n.cable.closed:
+					return
+				default:
+				}
+			}
+		}
+	}()
+	go func() {
+		buf := make([]byte, 65536)
+		for {
+			k, err := port.ReadFrame(buf)
+			if err != nil {
+				return
+			}
+			n.fromPort(append([]byte(nil), buf[:k]...))
+		}
+	}()
 	return n, nil
 }
 
@@ -151,6 +201,9 @@ func (n *nic) close() {
 	n.cable.close()
 	if n.port != nil {
 		n.port.Close()
+	}
+	if n.shared != nil {
+		n.shared.Close()
 	}
 	n.st.Close()
 }
@@ -277,7 +330,7 @@ func (n *nic) configure(l *lease) {
 	awp := tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4(l.addr.Addr().As4()), PrefixLen: l.addr.Bits()}
 	_ = n.st.AddProtocolAddress(guestNIC, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: awp}, stack.AddressProperties{})
 	gw := l.router
-	if !gw.IsValid() {
+	if !gw.IsValid() && n.port != nil {
 		gw = n.port.Gateway().Addr()
 	}
 	routes := []tcpip.Route{{Destination: subnetOf(l.addr), NIC: guestNIC}}

@@ -2,9 +2,11 @@ package tap
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -363,5 +365,339 @@ func TestPlanDSXDay0(t *testing.T) {
 	}
 	if t.Failed() {
 		t.Logf("leaf:\n%s", leaf)
+	}
+}
+
+// Every BlueField has a hostname of its own: a sub-device is named after its parent
+// ("<rack>-<server>-bf3-0"), so a rack of servers with BlueFields writes one cabling.csv row
+// name per BlueField, and a switch keeps "<rack>-<name>".
+func TestDay0DesignNamesEachBlueField(t *testing.T) {
+	b, err := os.ReadFile("../../../../examples/estates/supermicro-nico-dpu.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = []byte(strings.NewReplacer("servers: 1", "servers: 3", "HBN_BINARIES", "/opt/hbn", "SVC_NS", "dctwin-svc-test").Replace(string(b)))
+	var est schema.Estate
+	if err := schema.Decode(b, &est); err != nil {
+		t.Fatal(err)
+	}
+	m := compileModelFor(t, &est, "x86_64")
+	p, err := BuildPlan(m, &est, nil, "x86_64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := p.Day0Design(m)
+	bf := map[string]bool{}
+	for _, c := range d.Cables {
+		for _, n := range []string{c.ADevice, c.BDevice} {
+			if strings.Contains(n, "bf3") {
+				bf[n] = true
+			}
+		}
+	}
+	var got []string
+	for n := range bf {
+		got = append(got, n)
+	}
+	sort.Strings(got)
+	if want := "b01-server-01-bf3-0 b01-server-02-bf3-0 b01-server-03-bf3-0"; strings.Join(got, " ") != want {
+		t.Errorf("BlueFields in the cabling: %v, want %s", got, want)
+	}
+	hosts := map[string]bool{}
+	for _, s := range d.Switches {
+		hosts[s.Hostname] = true
+	}
+	if !hosts["a10-spine-1"] || !hosts["b01-leaf-b01-1"] {
+		t.Errorf("switch hostnames changed: %v", hosts)
+	}
+	for _, sp := range p.Switches {
+		if sp.NOS.Name == nos.HBN && sp.Config.Hostname != "b01-server-01-bf3-0" {
+			t.Errorf("HBN of %s is named %s", sp.Device.Path, sp.Config.Hostname)
+		}
+	}
+	// cabling.csv and the NetBox export name the same BlueFields
+	dir := t.TempDir()
+	if err := day0.WriteInputs(dir, d); err != nil {
+		t.Fatal(err)
+	}
+	// (the NetBox export describes a switch port by its peer where the peer is a NOS: here the
+	// one BlueField whose HBN is emulated, under the vm server)
+	for f, names := range map[string][]string{"cabling.csv": got, "netbox/interfaces.csv": {"b01-server-01-bf3-0"}} {
+		data, err := os.ReadFile(filepath.Join(dir, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range names {
+			if !strings.Contains(string(data), n) {
+				t.Errorf("%s does not name %s:\n%s", f, n, data)
+			}
+		}
+		if strings.Contains(string(data), "b01-bf3-0") {
+			t.Errorf("%s names a BlueField by its rack alone:\n%s", f, data)
+		}
+	}
+}
+
+// D86: with HBN, a leaf's unnumbered session to a BlueField names its peer by the BlueField's
+// physical port (p0, p1), as cabling.csv does, not by HBN's interface (p0_if): every peer the
+// design gives a switch interface is one end of one of its cables.
+func TestDay0DesignNamesBlueFieldPeersByPhysicalPort(t *testing.T) {
+	est := loadEstate(t, "tap-dpu.yaml")
+	m := compileModelFor(t, est, "x86_64")
+	p, err := BuildPlan(m, est, nil, "x86_64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := p.Day0Design(m)
+	ends := map[string]bool{}
+	for _, c := range d.Cables {
+		for _, e := range [][3]string{{c.ADevice, c.APort, c.AIf}, {c.BDevice, c.BPort, c.BIf}} {
+			ends[e[0]+":"+e[1]] = true
+			if e[2] != "" {
+				ends[e[0]+":"+e[2]] = true
+			}
+		}
+	}
+	var dpuPeers int
+	for _, s := range d.Switches {
+		for _, it := range s.Interfaces {
+			if it.Peer == "" {
+				continue
+			}
+			if strings.HasSuffix(it.Peer, "_if") {
+				t.Errorf("%s %s: peer %s is HBN's interface name", s.Hostname, it.Name, it.Peer)
+			}
+			if !ends[it.Peer] {
+				t.Errorf("%s %s: peer %s is no cable end in cabling.csv", s.Hostname, it.Name, it.Peer)
+			}
+			if strings.Contains(it.Peer, "bf3") {
+				dpuPeers++
+			}
+		}
+	}
+	if dpuPeers == 0 {
+		t.Fatal("the design names no BlueField peer")
+	}
+}
+
+// D94: two management networks split a rack's management ports by purpose. The switches'
+// management ports stay on switch-management; every BMC goes to the bmc network, a VLAN of its
+// own on the rack's management switch (2000 + the segment's index), relayed to its own server.
+// The design names each VLAN's purpose, so a site's day 0 relays each to its own DHCP.
+func TestDay0DesignSplitsBMCsFromSwitchManagement(t *testing.T) {
+	b, err := os.ReadFile("../../../../examples/estates/dsx-day0.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "dctwin-day0"), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b = []byte(strings.ReplaceAll(string(b), "day0Binaries: ./bin", "day0Binaries: "+bin))
+	var est schema.Estate
+	if err := schema.Decode(b, &est); err != nil {
+		t.Fatal(err)
+	}
+	oob := est.Spec.Networks["oob"]
+	oob.Purpose, oob.Server = "switch-management", "10.95.0.11:67"
+	est.Spec.Networks["oob"] = oob
+	bmc := oob
+	bmc.Purpose, bmc.CIDR, bmc.Server = "bmc", "10.31.0.0/16", "10.95.0.10:67"
+	est.Spec.Networks["bmc"] = bmc
+	m := compileModel(t, &est)
+	for _, n := range []string{"oob", "bmc"} {
+		for _, p := range m.Networks[n].Ports {
+			if sw := p.Device.BaseClass == "switch"; sw != (n == "oob") {
+				t.Errorf("%s %s is on network %s", p.Device.Path, p.Name, n)
+			}
+		}
+	}
+	if len(m.Networks["bmc"].Ports) == 0 {
+		t.Fatal("no port is on the bmc network")
+	}
+	p, err := BuildPlan(m, &est, nil, "x86_64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := p.Day0Design(m)
+	var sawBMC, sawSwitch bool
+	for _, s := range d.Switches {
+		for _, v := range s.Vlans {
+			switch v.Purpose {
+			case "bmc":
+				sawBMC = true
+				if v.ID < 2000 || v.ID >= 3000 || !strings.HasPrefix(v.Gateway, "10.31.") || strings.Join(v.Relay, ",") != "10.95.0.10" {
+					t.Errorf("%s: bmc VLAN %+v", s.Hostname, v)
+				}
+			case "switch-management":
+				sawSwitch = true
+				if v.ID < 1000 || v.ID >= 2000 || !strings.HasPrefix(v.Gateway, "10.30.") || strings.Join(v.Relay, ",") != "10.95.0.11" {
+					t.Errorf("%s: switch-management VLAN %+v", s.Hostname, v)
+				}
+			default:
+				t.Errorf("%s: VLAN %s has no purpose", s.Hostname, v.Name)
+			}
+		}
+		if s.Hostname == "r01-mgmt-switch" {
+			var bmcVlan bool
+			for _, v := range s.Vlans {
+				bmcVlan = bmcVlan || v.Purpose == "bmc" && len(v.Ports) > 0
+			}
+			if !bmcVlan {
+				t.Errorf("r01-mgmt-switch: no bmc VLAN with ports: %+v", s.Vlans)
+			}
+		}
+	}
+	if !sawBMC || !sawSwitch {
+		t.Errorf("bmc VLAN %v, switch-management VLAN %v", sawBMC, sawSwitch)
+	}
+	for _, mn := range d.Mgmt {
+		if mn.Purpose != "switch-management" {
+			t.Errorf("a switch's management network %+v", mn)
+		}
+	}
+	if t.Failed() {
+		for _, s := range d.Switches {
+			t.Logf("%s: %+v", s.Hostname, s.Vlans)
+		}
+	}
+}
+
+// Each switch-management gateway is on one real switch (D97). In the NCP site's estate the OOB
+// aggregation switch serves every rack management switch's own port, and each rack management
+// switch its rack's leaves, spine and core: the rack switches keep their racks' /24s, and the
+// aggregation switch serves the rack switches on one VLAN of its own, from the top of the CIDR,
+// relayed to the same server. The design names each management network's gateway switch and the
+// switches that lease on it.
+func TestEachManagementGatewayIsOnOneSwitch(t *testing.T) {
+	b, err := os.ReadFile("../../../../examples/estates/dsx-ncp-hgx.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = []byte(strings.ReplaceAll(string(b), "HBN_BINARIES", t.TempDir()))
+	var est schema.Estate
+	if err := schema.Decode(b, &est); err != nil {
+		t.Fatal(err)
+	}
+	m := compileModel(t, &est)
+	p, err := BuildPlan(m, &est, nil, "x86_64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := p.Day0Design(m)
+	held := map[string][]string{}
+	var agg []string
+	for _, s := range d.Switches {
+		for _, v := range s.Vlans {
+			held[v.Gateway] = append(held[v.Gateway], s.Hostname+" "+v.Name)
+			if s.Hostname == "n01-oob-agg-1" && v.Purpose == "switch-management" {
+				agg = append(agg, fmt.Sprintf("%s %s %v %v", v.Name, v.Gateway, v.Ports, v.Relay))
+			}
+		}
+	}
+	for gw, on := range held {
+		if len(on) > 1 {
+			t.Errorf("gateway %s is on %v", gw, on)
+		}
+	}
+	// the shared uplink segment, and rack c01's own: the NVL72 rack has no switch with a management
+	// port inside it, so its segment holds only its management switches' eth0s, on this switch
+	shared := false
+	for _, a := range agg {
+		shared = shared || strings.HasPrefix(a, "Vlan1255 10.30.255.1/24 ")
+		if !strings.HasSuffix(a, "[10.95.0.11]") {
+			t.Errorf("an aggregation switch-management VLAN not relayed to the site's Kea: %s", a)
+		}
+	}
+	if !shared || len(agg) != 2 {
+		t.Fatalf("the aggregation switch's switch-management VLANs: %v; want Vlan1255 at 10.30.255.1/24 and rack c01's", agg)
+	}
+	var mine *day0.MgmtNet
+	for i, mn := range d.Mgmt {
+		if mn.GatewaySwitch == "n01-oob-agg-1" && mn.Prefix == "10.30.255.0/24" {
+			mine = &d.Mgmt[i]
+		}
+		if mn.GatewaySwitch == "n01-oob-agg-1" && mn.Rack == "site-1/hall-b/c01" && !slices.Contains(mn.Switches, "c01-mgmt-switch-2") {
+			t.Errorf("c01's switch-management network: %+v", mn)
+		}
+		if mn.GatewaySwitch == "a01-mgmt-switch" && (mn.Prefix != "10.30.0.0/24" || !slices.Contains(mn.Switches, "a01-leaf-a01-1")) {
+			t.Errorf("a01's management network: %+v", mn)
+		}
+	}
+	if mine == nil || mine.Prefix != "10.30.255.0/24" || mine.Gateway != "10.30.255.1" || !slices.Contains(mine.Switches, "a01-mgmt-switch") || !slices.Contains(mine.Switches, "b01-mgmt-switch") {
+		t.Fatalf("the aggregation switch's management network: %+v", mine)
+	}
+	addrs := day0.NVCMMgmtAddrs(d)
+	if a := addrs["a01-mgmt-switch"]; a != "" && !strings.HasPrefix(a, "10.30.255.") {
+		t.Errorf("NVCM reserves %s for a01-mgmt-switch, off the segment it leases on", a)
+	}
+}
+
+// A service port names its host and the prefixes behind it, so the site can route them (D99):
+// the spine's port toward dsx-site carries the site cluster's pool, the harness's none.
+func TestServicePortsNameWhatIsBehindThem(t *testing.T) {
+	b, err := os.ReadFile("../../../../examples/estates/dsx-ncp-hgx.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = []byte(strings.ReplaceAll(string(b), "HBN_BINARIES", t.TempDir()))
+	var est schema.Estate
+	if err := schema.Decode(b, &est); err != nil {
+		t.Fatal(err)
+	}
+	m := compileModel(t, &est)
+	p, err := BuildPlan(m, &est, nil, "x86_64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, s := range p.Day0Design(m).Switches {
+		for _, f := range s.Interfaces {
+			if f.Kind == "service" {
+				got[s.Hostname+" "+f.Name] = fmt.Sprintf("%s %s %v", f.Address, f.PeerAddr, f.Routes)
+			}
+		}
+	}
+	want := map[string]string{
+		"n01-spine-1 swp63":    "10.91.0.1/24 10.91.0.10 [10.95.0.0/24]",
+		"n01-spine-1 swp62":    "10.91.1.1/24 10.91.1.10 []",
+		"n01-oob-agg-1 swp127": "10.90.1.1/24 10.90.1.10 [10.95.0.0/24]",
+	}
+	for k, w := range want {
+		if got[k] != w {
+			t.Errorf("%s: %q, want %q (all: %v)", k, got[k], w, got)
+		}
+	}
+}
+
+// A management network wider than the VLAN id space still plans: its uplink segment, at the top of
+// the CIDR, takes a free id rather than one past 4094 (D97).
+func TestUplinkSegmentOfAWideNetworkHasAVlan(t *testing.T) {
+	b, err := os.ReadFile("../../../../examples/estates/dsx-ncp-hgx.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := strings.ReplaceAll(string(b), "HBN_BINARIES", t.TempDir())
+	s = strings.Replace(s, "cidr: 10.30.0.0/16", "cidr: 172.16.0.0/12", 1)
+	var est schema.Estate
+	if err := schema.Decode([]byte(s), &est); err != nil {
+		t.Fatal(err)
+	}
+	m := compileModel(t, &est)
+	p, err := BuildPlan(m, &est, nil, "x86_64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, sw := range p.Day0Design(m).Switches {
+		for _, v := range sw.Vlans {
+			if v.ID < 2 || v.ID > 4094 {
+				t.Errorf("%s: %s has id %d", sw.Hostname, v.Name, v.ID)
+			}
+			found = found || v.Gateway == "172.31.255.1/24"
+		}
+	}
+	if !found {
+		t.Fatal("no uplink segment at the top of 172.16.0.0/12")
 	}
 }

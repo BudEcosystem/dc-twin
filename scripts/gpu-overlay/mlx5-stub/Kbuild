@@ -1,0 +1,4 @@
+# The twin's stand-in for mlx5_core (D106): mlx5_core.ko from mlx5_stub.c, installed under
+# updates/ so it takes the place of the distribution's.
+obj-m := mlx5_core.o
+mlx5_core-y := mlx5_stub.o

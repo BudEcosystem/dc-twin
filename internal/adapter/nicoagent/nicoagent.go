@@ -352,7 +352,22 @@ func (a *Adapter) Report() adapter.Report {
 	a.upMu.Lock()
 	routed := a.uplink != nil
 	a.upMu.Unlock()
-	if !routed {
+	shared, other := 0, 0
+	for _, p := range a.order {
+		m := a.machines[p]
+		m.prepMu.Lock()
+		switch {
+		case m.nic != nil && m.nic.shared != nil:
+			shared++
+		case m.nic != nil:
+			other++
+		}
+		m.prepMu.Unlock()
+	}
+	if shared > 0 {
+		r.Lines = append(r.Lines, fmt.Sprintf("addressing: %d DPUs' out-of-band NICs share their BMC's port on a real NOS (D95): the switch relays their DHCP and routes their TCP from their own leases", shared))
+	}
+	if !routed && other > 0 {
 		r.Lines = append(r.Lines, "addressing: no routed site network; the machines' TCP reaches the stack's services from this host's loopback address, so a service that identifies a client by its source address (NICo's PXE service and DiscoverMachine) does not know them")
 	}
 	r.IsNot = []string{
@@ -616,4 +631,14 @@ func baseName(u string) string {
 		return u[i+1:]
 	}
 	return u
+}
+
+// portSharer is the substrate's port sharing when a real NOS serves the port ref (D95), else nil:
+// a model switch's segment has the twin relay, which takes a second client itself (D52).
+func (a *Adapter) portSharer(ref string) netsim.PortSharer {
+	if a.rt == nil || a.rt.Net == nil || a.rt.Net.L2 == nil || a.rt.Net.L2.NOS(ref) == "" {
+		return nil
+	}
+	sh, _ := a.rt.Net.L2.(netsim.PortSharer)
+	return sh
 }

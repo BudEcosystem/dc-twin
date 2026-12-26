@@ -402,7 +402,7 @@ func (r *Registry) Dialect(name string) (*schema.RedfishDialect, []string) {
 	for _, f := range []struct {
 		dst *string
 		src string
-	}{{&s.System, c.System}, {&s.Manager, c.Manager}, {&s.Chassis, c.Chassis}, {&s.BMCPort, c.BMCPort}} {
+	}{{&s.System, c.System}, {&s.Manager, c.Manager}, {&s.Chassis, c.Chassis}, {&s.BMCPort, c.BMCPort}, {&s.EventLog, c.EventLog}} {
 		if f.src != "" {
 			*f.dst = f.src
 		}

@@ -31,7 +31,7 @@ import (
 
 const usage = `dctwin — a datacenter twin
 
-  dctwin validate <estate.yaml>                 compile and validate; print the model's shape
+  dctwin validate [--allow-tcg] <estate.yaml>   compile and validate; print the model's shape
   dctwin check --stack <name> <estate.yaml>     capability verdicts for a stack (06)
   dctwin up <estate.yaml> [--state DIR] [--listen ADDR] [--adapters a,b] [--console DIR]
             [--token-file FILE] [--allow-remote-control]
@@ -131,15 +131,26 @@ func mustRegistry() *registryT {
 }
 
 func validate(args []string) error {
-	if len(args) != 1 {
-		return fmt.Errorf("validate <estate.yaml>")
+	// --allow-tcg as up takes it: an estate with vm guests of another architecture validates
+	// only when they are accepted under TCG, as the refusal says
+	allowTCG := false
+	var files []string
+	for _, a := range args {
+		if a == "--allow-tcg" || a == "-allow-tcg" {
+			allowTCG = true
+			continue
+		}
+		files = append(files, a)
+	}
+	if len(files) != 1 {
+		return fmt.Errorf("validate [--allow-tcg] <estate.yaml>")
 	}
 	reg := mustRegistry()
-	est, _, err := compile.LoadEstate(args[0])
+	est, _, err := compile.LoadEstate(files[0])
 	if err != nil {
 		return err
 	}
-	res, err := compile.Compile(est, reg, compile.Options{HostArch: compile.HostArch()})
+	res, err := compile.Compile(est, reg, compile.Options{HostArch: compile.HostArch(), AllowTCG: allowTCG})
 	if err != nil {
 		return err
 	}

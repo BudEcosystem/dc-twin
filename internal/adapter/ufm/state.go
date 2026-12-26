@@ -24,6 +24,12 @@ type persisted struct {
 	LIDs        map[string]int        `json:"lids"` // port GUID (switch: system GUID) -> LID
 	NextLID     int                   `json:"nextLid"`
 	LastUpdated string                `json:"lastUpdated,omitempty"`
+	// the logs (logs.go, D90): the event history, and the Event, SM and UFM text logs' lines
+	Events   []ufmEvent `json:"events,omitempty"`
+	EventSeq int        `json:"eventSeq,omitempty"`
+	EventLog []string   `json:"eventLog,omitempty"`
+	SMLog    []string   `json:"smLog,omitempty"`
+	UFMLog   []string   `json:"ufmLog,omitempty"`
 }
 
 type partition struct {

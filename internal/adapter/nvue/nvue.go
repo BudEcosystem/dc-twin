@@ -75,6 +75,9 @@ type server struct {
 	port string // the NVOS management port's ref ("" when the profile has none)
 	addr string
 	srv  *http.Server
+	// NMX-T's scrape (nmxt.go), plain HTTP at NVOS's address, routed with NVUE's
+	nmxtAddr string
+	nmxtSrv  *http.Server
 
 	mu         sync.Mutex
 	siteIP     string // NVOS's address: its management port's lease, as committed
@@ -121,6 +124,15 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 		s.srv = &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, ErrorLog: log.New(discard{}, "", 0)}
 		tl := tls.NewListener(ln, &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: s.certificate})
 		go s.srv.Serve(tl)
+		nl, err := rt.Net.Listen(d.Path, "nmx-t")
+		if err != nil {
+			a.Stop()
+			return err
+		}
+		s.nmxtAddr = nl.Addr().String()
+		rt.Engine.SetEndpoint(d.Path, "nmx-t", s.nmxtAddr)
+		s.nmxtSrv = &http.Server{Handler: nmxtHandler{s}, ReadHeaderTimeout: 10 * time.Second, ErrorLog: log.New(discard{}, "", 0)}
+		go s.nmxtSrv.Serve(nl)
 		a.mu.Lock()
 		a.servers = append(a.servers, s)
 		a.byDev[d.Path] = s
@@ -222,9 +234,15 @@ func (s *server) sync() {
 	if want != s.routed {
 		if s.routed != "" {
 			nw.Unroute(fmt.Sprintf("%s:%d", s.routed, Port))
+			if s.nmxtAddr != "" {
+				nw.Unroute(fmt.Sprintf("%s:%d", s.routed, NMXTPort))
+			}
 		}
 		if want != "" {
 			nw.Route(fmt.Sprintf("%s:%d", want, Port), s.addr)
+			if s.nmxtAddr != "" {
+				nw.Route(fmt.Sprintf("%s:%d", want, NMXTPort), s.nmxtAddr)
+			}
 		}
 		s.routed = want
 	}
@@ -280,9 +298,15 @@ func (a *Adapter) Stop() error {
 	defer a.mu.Unlock()
 	for _, s := range a.servers {
 		_ = s.srv.Close()
+		if s.nmxtSrv != nil {
+			_ = s.nmxtSrv.Close()
+		}
 		s.mu.Lock()
 		if s.routed != "" {
 			a.rt.Net.Unroute(fmt.Sprintf("%s:%d", s.routed, Port))
+			if s.nmxtAddr != "" {
+				a.rt.Net.Unroute(fmt.Sprintf("%s:%d", s.routed, NMXTPort))
+			}
 			s.routed = ""
 		}
 		if s.hostRouted {

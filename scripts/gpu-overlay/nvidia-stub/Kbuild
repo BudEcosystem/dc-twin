@@ -1,0 +1,4 @@
+# The twin's stand-in for the nvidia kernel module (D93): nvidia.ko from nvidia_stub.c.
+obj-m := nvidia.o
+nvidia-y := nvidia_stub.o
+ccflags-y += -DNV_STUB_VERSION=\"$(NV_STUB_VERSION)\"

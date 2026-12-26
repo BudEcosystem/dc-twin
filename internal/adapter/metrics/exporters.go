@@ -146,6 +146,12 @@ func renderDCGM(w io.Writer, s *snapshot) error {
 	sbe := &family{name: "DCGM_FI_DEV_ECC_SBE_VOL_TOTAL", help: "Total number of single-bit volatile ECC errors.", typ: dto.MetricType_COUNTER}
 	dbe := &family{name: "DCGM_FI_DEV_ECC_DBE_VOL_TOTAL", help: "Total number of double-bit volatile ECC errors.", typ: dto.MetricType_COUNTER}
 	nvl := &family{name: "DCGM_FI_DEV_NVLINK_BANDWIDTH_TOTAL", help: "Aggregate NVLink throughput across all lanes (in MB/s).", typ: dto.MetricType_GAUGE}
+	// the NVLink error totals (dcgm-exporter's counters file names them): each
+	// lane-down fault counts a recovery error; CRC and replay errors are not modelled and stay 0
+	crcFlit := &family{name: "DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_COUNT_TOTAL", help: "Total number of NVLink flow-control CRC errors.", typ: dto.MetricType_COUNTER}
+	crcData := &family{name: "DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_COUNT_TOTAL", help: "Total number of NVLink data CRC errors.", typ: dto.MetricType_COUNTER}
+	replay := &family{name: "DCGM_FI_DEV_NVLINK_REPLAY_ERROR_COUNT_TOTAL", help: "Total number of NVLink retries.", typ: dto.MetricType_COUNTER}
+	recovery := &family{name: "DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_COUNT_TOTAL", help: "Total number of NVLink recovery errors.", typ: dto.MetricType_COUNTER}
 	for _, a := range s.accels {
 		gpu := strconv.Itoa(a.id.index)
 		ls := []label{
@@ -180,14 +186,21 @@ func renderDCGM(w io.Writer, s *snapshot) error {
 			fbUsed.add(used, ls...)
 			fbFree.add(a.id.memMiB-used, ls...)
 		}
+		lanes := 0
 		for _, p := range a.ports {
 			if p.kind == "scale-up" {
-				nvl.add(0, ls...) // NVLink lanes carry state only: no traffic is modelled
-				break
+				lanes++
 			}
 		}
+		if lanes > 0 {
+			nvl.add(0, ls...) // NVLink lanes carry state only: no traffic is modelled
+			crcFlit.add(0, ls...)
+			crcData.add(0, ls...)
+			replay.add(0, ls...)
+			recovery.add(a.counters["nvlink.errors"], ls...)
+		}
 	}
-	return write(w, []*family{temp, power, util, xid, fbFree, fbUsed, sbe, dbe, nvl}, false)
+	return write(w, []*family{temp, power, util, xid, fbFree, fbUsed, sbe, dbe, nvl, crcFlit, crcData, replay, recovery}, false)
 }
 
 // ---------------------------------------------------------------- AMD Device Metrics Exporter

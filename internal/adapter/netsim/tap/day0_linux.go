@@ -171,10 +171,12 @@ func (s *Substrate) execIn(sw *nosSwitch, cmd ...string) (string, error) {
 	return out, err
 }
 
-// writeDay0 writes what a factory switch's day-0 programs read (its identity, ONIE's images) to
-// the directory mounted at /etc/dctwin in it, and the design to stack-inputs/day0 (D77).
+// writeDay0Files writes the design to stack-inputs/day0 (D77) for every estate whose switches
+// the substrate runs, factory or configured by the twin (D86): a fabric tool reads the same
+// cabling, expected switches and address plan either way. A factory switch's own day-0 files
+// (its identity, ONIE's images) are prepareDay0's.
 func (s *Substrate) writeDay0Files() error {
-	if !s.plan.Factory() || s.stateDir == "" {
+	if s.stateDir == "" || len(s.plan.Switches) == 0 {
 		return nil
 	}
 	s.eng.Read(func(m *model.Model) { s.design = s.plan.Day0Design(m) })
@@ -565,6 +567,10 @@ func (s *Substrate) Day0() ([]day0.Verdict, map[string]day0.Observed) {
 
 // Design is the day-0 design the substrate wrote to stack-inputs/day0 (D77).
 func (s *Substrate) Design() day0.Design { return s.design }
+
+// Factory reports whether any switch starts in factory state (D72), apart from the design,
+// which is written for twin-configured switches too (D86).
+func (s *Substrate) Factory() bool { return s.plan.Factory() }
 
 // traversable lets a NOS runtime that is not the twin's user (rootless Podman, whose containers
 // are another uid on the host) reach a directory it mounts: every directory on the way that the

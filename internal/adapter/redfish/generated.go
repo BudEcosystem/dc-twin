@@ -342,9 +342,11 @@ func (generatedBackend) render(rd *renderer, path string) (map[string]any, bool)
 	case mgr + "/NetworkProtocol":
 		doc = odata(path, "#ManagerNetworkProtocol.v1_10_0.ManagerNetworkProtocol")
 		doc["Id"], doc["Name"], doc["HostName"] = "NetworkProtocol", "Manager Network Protocol", b.hostname
+		// HTTPS is Redfish's own; IPMI, SSH and plain HTTP a stack turns on and off by PATCH (D88)
 		doc["HTTPS"] = map[string]any{"ProtocolEnabled": true, "Port": 443}
-		doc["IPMI"] = map[string]any{"ProtocolEnabled": d.Profile.Spec.BMC != nil && d.Profile.Spec.BMC.IPMI, "Port": 623}
-		doc["SSH"] = map[string]any{"ProtocolEnabled": true, "Port": 22}
+		doc["IPMI"] = map[string]any{"ProtocolEnabled": s.protocols["IPMI"], "Port": 623}
+		doc["SSH"] = map[string]any{"ProtocolEnabled": s.protocols["SSH"], "Port": 22}
+		doc["HTTP"] = map[string]any{"ProtocolEnabled": s.protocols["HTTP"], "Port": 80}
 	case mgr + "/LogServices":
 		doc = collection(path, "#LogServiceCollection.LogServiceCollection", "Log Services", nil)
 	case "/redfish/v1/AccountService":

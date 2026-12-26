@@ -179,6 +179,10 @@ type AttachPlan struct {
 	Routes []netip.Prefix
 	// SiteGateway: the site gateway dials the host's subnet and Routes from its namespace.
 	SiteGateway bool
+	// Egress: the host is the fabric's way to the internet (D91), its NAT reaching it from
+	// EgressFrom ("" the twin's own namespace).
+	Egress     bool
+	EgressFrom string
 }
 
 // kernelProbes are the overlay devices a NOS that provides VRFs creates, and how to make one.
@@ -189,11 +193,21 @@ var kernelProbes = []struct{ feature, add string }{
 
 const defaultUnderlay = "10.255.0.0/16"
 
+// coreASN is the AS a clos-3tier fabric's core switches share (D83): one of their own, so a spine
+// (AS 65000) and a core speak eBGP, and a leaf's routes cross the core with each tier's AS once on
+// the path (RFC 7938's super-spine tier).
+const coreASN = 65001
+
 var unsafeName = regexp.MustCompile(`[^a-zA-Z0-9_.-]+`)
 
-// Hostname is a switch's hostname: "<rack>-<name>" for a switch in a rack, as the twin relay
-// names a model switch, else its name.
+// Hostname is a device's hostname: "<rack>-<name>" for a device in a rack, as the twin relay
+// names a model switch, else its name. A sub-device (a server's BlueField) is named after its
+// parent, "<rack>-<parent>-<name>", as UFM names it (internal/adapter/ufm), so every BlueField
+// of a rack has a name of its own (cabling.csv, the NetBox export, HBN, LLDP).
 func Hostname(d *model.Device) string {
+	if d.Parent != nil {
+		return Hostname(d.Parent) + "-" + d.Name
+	}
 	if r := d.RackOf(); r != nil {
 		return r.Name + "-" + d.Name
 	}
@@ -283,7 +297,7 @@ func BuildPlan(m *model.Model, est *schema.Estate, outputs map[string]string, ho
 	sort.Slice(hbnDevs, func(i, j int) bool { return hbnDevs[i].Path < hbnDevs[j].Path })
 	for _, d := range hbnDevs {
 		e, _ := nos.Lookup(nos.HBN)
-		host := Hostname(d.Parent) + "-" + d.Name
+		host := Hostname(d)
 		sp := &SwitchPlan{Device: d, NOS: e, Image: e.Image,
 			Container: unsafeName.ReplaceAllString("dctwin-"+est.Metadata.Name+"-"+host, "-"),
 			Config:    nvue.HBNSwitch(d.Path, host)}
@@ -378,6 +392,9 @@ func BuildPlan(m *model.Model, est *schema.Estate, outputs map[string]string, ho
 	if err := planFactory(p, m, est, byDev, hbn, segs, bridges, vlans, outputs); err != nil {
 		return nil, err
 	}
+	if err := splitSharedGateways(p, m, vlans); err != nil {
+		return nil, err
+	}
 	for _, sp := range p.Switches {
 		var keys []string
 		for k := range vlans[sp] {
@@ -424,6 +441,8 @@ func BuildPlan(m *model.Model, est *schema.Estate, outputs map[string]string, ho
 		if len(sp.Config.Vlans) > 0 || facesDPU[sp] || strings.HasPrefix(sp.Device.Name, "leaf-") {
 			asn[sp] = 65101 + leaf // a leaf: its own AS (RFC 7938)
 			leaf++
+		} else if strings.HasPrefix(sp.Device.Name, "core-") {
+			asn[sp] = coreASN // clos-3tier's core tier shares one, not the spines' (D83)
 		} else {
 			asn[sp] = 65000 // the aggregation or spine tier shares one
 		}
@@ -517,7 +536,26 @@ func BuildPlan(m *model.Model, est *schema.Estate, outputs map[string]string, ho
 			return nil, fmt.Errorf("spec.adapters.network.attach[%d]: %s is not a front-panel port %s can carry", i, mp.Ref, sp.NOS.Name)
 		}
 		ap := &AttachPlan{Container: at.Container, Netns: at.Netns, Interface: ifname, Switch: sp, Port: portName, SwitchIf: swIf, Address: addr, Gateway: gw,
-			SiteGateway: at.SiteGateway}
+			SiteGateway: at.SiteGateway, Egress: at.Egress, EgressFrom: at.EgressFrom}
+		if at.EgressFrom != "" && !at.Egress {
+			return nil, fmt.Errorf("spec.adapters.network.attach[%d].egressFrom: only on an egress attach", i)
+		}
+		if at.Egress {
+			// its default route is the internet's: the fabric is reached by its routes
+			switch {
+			case at.Netns == "":
+				return nil, fmt.Errorf("spec.adapters.network.attach[%d].egress: a netns, which the twin makes when there is none, not a container", i)
+			case len(at.Routes) == 0:
+				return nil, fmt.Errorf("spec.adapters.network.attach[%d].egress: routes must name the fabric's prefixes (its default route is the internet's)", i)
+			case at.SiteGateway:
+				return nil, fmt.Errorf("spec.adapters.network.attach[%d]: egress and siteGateway are different hosts", i)
+			}
+			for _, prev := range p.Attach {
+				if prev.Egress {
+					return nil, fmt.Errorf("spec.adapters.network.attach[%d].egress: %s is the fabric's egress already; at most one", i, prev.Netns)
+				}
+			}
+		}
 		if at.SiteGateway {
 			for _, prev := range p.Attach {
 				if prev.SiteGateway {
@@ -525,7 +563,7 @@ func BuildPlan(m *model.Model, est *schema.Estate, outputs map[string]string, ho
 				}
 			}
 		}
-		svc := nos.Service{Port: portName, Gateway: netip.PrefixFrom(gw, addr.Bits())}
+		svc := nos.Service{Port: portName, Gateway: netip.PrefixFrom(gw, addr.Bits()), Host: addr.Addr()}
 		for _, r := range at.Routes {
 			pfx, err := netip.ParsePrefix(r)
 			if err != nil || !pfx.Addr().Is4() {
@@ -539,6 +577,11 @@ func BuildPlan(m *model.Model, est *schema.Estate, outputs map[string]string, ho
 				return nil, fmt.Errorf("spec.adapters.network.attach[%d].serves %q: an IPv4 prefix", i, r)
 			}
 			svc.Serves = append(svc.Serves, nos.Static{Prefix: pfx.Masked(), Via: addr.Addr()})
+		}
+		if at.Egress && len(at.Serves) == 0 {
+			// the border's default route: the switch routes 0.0.0.0/0 to the egress host and its
+			// BGP carries it across the fabric
+			svc.Serves = append(svc.Serves, nos.Static{Prefix: netip.MustParsePrefix("0.0.0.0/0"), Via: addr.Addr()})
 		}
 		p.Attach = append(p.Attach, ap)
 		sp.Config.Service = append(sp.Config.Service, svc)
@@ -576,7 +619,8 @@ type vlanSet map[*SwitchPlan]map[string]*nos.Vlan
 
 // get is a switch's VLAN for a segment, made the first time: the segment's gateway, a relay to
 // the stack's server when the network has DHCP, and a VLAN id the switch has not used: 1000 + the
-// segment's index, or the next one free (a switch carrying two networks' segments of one rack).
+// segment's index (2000 + it for a bmc network, D94, so a rack's two management VLANs are told
+// apart by their ids), or the next one free (a switch carrying two networks' segments of one rack).
 func (vs vlanSet) get(sp *SwitchPlan, seg dhcp.Segment, n *model.Network, outputs map[string]string) (*nos.Vlan, error) {
 	if vs[sp] == nil {
 		vs[sp] = map[string]*nos.Vlan{}
@@ -590,13 +634,16 @@ func (vs vlanSet) get(sp *SwitchPlan, seg dhcp.Segment, n *model.Network, output
 		used[v.Name] = true
 	}
 	id := 1000 + seg.Index
+	if n.Purpose == "bmc" {
+		id = 2000 + seg.Index
+	}
 	for used[fmt.Sprintf("Vlan%d", id)] {
 		id++
 	}
 	if id > 4094 {
 		return nil, fmt.Errorf("switch %s: no VLAN id is free for %s's segment of %s", sp.Device.Path, seg.Network, seg.Rack)
 	}
-	v := &nos.Vlan{Name: fmt.Sprintf("Vlan%d", id), Network: seg.Network, Rack: seg.Rack, Gateway: netip.PrefixFrom(seg.Gateway, seg.Prefix.Bits())}
+	v := &nos.Vlan{Name: fmt.Sprintf("Vlan%d", id), Network: seg.Network, Purpose: n.Purpose, Rack: seg.Rack, Gateway: netip.PrefixFrom(seg.Gateway, seg.Prefix.Bits())}
 	if n.DHCP == "twin" || n.DHCP == "stack" {
 		relay, err := relayTargets(n, outputs)
 		if err != nil {
@@ -893,5 +940,133 @@ func planMgmt(p *Plan, m *model.Model, sp *SwitchPlan, byDev map[*model.Device]*
 	}
 	sp.Config.Mgmt = true
 	p.Mgmt = append(p.Mgmt, mp)
+	return nil
+}
+
+// splitSharedGateways gives each gateway to one real switch (D97). A rack's segment is the
+// rack's, wherever its ports are cabled: a factory leaf's management port to its rack's
+// management switch, and that switch's own to the OOB aggregation switch. On a model switch the
+// twin's relay spans them; on real switches each would hold the segment's gateway on a VLAN of its
+// own, with no L2 between them, and a reply relayed back to the gateway reaches the wrong one.
+// So where two real switches hold one gateway, the switch that serves another's management port
+// (upstream) gives the segment up: every management port it served on that network moves to one
+// VLAN of its own, on a segment from the top of the network's CIDR (dhcp.UplinkSegment). Where no
+// switch serves another, the first by path keeps the segment and the others move.
+func splitSharedGateways(p *Plan, m *model.Model, vlans vlanSet) error {
+	type held struct {
+		sp  *SwitchPlan
+		key string
+	}
+	byGW := map[string][]held{}
+	for _, sp := range p.Switches {
+		for k, v := range vlans[sp] {
+			gk := v.Network + "|" + v.Gateway.String()
+			byGW[gk] = append(byGW[gk], held{sp, k})
+		}
+	}
+	// the management ports each switch serves, by network: the switches whose mgmt0 it carries
+	serves := func(up, down *SwitchPlan, network string) bool {
+		for _, mp := range p.Mgmt {
+			if mp.OOB == up && mp.Switch == down && mp.Network == network {
+				return true
+			}
+		}
+		return false
+	}
+	moves := map[*SwitchPlan]map[string][]string{} // switch -> network -> VLAN keys it gives up
+	var gks []string
+	for gk := range byGW {
+		gks = append(gks, gk)
+	}
+	sort.Strings(gks)
+	for _, gk := range gks {
+		hs := byGW[gk]
+		if len(hs) < 2 {
+			continue
+		}
+		sort.Slice(hs, func(i, j int) bool { return hs[i].sp.Device.Path < hs[j].sp.Device.Path })
+		network, _, _ := strings.Cut(gk, "|")
+		move := func(h held) {
+			if moves[h.sp] == nil {
+				moves[h.sp] = map[string][]string{}
+			}
+			moves[h.sp][network] = append(moves[h.sp][network], h.key)
+		}
+		var keep []held
+		for _, h := range hs {
+			up := false
+			for _, o := range hs {
+				if o.sp != h.sp && serves(h.sp, o.sp, network) {
+					up = true
+				}
+			}
+			if up {
+				move(h)
+			} else {
+				keep = append(keep, h)
+			}
+		}
+		// the segment stays on one switch: the one nearest its ports, the first by path when
+		// none serves another; any other moves as an upstream switch does
+		if len(keep) == 0 {
+			keep = hs[:1]
+			for _, h := range hs[1:] {
+				move(h)
+			}
+		}
+		for _, h := range keep[1:] {
+			move(h)
+		}
+	}
+	k := map[string]int{} // uplink segments taken per network
+	for _, sp := range p.Switches {
+		var nets []string
+		for n := range moves[sp] {
+			nets = append(nets, n)
+		}
+		sort.Strings(nets)
+		for _, network := range nets {
+			seg, err := dhcp.UplinkSegment(m, network, sp.Device.Path, k[network])
+			if err != nil {
+				return fmt.Errorf("switch %s: %w", sp.Device.Path, err)
+			}
+			k[network]++
+			keys := moves[sp][network]
+			sort.Strings(keys)
+			first := vlans[sp][keys[0]]
+			v := &nos.Vlan{Network: network, Purpose: first.Purpose, Relay: first.Relay, Gateway: netip.PrefixFrom(seg.Gateway, seg.Prefix.Bits())}
+			if r := sp.Device.RackOf(); r != nil {
+				v.Rack = r.Path
+			}
+			for _, key := range keys {
+				v.Ports = append(v.Ports, vlans[sp][key].Ports...)
+				delete(vlans[sp], key)
+			}
+			used := map[string]bool{}
+			for _, o := range vlans[sp] {
+				used[o.Name] = true
+			}
+			id := 1000 + seg.Index
+			if v.Purpose == "bmc" {
+				id = 2000 + seg.Index
+			}
+			// the segment is at the top of its CIDR: a wide network's index is past the last VLAN
+			// id, and the segment then takes the highest one free
+			id = min(id, 4094)
+			for id <= 4094 && used[fmt.Sprintf("Vlan%d", id)] {
+				id++
+			}
+			if id > 4094 {
+				for id = 4094; id > 1 && used[fmt.Sprintf("Vlan%d", id)]; {
+					id--
+				}
+			}
+			if id <= 1 {
+				return fmt.Errorf("switch %s: no VLAN id is free for its uplink segment of %s", sp.Device.Path, network)
+			}
+			v.Name = fmt.Sprintf("Vlan%d", id)
+			vlans[sp][network+"|uplink:"+sp.Device.Path] = v
+		}
+	}
 	return nil
 }
