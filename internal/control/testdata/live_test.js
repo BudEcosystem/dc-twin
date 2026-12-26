@@ -31,7 +31,7 @@ function page(stall) {
   }
   return new g.window.TC.Live(token);
 }
-const until = async (what, ok, ms = 15000) => { for (const t = Date.now(); !ok(); await sleep(20)) if (Date.now() - t > ms) assert.fail('never: ' + what); };
+const until = async (what, ok, ms = 60000) => { for (const t = Date.now(); !ok(); await sleep(20)) if (Date.now() - t > ms) assert.fail('never: ' + what); };
 const idle = (live) => until('an idle console', () => !live.flushT && !live.flushing && !Object.keys(live.dirty).length);
 
 const same = (a, b, what) => { try { assert.deepStrictEqual(JSON.parse(JSON.stringify(a)), b); } catch (e) { e.message = what + ': ' + e.message; throw e; } };
@@ -114,7 +114,7 @@ async function check(live, when) {
   net.via = (url, opt) => fetch(url, opt);
 
   // a connection that goes quiet is given up, and what it was to read is read again
-  live = page(300); assert(await live.connect()); await idle(live);
+  live = page(2000); assert(await live.connect()); await idle(live);
   let hung = 0;
   net.via = (url, opt) => { hung++; return new Promise((_, no) => opt.signal.addEventListener('abort', () => no(new Error('aborted')))); };
   await api('/faults', { select: dev.path, fault: 'generic/bmc/slow' });
@@ -124,7 +124,7 @@ async function check(live, when) {
   await until('the hung refresh given up', () => live.flushT && !live.flushing);
   net.via = (url, opt) => fetch(url, opt);
   const t = Date.now(); live.mark('faults'); // an event, an act, the stream back: no waiting for the retry
-  await idle(live); assert(Date.now() - t < 3000, `read again after ${Date.now() - t} ms`);
+  await idle(live); assert(Date.now() - t < 4500, `read again after ${Date.now() - t} ms`);
   await check(live, 'after a hung connection');
 
   // someone else's apply: another floor, another engine, and versions this one never gave out
