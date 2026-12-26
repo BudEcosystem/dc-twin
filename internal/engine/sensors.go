@@ -60,10 +60,18 @@ func (e *Engine) coolant(d *model.Device) float64 {
 		}
 	}
 	if at, lost := e.flowLost[lp.Name]; lost {
-		mins := e.now.Sub(at).Minutes() / e.scale
-		t += math.Min(35, 3*mins)
+		t += e.flowLossC(at)
 	}
 	return t
+}
+
+// maxFlowLossC is how far above its supply temperature a loop without flow warms.
+const maxFlowLossC = 35
+
+// flowLossC is how far a loop that lost its flow at a time has warmed since.
+func (e *Engine) flowLossC(at time.Time) float64 {
+	mins := e.now.Sub(at).Minutes() / e.scale
+	return math.Min(maxFlowLossC, 3*mins)
 }
 
 func (e *Engine) inlet(d *model.Device) float64 {
