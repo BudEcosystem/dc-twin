@@ -40,7 +40,7 @@ window.TC = window.TC || {};
     screen: 'cockpit', view: q.get('view') === '2d' ? '2d' : 'iso', overlay: 'health', selRack: first.rack, selDev: first.dev, tab: 'overview', comp: 'gpu-2', faultId: null, target: 'device', when: 'now', params: {},
     kinds: { fault: 1, state: 1, request: 1, stack: 1, kernel: 1, bms: 1, nos: 1, act: 1, twin: 1, read: 0 }, evScope: 'all', follow: true,
     scenSel: 'nvl72-leak-response', msg: '', draft: [], designSel: null, designFmt: src.designFormats()[0][0], applyLog: null, fabric: null,
-    layers: { power: 1, cooling: 1 }, animate: true, floorMax: false, fw: 900, fh: 400, rx: 58, rz: -32, zoom: 1, tx: 0, ty: 0, px: 0, py: 0, dragging: false, infraSel: null,
+    layers: { power: 1, cooling: 1 }, animate: session('dctwin-flows') !== 'off', still: '', floorMax: false, fw: 900, fh: 400, rx: 58, rz: -32, zoom: 1, tx: 0, ty: 0, px: 0, py: 0, dragging: false, infraSel: null,
     // the designer (Design on a live twin): its selection, view, panels and typed-but-uncommitted fields
     dz: { edit: {}, sel: null, view: 'floor', left: 'explorer', expanded: {}, libKind: 'formats', draftTab: 'changes', pick: null, armed: null },
   };
@@ -118,8 +118,14 @@ window.TC = window.TC || {};
     root.classList.add('tc-moving'); // flows and blinking LEDs hold still; the pivot marker shows
   }
   function gestureEnd() { root.classList.remove('tc-moving'); A.set({ dragging: false }); }
+  // The flows and the blinking lights hold still when the system asks for reduced motion or the
+  // browser is too slow for them (flows.js), unless the user has said (kept for the tab, like the token).
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+  let slowFlows = 0, flowsSaid = !!session('dctwin-flows');
+  const flows = TC.flowWatch({ busy: () => !!S.dragging, slow: (fps) => { slowFlows = fps; A.render(); } });
   const A = {
     S, src,
+    playFlows(on) { session('dctwin-flows', on ? 'on' : 'off'); flowsSaid = true; A.set({ animate: on }); },
     set(o) { Object.assign(S, typeof o === 'function' ? o(S) : o); A.render(); },
     render() { if (queued) return; queued = true; requestAnimationFrame(draw); },
     dragMoved: () => dragMoved,
@@ -224,6 +230,7 @@ window.TC = window.TC || {};
 
   function draw() {
     queued = false;
+    S.still = flowsSaid ? '' : reduced.matches ? 'this system asks for reduced motion' : slowFlows ? `this browser drew them at ${Math.max(1, Math.round(slowFlows))} frames a second` : '';
     const h = V.h, M = V.model(A);
     let body;
     if (S.screen === 'topology') body = V.topology(A, M);
@@ -235,6 +242,7 @@ window.TC = window.TC || {};
     patch(root, h('div', { style: 'display:grid;grid-template-rows:44px minmax(0,1fr);height:100vh;background:#0a0a0a' },
       V.topBar(A, M),
       h('div', { style: 'display:grid;grid-template-columns:minmax(0,1fr);min-height:0' }, body)));
+    flows.see(!flowsSaid && !S.still && root.querySelector('.tc-flow') ? S.view : null);
     if (S.screen !== 'cockpit' && S.screen !== 'design' && A._floorEl && !A._floorEl.isConnected) A.floorRef(null);
     if (evEl && S.follow) evEl.scrollTop = evEl.scrollHeight;
   }
