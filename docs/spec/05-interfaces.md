@@ -96,6 +96,12 @@ health. They run no pods. **This is impersonation** ([D24](11-decisions.md#d24--
 the twin registers Node objects in the stack's own cluster with a credential the stack's
 `outputs` hand it, scoped to node registration. A run that enables it is labelled `impersonated`.
 
+Every host reaches the API server through one twin, so the twin limits itself. Registration and
+status are sent at one request a second per host, at least 100/s and at most 1,000/s. Lease
+renewals have a client of their own, as a kubelet's heartbeat has, so registering never holds them
+up: twice the rate the hosts' kubelets would send between them (a renewal every 10 s each), at
+least 100/s. Each client's burst is 200 requests, and a `Retry-After` is obeyed.
+
 ## Network
 
 | Interface | Implementation |
