@@ -137,12 +137,6 @@ func (c *consoleClient) check(t *testing.T, e *Engine, when string) {
 		if len(fc) != len(gc) {
 			t.Fatalf("%s: %s has %d components, the client %d", when, path, len(fc), len(gc))
 		}
-		for i := range fc {
-			a, b := gc[i].(map[string]any), fc[i].(map[string]any)
-			if h := b["health"].(string); a["health"] == nil && h != model.OK {
-				t.Fatalf("%s: %s is %s, which the client was not told", when, b["path"], h)
-			}
-		}
 	}
 	links, _ := e.Links("")
 	if len(links) != len(c.table.Links) {

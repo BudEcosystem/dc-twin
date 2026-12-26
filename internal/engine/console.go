@@ -22,7 +22,8 @@ import (
 
 // consoleState is what the versions are counted from.
 type consoleState struct {
-	id string // this engine's part of a version
+	once sync.Once
+	id   string // this engine's part of a version, set by the first answer
 
 	devMu sync.Mutex
 	devs  []renderedDevice // each device as last rendered, in the estate's order
@@ -90,9 +91,9 @@ func (r *renderedDevice) after(ver uint64) json.RawMessage {
 var consoleShare = 250 * time.Millisecond
 
 // consoleDevice is a device as the console draws it: the fields of deviceView it reads (live.js), with
-// the same names and values, but that a component's health is left out when it is OK. A field live.js
-// comes to read has to be added here. A field that can change is never left out when it is empty: a
-// client that holds the last value would keep it.
+// the same names and values. A field live.js comes to read has to be added here: a test fails until
+// it is (TestConsoleClientFollowsTheTwin). A field that can change is never left out when it is
+// empty: a client that holds the last value would keep it.
 type consoleDevice struct {
 	Path       string                     `json:"path"`
 	Name       string                     `json:"name"`
@@ -122,7 +123,7 @@ type consoleIdentity struct {
 }
 
 type consoleEndpoint struct {
-	SiteIP string `json:"siteIP,omitempty"`
+	SiteIP string `json:"siteIP"`
 }
 
 type consoleFirmware struct {
@@ -142,7 +143,7 @@ type consoleComponent struct {
 	Kind   string `json:"kind"`
 	Model  string `json:"model"`
 	Vendor string `json:"vendor"`
-	Health string `json:"health,omitempty"`
+	Health string `json:"health"`
 	State  string `json:"state"`
 }
 
@@ -169,11 +170,7 @@ func (e *Engine) consoleDevice(d *model.Device) consoleDevice {
 	}
 	v.Components = make([]consoleComponent, 0, len(d.Components))
 	for _, c := range d.Components {
-		h := e.componentHealth(c)
-		if h == model.OK {
-			h = ""
-		}
-		v.Components = append(v.Components, consoleComponent{c.Name, c.Path, c.Kind, c.Model, c.Vendor, h, e.componentState(c)})
+		v.Components = append(v.Components, consoleComponent{c.Name, c.Path, c.Kind, c.Model, c.Vendor, e.componentHealth(c), e.componentState(c)})
 	}
 	return v
 }
@@ -249,13 +246,18 @@ func (e *Engine) renderConsole() {
 	}
 }
 
-func (c *consoleState) version(n uint64) string { return c.id + "." + strconv.FormatUint(n, 10) }
+func (c *consoleState) run() string {
+	c.once.Do(func() { c.id = strconv.FormatInt(time.Now().UnixNano(), 36) })
+	return c.id
+}
+
+func (c *consoleState) version(n uint64) string { return c.run() + "." + strconv.FormatUint(n, 10) }
 
 // since is the number of a version this engine has given out, or 0.
 func (c *consoleState) since(version string, last uint64) uint64 {
 	id, num, _ := strings.Cut(version, ".")
 	n, err := strconv.ParseUint(num, 10, 64)
-	if err != nil || id != c.id || n > last {
+	if err != nil || id != c.run() || n > last {
 		return 0
 	}
 	return n
