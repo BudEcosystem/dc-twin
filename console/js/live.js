@@ -342,6 +342,9 @@ TC.Live = (() => {
           const r = await fetch('/v1/events/stream?' + q, { headers: { Authorization: 'Bearer ' + this.token }, cache: 'no-store', signal: ctl.signal });
           if (!r.ok || !r.body) throw new Error(`${r.status}`);
           this.stream = 'open'; wait = 1000; this.backfill(this.lastSeq);
+          // nothing is lost while the stream is open, but what happened while it was not is known only
+          // from the twin's state: some of it has no event left to backfill, and backfill marks nothing
+          this.mark('devices', 'faults', 'domains', 'facility', 'links', 'storage');
           const rd = r.body.pipeThrough(new TextDecoderStream()).getReader();
           let buf = '';
           for (;;) {

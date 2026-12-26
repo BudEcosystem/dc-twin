@@ -70,6 +70,31 @@ async function check(live, when) {
   await check(live, 'after the cable is back and time has passed');
   assert(net.sent.filter((p) => /^\/v1\/(devices|links)/.test(p)).every((p) => /since=\w+\.\d+/.test(p)), 'asked for what changed, not for everything');
 
+  // everything at once: every device of the site changes in one answer
+  await live.call('POST', '/power', { select: '**', action: 'off' }); await idle(live);
+  await check(live, 'after the whole site is powered off');
+  assert(Object.values(live.devs).filter((d) => d.cls === 'server' && d.power === 'Off').length > 0, 'the servers show off');
+  await live.call('POST', '/power', { select: '**', action: 'on' }); await api('/clock/advance', { duration: '10m' }); live.mark('devices', 'facility'); await idle(live);
+
+  // the event stream drops, and while it is down a cable is pulled, one that is no cable goes down
+  // with it, and a fault is raised: the page has them once the stream is back, no poll's help needed
+  let cut = null;
+  net.via = (url, opt) => { if (!url.includes('/events/stream')) return fetch(url, opt); if (cut === 'down') return Promise.reject(new Error('no route')); const c = new AbortController(); cut = () => c.abort(); opt.signal.addEventListener('abort', cut); return fetch(url, { ...opt, signal: c.signal }); };
+  live.openStream(); await until('the stream open', () => live.stream === 'open'); await idle(live);
+  const drop = cut; cut = 'down'; drop();
+  await until('the stream lost', () => live.stream === 'reconnecting');
+  const fixed = live.links.find((l) => l.kind !== 'cable'), before = live.faultViews.length;
+  await api('/cable', { link: link.id, state: 'pull' });
+  if (fixed) await api('/cable', { link: fixed.id, state: 'pull' });
+  await api('/faults', { select: dev.path, fault: 'generic/bmc/errors' });
+  await sleep(500); assert(!live.pulled.has(link.id), 'nothing was asked for while the stream was down');
+  cut = null; await until('the pulled cable, once the stream is back', () => live.pulled.has(link.id)); await idle(live);
+  assert(!fixed || live.pulled.has(fixed.id), 'a downed link that is no cable counts as pulled too');
+  assert(live.faultViews.length > before, 'the fault raised meanwhile shows');
+  await check(live, 'after the stream was down');
+  live.closeStream(); net.via = (url, opt) => fetch(url, opt);
+  await api('/cable', { link: link.id, state: 'replace' }); live.mark('links'); await idle(live);
+
   // a storm on a slow link: one refresh in flight, and the last state is what stays
   net.via = async (url, opt) => { await sleep(700); return fetch(url, opt); };
   net.most = {}; net.sent = [];
