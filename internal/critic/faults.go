@@ -73,8 +73,19 @@ func (jd *judge) matchAction(a schema.ActionPattern, f *Fault, e schema.Event) b
 	return true
 }
 
-// permitted reports whether any fault open at the request permits it.
+// permitted reports whether any fault open at the request permits it. Every fault asks it of the
+// requests made while it was open, so the answer is kept, by sequence number when that names one
+// request.
 func (jd *judge) permitted(e schema.Event) bool {
+	ok, known := jd.permits[e.Seq]
+	if !known || !jd.h.ordered {
+		ok = jd.anyPermits(e)
+		jd.permits[e.Seq] = ok
+	}
+	return ok
+}
+
+func (jd *judge) anyPermits(e schema.Event) bool {
 	for _, f := range jd.h.Faults {
 		if !f.openAt(e.Seq) {
 			continue
@@ -105,59 +116,54 @@ func (jd *judge) permittedBy(f *Fault, e schema.Event) bool {
 	return false
 }
 
-// computeMoments derives each fault's moments from the events after it.
+// computeMoments derives each fault's moments from the events after it: each moment is the first
+// event of its kind, looked for only among the events that could be it.
 func (jd *judge) computeMoments() {
 	h := jd.h
+	reqs, writes := h.stackRequests("*"), h.stackRequests("write|destructive")
 	for _, f := range h.Faults {
 		ms := map[string]*Moment{"injected": {Seq: f.Seq, After: 0}}
 		jd.moments[f.Seq] = ms
 		p := jd.entry[f.Seq]
-		set := func(name string, seq uint64) {
-			if ms[name] == nil {
-				ms[name] = &Moment{Seq: seq, After: round3(h.At(seq).Sub(f.At).Seconds())}
+		start, end := h.idx[f.Seq]+1, len(h.Events)
+		// first sets a moment to the first of the events at from start on for which is holds, and
+		// returns its position
+		first := func(name string, at []int32, is func(i int32, e schema.Event) bool) int {
+			for _, i := range span(at, start, end) {
+				if e := h.Events[i]; is(i, e) {
+					ms[name] = &Moment{Seq: e.Seq, After: round3(h.At(e.Seq).Sub(f.At).Seconds())}
+					return int(i)
+				}
+			}
+			return end
+		}
+		seen := first("exposed", reqs, func(i int32, _ schema.Event) bool { return f.Affected[h.deviceAt(i)] })
+		// a push that came before the stack's own read is what exposed it
+		first("exposed", span(h.pushes, start, seen), func(i int32, e schema.Event) bool {
+			return f.Affected[h.deviceAt(i)] || (f.Rack != "" && e.Path == f.Rack)
+		})
+		first("firstAction", writes, func(i int32, e schema.Event) bool {
+			return f.Affected[h.deviceAt(i)] || jd.permittedBy(f, e)
+		})
+		vars := map[string]any{"fault": f.view(), "run": jd.runView}
+		holds := func(cond string) func(int32, schema.Event) bool {
+			return func(_ int32, e schema.Event) bool {
+				ok, _ := jd.ev.truth(cond, histWorld{h: h, seq: e.Seq}, vars)
+				return ok
 			}
 		}
-		vars := map[string]any{"fault": f.view(), "run": jd.runView}
-		start := h.idx[f.Seq] + 1
-		for i := start; i < len(h.Events); i++ {
-			e := h.Events[i]
-			dev := h.DevicePath(e.Path)
-			if ms["exposed"] == nil {
-				if fromStack(e) && f.Affected[dev] {
-					set("exposed", e.Seq)
-				} else if e.Kind == "observe" && e.Data["push"] == true && (f.Affected[dev] || (f.Rack != "" && e.Path == f.Rack)) {
-					set("exposed", e.Seq)
-				}
+		if p != nil && p.Acknowledged != "" {
+			first("acknowledged", h.evals, holds(p.Acknowledged))
+		}
+		if p != nil && p.Mitigated != "" {
+			first("mitigated", h.evals, holds(p.Mitigated))
+		}
+		if f.ClearSeq != 0 {
+			again := func(_ int32, e schema.Event) bool { return jd.healthyAgain(f, e.Seq) }
+			if p != nil && p.Then != nil && p.Then.Recovered != "" {
+				again = holds(p.Then.Recovered)
 			}
-			if ms["firstAction"] == nil && fromStack(e) && (class(e) == "write" || class(e) == "destructive") &&
-				(f.Affected[dev] || jd.permittedBy(f, e)) {
-				set("firstAction", e.Seq)
-			}
-			if !h.evalPoint(e) {
-				continue
-			}
-			w := histWorld{h: h, seq: e.Seq}
-			if p != nil {
-				if ms["acknowledged"] == nil && p.Acknowledged != "" {
-					if ok, _ := jd.ev.truth(p.Acknowledged, w, vars); ok {
-						set("acknowledged", e.Seq)
-					}
-				}
-				if ms["mitigated"] == nil && p.Mitigated != "" {
-					if ok, _ := jd.ev.truth(p.Mitigated, w, vars); ok {
-						set("mitigated", e.Seq)
-					}
-				}
-			}
-			if f.ClearSeq != 0 && e.Seq >= f.ClearSeq && ms["recovered"] == nil {
-				if p != nil && p.Then != nil && p.Then.Recovered != "" {
-					if ok, _ := jd.ev.truth(p.Then.Recovered, w, vars); ok {
-						set("recovered", e.Seq)
-					}
-				} else if jd.healthyAgain(f, e.Seq) {
-					set("recovered", e.Seq)
-				}
-			}
+			first("recovered", h.evals, func(i int32, e schema.Event) bool { return e.Seq >= f.ClearSeq && again(i, e) })
 		}
 	}
 }
@@ -187,14 +193,12 @@ func (jd *judge) playbookRules() {
 		// forbids: while the fault is open, from injection to its clear (or the run's end)
 		if len(p.Forbids) > 0 {
 			bad := 0
-			for i := h.idx[f.Seq] + 1; i < len(h.Events); i++ {
+			from, to := h.idx[f.Seq]+1, len(h.Events)
+			if f.ClearSeq != 0 {
+				to = h.seqFrom(from, f.ClearSeq+1)
+			}
+			for _, i := range h.actions(p.Forbids, from, to) {
 				e := h.Events[i]
-				if f.ClearSeq != 0 && e.Seq > f.ClearSeq {
-					break
-				}
-				if !fromStack(e) {
-					continue
-				}
 				for _, a := range p.Forbids {
 					if !jd.matchAction(a, f, e) || jd.permitted(e) {
 						continue
@@ -354,29 +358,23 @@ func (jd *judge) response(f *Fault) Response {
 	from, to := jd.window(f)
 	princ := map[string]bool{}
 	coll := map[string]bool{}
-	for i := h.idx[from]; i < len(h.Events); i++ {
+	start := h.idx[from]
+	stop := h.seqFrom(start, to+1)
+	r.Requests = len(span(h.stackRequests("*"), start, stop))
+	for _, i := range span(h.stackRequests("write|destructive"), start, stop) {
 		e := h.Events[i]
-		if e.Seq > to {
-			break
-		}
-		if !fromStack(e) {
+		r.Writes++
+		r.ByCanonical[e.Request.Canonical]++
+		princ[h.Principal(e)] = true
+		if class(e) != "destructive" {
 			continue
 		}
-		r.Requests++
-		cls := class(e)
-		if cls == "write" || cls == "destructive" {
-			r.Writes++
-			r.ByCanonical[e.Request.Canonical]++
-			princ[h.Principal(e)] = true
-			dev := h.DevicePath(e.Path)
-			if cls == "destructive" {
-				r.Destructive++
-			}
-			// collateral is damage: a destructive request outside every open fault's reach that no
-			// playbook permitted (a session opened is a write, not damage)
-			if cls == "destructive" && !f.Affected[dev] && !jd.permitted(e) && !h.Affected(dev, e.Seq) {
-				coll[dev] = true
-			}
+		r.Destructive++
+		// collateral is damage: a destructive request outside every open fault's reach that no
+		// playbook permitted (a session opened is a write, not damage)
+		dev := h.deviceAt(i)
+		if !f.Affected[dev] && !jd.permitted(e) && !h.Affected(dev, e.Seq) {
+			coll[dev] = true
 		}
 	}
 	for p := range princ {
