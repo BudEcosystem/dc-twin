@@ -397,6 +397,8 @@ func (e *Engine) applyEffects(f *ActiveFault) {
 			default:
 				f.NotApplied = append(f.NotApplied, "unknown effect "+verb)
 			}
+			// after each effect: a later one may roll up (propagate) before this inject does
+			e.touch(f.Device)
 		}
 	}
 }
@@ -492,6 +494,7 @@ func (e *Engine) clearLocked(f *ActiveFault, why string, src schema.EventSource,
 		return
 	}
 	e.faults = append(e.faults[:idx], e.faults[idx+1:]...)
+	e.touch(f.Device)
 	e.cancel(f.clearTimer)
 	c := e.commit(schema.Event{Kind: "fault", Source: src, Path: f.Target, Cause: cause,
 		Message: "clear " + f.Fault + " (" + why + ")", Data: map[string]any{"fault": f.Fault, "id": f.ID, "cleared": why}})

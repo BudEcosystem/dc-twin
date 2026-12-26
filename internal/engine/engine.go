@@ -46,6 +46,9 @@ type Engine struct {
 	anchors  map[string]anchor // first-order lag anchors (derived, never logged)
 	domains  map[string]string
 	flowLost map[string]time.Time
+	stale    stale // what the next roll-up looks at (stale.go)
+	// rolling, set by tests, sees what each roll-up is about to look at
+	rolling func([]*model.Device, []*model.Domain)
 	// chainLoad is the load each UPS on battery was carrying when its drain was last set
 	chainLoad map[string]float64
 
@@ -91,7 +94,7 @@ func New(m *model.Model, reg *pack.Registry, logPath string) (*Engine, error) {
 		health: map[string]string{}, sensorSt: map[string]string{}, anchors: map[string]anchor{},
 		domains: map[string]string{}, flowLost: map[string]time.Time{}, rng: rand.New(rand.NewSource(m.Seed)),
 		stop: make(chan struct{}), transition: map[string]uint64{}, fwTasks: map[string][]fwTask{},
-		storageDown: map[string]*storageNodeDown{}}
+		storageDown: map[string]*storageNodeDown{}, stale: newStale(m)}
 	if e.scale <= 0 {
 		e.scale = 1
 	}
@@ -118,6 +121,7 @@ func New(m *model.Model, reg *pack.Registry, logPath string) (*Engine, error) {
 			e.health[c.Path] = model.OK
 		}
 	}
+	e.stale.everything() // the healths above were set, not rolled up
 	e.evalDomains(0)
 	e.mu.Unlock()
 	return e, nil
@@ -452,6 +456,7 @@ var behaviourSrc = schema.EventSource{Class: "behaviour", Principal: "engine"}
 func (e *Engine) tick() {
 	e.updateAnchors()
 	e.evalThresholds()
+	e.stale.everything()
 	e.rollup(0)
 	e.evalDomains(0)
 	e.tickChain()
