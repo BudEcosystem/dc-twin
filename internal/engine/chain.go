@@ -71,8 +71,7 @@ func (e *Engine) recomputeChain(cause uint64) {
 			e.stateEvent(n.Device.Path, "mode", n.Mode, mode, behaviourSrc, cause, chainHealth(mode))
 		}
 		if mode != n.Mode {
-			n.Mode = mode
-			e.touch(n.Device)
+			e.writeMode(n, mode)
 		}
 		n.Up = mode == "online" || mode == "battery" || mode == "closed"
 	}

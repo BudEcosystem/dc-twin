@@ -901,6 +901,7 @@ func (e *Engine) Seed(path, what string, f func(d *model.Device)) {
 		return
 	}
 	f(d)
+	e.touch(d) // f may have written anything
 	e.commit(schema.Event{Kind: "twin", Source: schema.EventSource{Class: "twin", Principal: "seed"}, Path: path, Message: what})
 }
 

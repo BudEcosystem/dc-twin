@@ -356,11 +356,10 @@ func (e *Engine) ComponentHealth(c *model.Component) (string, string) {
 // rollup commits health changes of components and devices (cause-chained), of the devices
 // touched since the last one.
 func (e *Engine) rollup(cause uint64) {
-	devices := takeStale(&e.stale.devices, e.M.Devices)
 	if e.rolling != nil {
-		e.rolling(devices, nil)
+		e.rolling()
 	}
-	for _, d := range devices {
+	for _, d := range takeStale(&e.stale.devices, e.M.Devices) {
 		for _, c := range d.Components {
 			h := model.OK
 			for _, f := range e.faultsOnComponent(c) {
@@ -370,15 +369,11 @@ func (e *Engine) rollup(cause uint64) {
 				e.health[c.Path] = h
 				e.stateEvent(c.Path, "health", prev, h, behaviourSrc, cause, h)
 			}
-			if c.Sub != nil && h != e.deviceHealth(c.Sub) {
-				// the sub-device commits its own health to this path next, so every roll-up
-				// finds a change here until the two agree
-				e.stale.family(d)
-			}
 		}
 		h := e.deviceHealth(d)
 		if prev := e.health[d.Path]; prev != h && !(prev == "" && h == model.OK) {
 			e.health[d.Path] = h
+			e.stale.family(d) // it may differ again at once: see family
 			e.stateEvent(d.Path, "health", prev, h, behaviourSrc, cause, h)
 		}
 	}
@@ -387,11 +382,10 @@ func (e *Engine) rollup(cause uint64) {
 // evalDomains evaluates the formation rule of each domain with a device touched since the last
 // time, over its racks.
 func (e *Engine) evalDomains(cause uint64) {
-	domains := takeStale(&e.stale.domains, e.M.Domains)
 	if e.rolling != nil {
-		e.rolling(nil, domains)
+		e.rolling()
 	}
-	for _, dom := range domains {
+	for _, dom := range takeStale(&e.stale.domains, e.M.Domains) {
 		st := "formed"
 		if dom.Formation != "" {
 			env := e.rackEnv(dom.Racks[0])

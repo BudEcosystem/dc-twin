@@ -126,8 +126,7 @@ func (e *Engine) setPower(d *model.Device, to string, src schema.EventSource, ca
 	if from == to {
 		return cause
 	}
-	d.State.Power = to
-	e.touch(d)
+	e.writePower(d, to)
 	d.State.PowerSince = e.now
 	sev := ""
 	c := e.stateEvent(d.Path, "power", from, to, src, cause, sev)
@@ -334,8 +333,7 @@ func (e *Engine) loseAC(d *model.Device, cause uint64) {
 	if !d.State.AC {
 		return
 	}
-	d.State.AC = false
-	e.touch(d)
+	e.writeAC(d, false)
 	e.stateEvent(d.Path, "ac", true, false, behaviourSrc, cause, "Warning")
 	e.cancel(e.transition[d.Path])
 	if s := e.substrates[d.Path]; s != nil {
@@ -363,8 +361,7 @@ func (e *Engine) restoreAC(d *model.Device, cause uint64, then func()) {
 		}
 		return
 	}
-	d.State.AC = true
-	e.touch(d)
+	e.writeAC(d, true)
 	e.stateEvent(d.Path, "ac", false, true, behaviourSrc, cause, "")
 	for _, ch := range d.Children {
 		ch := ch
@@ -514,8 +511,7 @@ func (e *Engine) recomputePower(cause uint64) {
 					e.restoreAC(s, cause, nil)
 					if s.State.Power == model.Off {
 						// a source restores its output when power returns
-						s.State.Power = model.On
-						e.touch(s)
+						e.writePower(s, model.On)
 						e.stateEvent(s.Path, "power", model.Off, model.On, behaviourSrc, cause, "")
 					}
 				} else if !want && s.State.AC {

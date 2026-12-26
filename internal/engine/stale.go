@@ -11,10 +11,11 @@ import (
 // under one hold of the write lock, so a roll-up that looked at the whole estate each time froze
 // every reader for as long as hosts x estate takes.
 //
-// Whatever changes an input of deviceHealth, componentHealth or evalDomains calls touch: a
-// fault's effects and its clearing, a device's power and input power, a power-chain node's mode.
-// (Sensor thresholds are evaluated only by the tick.) The tick rolls up everything, so a change
-// that was not touched is committed at most a tick late, never lost.
+// The write itself marks: what deviceHealth, componentHealth and evalDomains read of the owned
+// state is written only by the write functions below and by applyEffects, which marks after each
+// effect (TestHealthInputsAreWrittenWhereTheyAreMarked holds the source to that). Sensor
+// thresholds are evaluated only by the tick, and the tick rolls up everything, so a change that
+// was not marked would be committed at most a tick late, never lost.
 type stale struct {
 	devices, domains indexSet
 	deviceAt         map[*model.Device]int
@@ -47,9 +48,31 @@ func (e *Engine) touch(d *model.Device) {
 	}
 }
 
-// family marks a device with its parent and its sub-devices: a sub-device and the component it is
+func (e *Engine) writePower(d *model.Device, to string) {
+	d.State.Power = to
+	e.touch(d)
+}
+
+func (e *Engine) writeAC(d *model.Device, on bool) {
+	d.State.AC = on
+	e.touch(d)
+}
+
+func (e *Engine) writeMode(n *model.PowerNode, mode string) {
+	n.Mode = mode
+	e.touch(n.Device)
+}
+
+// writeFaults replaces the active faults, by a list with f added or removed.
+func (e *Engine) writeFaults(f *ActiveFault, faults []*ActiveFault) {
+	e.faults = faults
+	e.touch(f.Device)
+}
+
+// family marks a device with its parent and its sub-devices. A sub-device and the component it is
 // in its parent (a DPU) share a path, and so one committed health, which a roll-up commits from
-// both.
+// both, the parent's component first. While the two differ every roll-up finds a change, so one
+// that commits a device's health marks its family again.
 func (s *stale) family(d *model.Device) {
 	for _, x := range append([]*model.Device{d, d.Parent}, d.Children...) {
 		if i, ok := s.deviceAt[x]; ok {
@@ -87,6 +110,11 @@ func (s *indexSet) fill() {
 
 // takeStale empties the set and returns its members of all, in order.
 func takeStale[T any](s *indexSet, all []T) []T {
+	if len(s.list) == len(all) {
+		clear(s.in)
+		s.list = s.list[:0]
+		return all
+	}
 	slices.Sort(s.list)
 	out := make([]T, len(s.list))
 	for n, i := range s.list {

@@ -137,7 +137,7 @@ func (e *Engine) injectLocked(selStr, faultID string, params map[string]any, id 
 			Params: resolveParams(ref.Spec, params), Since: e.now, Spec: ref.Spec, Source: src, Sets: map[string]any{}}
 		f.Seq = e.commit(schema.Event{Kind: "fault", Source: src, Path: tg.path, Cause: cause, Severity: "Warning",
 			Message: "inject " + faultID + ": " + ref.Spec.Title, Data: map[string]any{"fault": faultID, "id": fid, "params": f.Params}})
-		e.faults = append(e.faults, f)
+		e.writeFaults(f, append(e.faults, f))
 		e.applyEffects(f)
 		if tg.c == nil && tg.p == nil && tg.s == nil && tg.d.HasBMC() && !e.bmcAvailable(tg.d) {
 			// a fault that hangs or resets the BMC (generic/bmc/unreachable, generic/bmc/reset)
@@ -493,8 +493,7 @@ func (e *Engine) clearLocked(f *ActiveFault, why string, src schema.EventSource,
 	if idx < 0 {
 		return
 	}
-	e.faults = append(e.faults[:idx], e.faults[idx+1:]...)
-	e.touch(f.Device)
+	e.writeFaults(f, append(e.faults[:idx], e.faults[idx+1:]...))
 	e.cancel(f.clearTimer)
 	c := e.commit(schema.Event{Kind: "fault", Source: src, Path: f.Target, Cause: cause,
 		Message: "clear " + f.Fault + " (" + why + ")", Data: map[string]any{"fault": f.Fault, "id": f.ID, "cleared": why}})

@@ -47,8 +47,8 @@ type Engine struct {
 	domains  map[string]string
 	flowLost map[string]time.Time
 	stale    stale // what the next roll-up looks at (stale.go)
-	// rolling, set by tests, sees what each roll-up is about to look at
-	rolling func([]*model.Device, []*model.Domain)
+	// rolling, set by tests, runs before each roll-up takes its marks
+	rolling func()
 	// chainLoad is the load each UPS on battery was carrying when its drain was last set
 	chainLoad map[string]float64
 
