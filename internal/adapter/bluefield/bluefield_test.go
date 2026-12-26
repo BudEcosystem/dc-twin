@@ -184,6 +184,32 @@ func (e *env) try(method, path, user, pass string) int {
 	return resp.StatusCode
 }
 
+// An event stream read through the front ends, as a finished response, when the estate goes down:
+// the front forwards the redfish engine's stream, so it ends with it.
+func TestEventStreamThroughTheFrontEndsWithTheEstate(t *testing.T) {
+	e := up(t)
+	_, es := e.do(t, "GET", "/redfish/v1/EventService", e.dev.Identity.BMCUser, e.dev.Identity.BMCPassword, nil, nil)
+	uri, _ := es["ServerSentEventUri"].(string)
+	if uri == "" {
+		t.Fatalf("the BlueField's EventService names no event stream: %v", es)
+	}
+	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // test
+	req, _ := http.NewRequest("GET", "https://"+e.addr+uri, nil)
+	req.SetBasicAuth(e.dev.Identity.BMCUser, e.dev.Identity.BMCPassword)
+	resp, err := (&http.Client{Transport: tr, Timeout: 30 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if ct := resp.Header.Get("Content-Type"); resp.StatusCode != 200 || ct != "text/event-stream" {
+		t.Fatalf("event stream: %s %s", resp.Status, ct)
+	}
+	e.tw.Down()
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Errorf("the event stream was cut, not ended: %v", err)
+	}
+}
+
 func (e *env) canonicals() map[string]int {
 	out := map[string]int{}
 	for _, ev := range e.tw.Engine.Events(0, func(ev schema.Event) bool { return ev.Path == dpuPath && ev.Request != nil }) {
