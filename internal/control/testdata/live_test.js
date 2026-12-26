@@ -159,29 +159,35 @@ async function checkEvents(live, when) {
   await idle(live); assert(Date.now() - t < 4500, `read again after ${Date.now() - t} ms`);
   await check(live, 'after a hung connection');
 
-  // eight windows of one browser, over its six connections: each loads, acts and has every event
-  const b = browser();
-  const wins = Array.from({ length: 8 }, () => page(0, b)), streams = () => wins.filter((w) => w.stream === 'open').length;
-  for (const w of wins) { let up; w.connect().then((x) => { up = x; }); await until('a window loads', () => up); w.start(); await until('its events', () => /open|polling/.test(w.stream)); }
-  assert.strictEqual(streams(), 3, 'the windows leave connections free');
+  // five windows of one browser are what they were, hidden or not: each has its stream, whatever else happens
+  const b = browser(), wins = Array.from({ length: 8 }, () => page(0, b)), count = (stream) => wins.filter((w) => w.stream === stream).length;
+  const load = async (w) => { let up; w.connect().then((x) => { up = x; }); await until('a window loads', () => up); w.start(); await until('its events', () => /open|polling/.test(w.stream)); };
+  for (const w of wins.slice(0, 5)) await load(w);
+  const [h1, h2] = wins; h1.show(false); h2.show(false); h2.show(true); h2.show(false);
+  await api('/utilisation', { select: dev.path, value: 0.5 });
+  for (const w of wins.slice(0, 5)) await checkEvents(w, 'one of five');
+  assert(count('open') === 5 && !wins.some((w) => w.crowded), 'five windows are left alone');
+
+  // the sixth and seventh have the streams of the two that are hidden, and the eighth, with five shown, asks for events
+  for (const w of wins.slice(5)) await load(w);
+  await until('the hidden make room', () => h1.stream === 'paused' && h2.stream === 'paused');
+  await until('those shown have the streams', () => count('open') === 5 && count('polling') === 1);
   let acted = 0; for (const [i, w] of wins.entries()) w.call('POST', '/utilisation', { select: dev.path, value: 0.1 + i / 100 }).then((r) => { if (r) acted++; });
   await until('every window\'s act done', () => acted === wins.length);
-  for (const [i, w] of wins.entries()) { await checkEvents(w, 'window ' + i); await idle(w); await check(w, 'window ' + i); }
+  for (const [i, w] of wins.entries()) if (w !== h1 && w !== h2) { await checkEvents(w, 'window ' + i); await idle(w); await check(w, 'window ' + i); }
 
-  // one with a stream is hidden, another's is gone: two others have theirs
-  const [hidden, gone] = wins.filter((w) => w.stream === 'open');
-  hidden.show(false); gone.closeStream(); gone.stream = 'gone';
-  assert.strictEqual(hidden.stream, 'paused');
-  await until('the streams taken over', () => streams() === 3);
-  const seenBefore = hidden.lastSeq;
+  // one with a stream is closed: the one that asked has it. The hidden know nothing until they are shown
+  const hidden = h1, gone = wins[3], seenBefore = hidden.lastSeq;
+  gone.closeStream(); gone.stream = 'gone';
+  await until('the stream taken over', () => count('open') === 5);
   await api('/cable', { link: link.id, state: 'replace' });
   await api('/faults/clear', { target: '**' });
-  for (const w of wins) if (w !== hidden && w !== gone) { await checkEvents(w, 'after streams moved'); await until('the cable back', () => !w.pulled.has(link.id)); }
+  for (const w of wins) if (w !== hidden && w !== h2 && w !== gone) { await checkEvents(w, 'after streams moved'); await until('the cable back', () => !w.pulled.has(link.id)); }
   assert(hidden.lastSeq === seenBefore && hidden.pulled.has(link.id), 'a hidden window asks for no events');
-  hidden.show(true);
-  await until('the hidden window caught up', () => !hidden.pulled.has(link.id) && !hidden.faultViews.length);
+  hidden.show(true); assert(hidden.behind, 'it says that it is catching up');
+  await until('the hidden window caught up', () => !hidden.behind);
+  assert(!hidden.pulled.has(link.id) && !hidden.faultViews.length, 'and has when it says no more');
   await checkEvents(hidden, 'the hidden window, shown'); await idle(hidden); await check(hidden, 'the hidden window, shown');
-  assert.strictEqual(hidden.stream, 'polling', 'its stream went to another');
   // hidden all together, through more events than one answer to a load holds
   for (const w of wins) w.show(false);
   const [last] = (await api('/events?since=0&limit=1&reads=false')); let more;
@@ -192,7 +198,7 @@ async function checkEvents(live, when) {
 
   // a stream whose missed events cannot be read is begun again, and leaves no connection behind
   const one = browser(), flaky = page(0, { ...one, via: (url, opt) => (failing && url.includes('/events?') ? (failing--, Promise.reject(new Error('lost'))) : one.via(url, opt)) }); let failing = 0;
-  assert(await flaky.connect()); failing = 2; flaky.openStream();
+  assert(await flaky.connect()); failing = 2; flaky.crowded = true; flaky.openStream();
   await until('the stream open', () => flaky.stream === 'open'); await idle(flaky);
   assert.strictEqual(failing, 0); assert.strictEqual(one.open(), 1, 'one stream, one connection');
   flaky.closeStream();

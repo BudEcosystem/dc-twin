@@ -15,8 +15,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,7 +63,7 @@ type Server struct {
 	lastApply  *ApplyResult
 
 	streamsMu sync.Mutex
-	streams   map[string]int // event streams open, by the client that named itself
+	streams   map[string]*clientStreams // event streams open, by the client that named itself
 }
 
 // Twin is the running twin (it changes when an apply restarts the estate).
@@ -248,13 +250,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, eng.DeviceView(ds[0]))
 	case p == "/events" && r.Method == http.MethodGet:
-		since, _ := strconv.ParseUint(q.Get("since"), 10, 64)
-		filter := eventFilter(q)
-		evs := eng.Events(since, filter)
-		if n, _ := strconv.Atoi(q.Get("limit")); n > 0 && len(evs) > n {
-			evs = evs[len(evs)-n:]
-		}
-		writeJSON(w, evs)
+		writeJSON(w, eventsSince(eng, q))
 	case p == "/estate" && r.Method == http.MethodGet:
 		// the file the running estate came from: as text, or with ?format=json as a tree
 		b, err := os.ReadFile(s.T.File)
@@ -580,33 +576,90 @@ func eventFilter(q map[string][]string) func(schema.Event) bool {
 	}
 }
 
+// eventsSince are the events after ?since= that pass the filter, the newest ?limit= of them.
+func eventsSince(eng *engine.Engine, q url.Values) []schema.Event {
+	since, _ := strconv.ParseUint(q.Get("since"), 10, 64)
+	evs := eng.Events(since, eventFilter(q))
+	if n, _ := strconv.Atoi(q.Get("limit")); n > 0 && len(evs) > n {
+		evs = evs[len(evs)-n:]
+	}
+	return evs
+}
+
 // streamKeepAlive is how often a quiet event stream sends a comment line.
 var streamKeepAlive = 20 * time.Second
 
 // streamsPerClient is how many event streams a client that names itself (?client=) may hold. The
 // console names its browser, which opens six HTTP/1.1 connections to a host for all its windows
-// together. A stream keeps one, and every other request of every window has the rest to share.
-const streamsPerClient = 3
+// together: a stream keeps one, and a sixth would leave none for anything else.
+const streamsPerClient = 5
 
-// takeStream counts a stream of client, and is false when it has its share already.
-func (s *Server) takeStream(client string) bool {
-	s.streamsMu.Lock()
-	defer s.streamsMu.Unlock()
-	if s.streams[client] >= streamsPerClient {
-		return false
-	}
-	if s.streams == nil {
-		s.streams = map[string]int{}
-	}
-	s.streams[client]++
-	return true
+// clientStreams are the streams of a client that names itself. Once it has asked for one too many
+// it is crowded, until it has none: each of its streams is told, so a window that can do without
+// one (it is hidden) gives it up.
+type clientStreams struct {
+	open    []*clientStream
+	crowded bool
 }
 
-func (s *Server) leaveStream(client string) {
+type clientStream struct {
+	page string
+	told chan struct{} // the client is crowded
+	end  chan struct{} // the same page has another
+}
+
+func (c *clientStreams) remove(st *clientStream) {
+	c.open = slices.DeleteFunc(c.open, func(o *clientStream) bool { return o == st })
+}
+
+// takeStream is a place for a stream of client, or nil when all are taken. A page has one: its
+// next takes the place of the one before, whose connection may have been cut off without a word.
+func (s *Server) takeStream(client, page string) *clientStream {
 	s.streamsMu.Lock()
 	defer s.streamsMu.Unlock()
-	if s.streams[client]--; s.streams[client] == 0 {
-		delete(s.streams, client)
+	c := s.streams[client]
+	if c == nil {
+		c = &clientStreams{}
+		if s.streams == nil {
+			s.streams = map[string]*clientStreams{}
+		}
+		s.streams[client] = c
+	}
+	for _, o := range slices.Clone(c.open) {
+		if page != "" && o.page == page {
+			close(o.end)
+			c.remove(o)
+		}
+	}
+	if len(c.open) >= streamsPerClient {
+		c.crowded = true
+		for _, o := range c.open {
+			o.tell()
+		}
+		return nil
+	}
+	st := &clientStream{page: page, told: make(chan struct{}, 1), end: make(chan struct{})}
+	if c.crowded {
+		st.tell()
+	}
+	c.open = append(c.open, st)
+	return st
+}
+
+func (st *clientStream) tell() {
+	select {
+	case st.told <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Server) leaveStream(client string, st *clientStream) {
+	s.streamsMu.Lock()
+	defer s.streamsMu.Unlock()
+	if c := s.streams[client]; c != nil {
+		if c.remove(st); len(c.open) == 0 {
+			delete(s.streams, client)
+		}
 	}
 }
 
@@ -618,12 +671,15 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, t *twin.Twin, ge
 		jsonErr(w, 500, "streaming unsupported")
 		return
 	}
-	if client := r.URL.Query().Get("client"); client != "" {
-		if !s.takeStream(client) {
-			jsonErr(w, http.StatusTooManyRequests, "this client has its share of event streams: ask for /v1/events?since=")
+	mine := &clientStream{} // of a client that does not name itself: never told, never ended
+	if q := r.URL.Query(); q.Get("client") != "" {
+		if mine = s.takeStream(q.Get("client"), q.Get("page")); mine == nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "this client has its share of event streams: its events since ?since= come with this", "events": eventsSince(t.Engine, q)})
 			return
 		}
-		defer s.leaveStream(client)
+		defer s.leaveStream(q.Get("client"), mine)
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -640,6 +696,11 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, t *twin.Twin, ge
 			return
 		case <-gen:
 			return
+		case <-mine.end:
+			return
+		case <-mine.told:
+			fmt.Fprint(w, ": crowded\n\n")
+			fl.Flush()
 		case <-keep.C:
 			fmt.Fprint(w, ": keep-alive\n\n")
 			fl.Flush()

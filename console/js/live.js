@@ -11,7 +11,7 @@ window.TC = window.TC || {};
 TC.Live = (() => {
   const { formatKey, formatTag, fmtClock, SEVN } = TC.data;
   const STREAM_LIMIT = 3000;
-  const SHARED_POLL = 2000; // ms between asks for events by a window that has no stream of its own
+  const CROWDED_POLL = 2000; // ms between asks for events by a window that is refused a stream
   const STALL = 20000; // ms without a byte after which a refresh is given up
 
   // What the console draws of the devices and the cabling, and with &since= only what changed. A twin
@@ -20,8 +20,8 @@ TC.Live = (() => {
 
   // A browser opens six HTTP/1.1 connections to a twin for all its windows together, and an event
   // stream keeps one: with six streams nothing else gets through, acts included. So each stream says
-  // which browser it is of, and the twin refuses it past its share. HTTP/2 has no such limit. With
-  // no storage to keep the name in, nothing is said and the stream is not counted.
+  // which browser it is of, and the twin refuses the sixth. HTTP/2 has no such limit. With no
+  // storage to keep the name in, nothing is said and the stream is not counted.
   function browserName() {
     try {
       const nav = performance.getEntriesByType('navigation')[0];
@@ -71,13 +71,15 @@ TC.Live = (() => {
       this.estate = { name: '…', seed: null, packs: null, hall: 'HALL', hallName: 'hall', site: 'site' };
       this.linksRead = false;
       this.dirty = {}; this.flushT = null; this.flushing = false; this.gen = 0; // what the next refresh reads
+      this.page = Math.random().toString(36).slice(2); this.crowded = false; this.behind = false; // see makeRoom
     }
 
     // ---------------------------------------------------------------- the API
     async api(method, path, body, type, watch) {
-      // no-store: a browser has requests for one address wait for each other to fill its cache, all windows' together.
-      // Refreshes come after acts and page loads when connections are short.
-      const opt = { method, headers: { Authorization: 'Bearer ' + this.token }, cache: 'no-store', priority: watch ? 'low' : 'auto', signal: watch && watch.signal };
+      const opt = { method, headers: { Authorization: 'Bearer ' + this.token }, signal: watch && watch.signal };
+      // Many windows on few connections: identical requests do not wait for each other to fill the
+      // browser's cache, and refreshes come after acts and page loads.
+      if (this.crowded) { opt.cache = 'no-store'; if (watch) opt.priority = 'low'; }
       if (body !== undefined) { opt.headers['Content-Type'] = type === 'yaml' ? 'application/yaml' : 'application/json'; opt.body = type === 'yaml' ? body : JSON.stringify(body); }
       let r = await fetch('/v1' + path, opt);
       if (watch) r = watch.body(r);
@@ -155,11 +157,7 @@ TC.Live = (() => {
       setInterval(() => this.pollStatus().catch(() => {}), 3000);
       setInterval(() => { if (!document.hidden) this.mark('devices', 'facility', 'storage'); }, 5000);
       setInterval(() => { if (!document.hidden) this.mark('links'); }, 15000);
-      document.addEventListener('visibilitychange', () => {
-        if (this.applying) return; // the stream is opened when the estate is back
-        this.openStream();
-        if (!document.hidden) this.markAll(); // the floor does not wait for the events
-      });
+      document.addEventListener('visibilitychange', () => this.shownOrHidden());
       setInterval(() => this.changed(), 1000); // the clock and the event flashes move without data
     }
     changed() { this.onChange(); }
@@ -260,8 +258,8 @@ TC.Live = (() => {
       this.flushAt = Date.now() + wait;
       this.flushT = setTimeout(async () => {
         this.flushT = null; this.flushing = true;
-        const ok = await this.flush().catch(() => false);
-        this.flushing = false;
+        const { behind } = this, ok = await this.flush().catch(() => false);
+        this.flushing = false; if (ok && behind) { this.behind = false; this.changed(); }
         if (Object.keys(this.dirty).length) this.schedule(ok ? 300 : 5000);
       }, wait);
     }
@@ -348,12 +346,11 @@ TC.Live = (() => {
       return true;
     }
     // The events after one, the newest limit of them. False when they could not be read.
-    async backfill(since, limit = 1500, fresh = false) {
+    async backfill(since, limit = 1500) {
       const gen = this.gen, q = new URLSearchParams({ since: String(since), limit: String(limit) }); if (!this.reads) q.set('reads', 'false');
-      let evs; try { evs = await this.poll('/events?' + q) || []; } catch (e) { return false; }
+      let evs; try { evs = await (this.crowded ? this.poll('/events?' + q) : this.api('GET', '/events?' + q)); } catch (e) { return false; }
       if (gen !== this.gen) return false; // the estate has been read again since: its events are others
-      for (const e of evs) this.add(e, fresh);
-      if (fresh && evs.length >= limit) this.markAll(); // older ones were left out, with what they changed
+      for (const e of evs || []) this.add(e, false);
       this.changed();
       return true;
     }
@@ -361,31 +358,40 @@ TC.Live = (() => {
     // The event stream (server-sent events) is read with fetch, so the token goes in a header and
     // never in a URL a proxy in front would log. It reconnects when it drops, a second later and
     // then twice as long each time it fails, up to 15 s, so a twin that is down is not hammered.
-    // A hidden page has no stream: it takes up where it left off when it is shown. A page the twin
-    // refuses one (the browser's other windows have their share) asks for the events instead, and
-    // for a stream again each time, so it has one soon after another window is closed or hidden.
     openStream() {
       this.closeStream();
-      if (document.hidden) { this.stream = 'paused'; return; }
+      if (this.crowded && document.hidden) { this.stream = 'paused'; return; }
       const ctl = new AbortController(); this.es = ctl; this.stream = 'connecting';
       const q = new URLSearchParams(); if (!this.reads) q.set('reads', 'false');
       let wait = 1000;
       const run = async () => {
-        const name = browserName(); if (name) q.set('client', name); // read each time: windows opened together settle on one
+        // read each time: windows opened together settle on one name. The rest is for when it is refused
+        const gen = this.gen, name = browserName(); if (name) for (const [k, v] of Object.entries({ client: name, page: this.page, since: this.lastSeq, limit: STREAM_LIMIT })) q.set(k, v);
         try {
           const r = await fetch('/v1/events/stream?' + q, { headers: { Authorization: 'Bearer ' + this.token }, cache: 'no-store', signal: ctl.signal });
-          const refused = r.status === 429, polling = this.stream === 'polling';
-          if (refused) await r.text(); // which gives its connection back
-          else if (!r.ok || !r.body) throw new Error(`${r.status}`);
-          // The events missed come before those of the stream, which waits meanwhile. As many as the
-          // log holds: what is left out would have been dropped from it by now.
-          if (!await this.backfill(this.lastSeq, STREAM_LIMIT, refused && polling)) { if (!refused) r.body.cancel(); throw new Error('the events were not read'); }
+          if (r.status === 429) { // refused: the events come with the answer
+            const { events } = await r.json(), polling = this.stream === 'polling';
+            this.makeRoom();
+            if (ctl.signal.aborted) return;
+            if (gen !== this.gen) throw new Error('the estate has been read again since');
+            for (const e of events || []) this.add(e, polling);
+            this.stream = 'polling'; wait = 1000;
+            if (!polling || (events || []).length >= STREAM_LIMIT) this.markAll(); // as below, or older events were left out
+            this.changed();
+            // the first time soon: a hidden window may have made room by then
+            setTimeout(() => { if (!ctl.signal.aborted) run(); }, polling ? CROWDED_POLL : 500);
+            return;
+          }
+          if (!r.ok || !r.body) throw new Error(`${r.status}`);
+          const missed = this.backfill(this.lastSeq, this.crowded ? STREAM_LIMIT : undefined);
+          // A window that was hidden may have missed many. They come before those of the stream, which
+          // waits meanwhile: as many as the log holds, what is left out would have been dropped by now.
+          if (this.crowded && !await missed) { r.body.cancel(); throw new Error('the events were not read'); }
           if (ctl.signal.aborted) return;
-          this.stream = refused ? 'polling' : 'open'; wait = 1000;
+          this.stream = 'open'; wait = 1000;
           // nothing is lost while the stream is open, but what happened while it was not is known only
           // from the twin's state: some of it has no event left to backfill, and backfill marks nothing
-          if (!refused || !polling) this.markAll();
-          if (refused) { setTimeout(() => { if (!ctl.signal.aborted) run(); }, SHARED_POLL); return; }
+          this.markAll();
           const rd = r.body.pipeThrough(new TextDecoderStream()).getReader();
           let buf = '';
           for (;;) {
@@ -394,6 +400,7 @@ TC.Live = (() => {
             buf += value;
             let i;
             while ((i = buf.indexOf('\n\n')) >= 0) {
+              if (buf.startsWith(': crowded')) this.makeRoom();
               const data = buf.slice(0, i).split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trimStart()).join('\n');
               buf = buf.slice(i + 2);
               if (!data) continue; // a keep-alive
@@ -408,6 +415,17 @@ TC.Live = (() => {
         wait = Math.min(wait * 2, 15000);
       };
       run();
+    }
+    // The twin says this browser wants more streams than it has connections for. From now on a
+    // window has one only while it is shown, and takes up where it left off when it is shown again;
+    // one shown that is refused a stream asks again and again, and gets the events with each refusal.
+    makeRoom() { this.crowded = true; if (document.hidden) this.openStream(); }
+    shownOrHidden() {
+      if (!this.crowded || this.applying) return; // an apply opens the stream when the estate is back
+      this.openStream();
+      if (document.hidden) return;
+      this.behind = true; this.changed(); // said on the page until the floor has been read again
+      this.markAll(); this.schedule(0);
     }
     closeStream() { if (this.es) this.es.abort(); this.es = null; }
     onKinds(k) { const want = !!k.read; if (want !== this.reads) { this.reads = want; this.openStream(); if (want) this.backfill(0); } }
