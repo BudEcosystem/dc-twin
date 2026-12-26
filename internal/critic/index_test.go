@@ -98,8 +98,11 @@ func randomLog(rng *rand.Rand, n int, odd string) []schema.Event {
 		if odd == "clock steps back" && rng.Intn(12) == 0 {
 			after = -time.Duration(rng.Intn(40)) * time.Second
 		}
-		if odd == "slow" {
+		switch odd {
+		case "slow":
 			after *= 60
+		case "equal times":
+			after = after / time.Second * time.Second // most are nought
 		}
 		if odd == "burst" && i == n/2 {
 			for k := 0; k < 620; k++ {
@@ -109,11 +112,15 @@ func randomLog(rng *rand.Rand, n int, odd string) []schema.Event {
 		p := pick(paths...)
 		switch k := rng.Intn(100); {
 		case k < 5:
-			f := fault{fmt.Sprint("f", i), p, pick("generic/leak/tray-detector", "generic/leak/rack-point", "generic/cabling/cable-swap", "nvidia/xid/xid-79")}
+			id := fmt.Sprint("f", i)
+			if odd == "faults never clear" || rng.Intn(5) == 0 {
+				id = pick("f", "g") // an id used again while the first is open
+			}
+			f := fault{id, p, pick("generic/leak/tray-detector", "generic/leak/rack-point", "generic/cabling/cable-swap", "nvidia/xid/xid-79")}
 			last = b.fault(f.path, f.id, f.name, after)
 			open = append(open, f)
 			b.state(p, "health", "OK", "Critical", last, 0)
-		case k < 8 && len(open) > 0:
+		case k < 8 && len(open) > 0 && odd != "faults never clear":
 			b.clear(open[0].path, open[0].id, open[0].name, after)
 			b.state(open[0].path, "health", "Critical", "OK", 0, 0)
 			open = open[1:]
@@ -150,7 +157,7 @@ func randomLog(rng *rand.Rand, n int, odd string) []schema.Event {
 		default:
 			e := schema.Event{Kind: "request", Path: p, Source: schema.EventSource{Class: pick("stack", "stack", "stack", "stack", "operator"),
 				Principal: pick("admin", "monitor", ""), Address: "127.0.0.1:600"}}
-			if e.Source.Principal == "" { // one component at most answers for a request
+			if e.Source.Principal == "" || odd == "two components" { // whose user and address both match
 				e.Source.Address = pick("10.9.0.1:500", "127.0.0.1:600")
 			}
 			if rng.Intn(40) > 0 {
@@ -182,6 +189,12 @@ func randomLog(rng *rand.Rand, n int, odd string) []schema.Event {
 		for i := 2; i < len(b.evs); i++ {
 			if rng.Intn(15) == 0 {
 				b.evs[i].Seq = b.evs[i-1].Seq
+			}
+		}
+	case "missing causes":
+		for i := range b.evs {
+			if rng.Intn(3) == 0 {
+				b.evs[i].Cause = uint64(rng.Intn(3 * n)) // itself, a later event, or none
 			}
 		}
 	case "bad times":
@@ -223,22 +236,34 @@ func TestJudgementsEqualThePlainOnes(t *testing.T) {
 	var mu sync.Mutex
 	broken := map[string]bool{}
 	t.Run("runs", func(t *testing.T) {
-		for _, odd := range []string{"in order", "clock steps back", "virtual", "unordered", "repeated numbers", "bad times", "no start", "no stack", "slow", "burst"} {
+		for _, odd := range []string{"in order", "clock steps back", "virtual", "unordered", "repeated numbers", "bad times", "no start", "no stack", "slow", "burst",
+			"equal times", "missing causes", "faults never clear", "two components"} {
 			t.Run(odd, func(t *testing.T) {
 				t.Parallel()
 				for seed := 0; seed < seeds; seed++ {
 					evs := randomLog(rand.New(rand.NewSource(int64(seed))), 250, odd)
+					// a live run is judged as far as it has come: from its first event on
+					cuts := []int{1, 2, 1 + (seed*37+60)%len(evs), len(evs)}
 					for _, res := range []*Resolved{shipped, forms} {
-						got := judgedBy(t, evs, func(h *History) (*Judgement, error) { return JudgeHistory(h, res, Options{}) })
-						want := judgedBy(t, evs, func(h *History) (*Judgement, error) { return judgePlainly(h, res) })
-						if a, b := got.json(t), want.json(t); a != b {
-							t.Fatalf("policy %s, seed %d: the judgement differs\n%s", res.Name, seed, firstDiff(b, a))
+						for _, n := range cuts {
+							var twice string
+							got := judgedBy(t, evs[:n], func(h *History) (*Judgement, error) {
+								j, err := JudgeHistory(h, res, Options{})
+								if err == nil {
+									twice = judged{j}.json(t)
+								}
+								return JudgeHistory(h, res, Options{})
+							})
+							want := judgedBy(t, evs[:n], func(h *History) (*Judgement, error) { return judgePlainly(h, res) }).json(t)
+							if a := got.json(t); a != want || a != twice {
+								t.Fatalf("policy %s, seed %d, first %d events: the judgement differs\n%s\n\njudged once:\n%s", res.Name, seed, n, firstDiff(want, a), firstDiff(want, twice))
+							}
+							mu.Lock()
+							for r := range rules(got.Judgement) {
+								broken[r] = true
+							}
+							mu.Unlock()
 						}
-						mu.Lock()
-						for r := range rules(got.Judgement) {
-							broken[r] = true
-						}
-						mu.Unlock()
 					}
 				}
 			})
@@ -307,6 +332,101 @@ func TestOneAnswerServesOnlyWhatReadsOneField(t *testing.T) {
 	} {
 		if p := x.program(src); p.err != nil || p.field != want {
 			t.Errorf("%s: field %q, %v; want %q", src, p.field, p.err, want)
+		}
+	}
+}
+
+// TestReusedAnswersReadNothingElse: a random condition whose answers are reused gives, over random
+// requests, the answer it gives with the run out of reach and every other field and variable
+// taken away.
+func TestReusedAnswersReadNothingElse(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	pick := func(xs ...string) string { return xs[rng.Intn(len(xs))] }
+	var truth func(depth int) string
+	value := func() string {
+		return pick("event.target", "event.target", "event.target", "event.method", "event.status", "event.path", "event.from", "before.power", "run.id", "m",
+			`string(event.target)`, `model.state({"path": event.target, "field": "x"})`, `event.target.size()`, `event["target"]`, `event.target.holders("x")`, `"a"`, `400`)
+	}
+	truth = func(depth int) string {
+		if depth > 0 {
+			switch rng.Intn(6) {
+			case 0:
+				return "(" + truth(depth-1) + pick(" && ", " || ") + truth(depth-1) + ")"
+			case 1:
+				return "!(" + truth(depth-1) + ")"
+			case 2:
+				return "(" + truth(depth-1) + " ? " + truth(depth-1) + " : " + truth(depth-1) + ")"
+			case 3:
+				return pick("[1, 2]", "[event.target]", `["a", "GET"]`) + pick(".exists", ".all") + "(m, " + truth(depth-1) + ")"
+			}
+		}
+		return pick(value()+" == "+value(), value()+" != "+value(), "event.target.contains("+value()+")", `string(event.target).matches("(?i)a|x")`,
+			"has(event.target)", "affected", "permitted", `events.count({"kind": "request"}) > 1`, "{"+`"k": `+value()+"}.k == "+value())
+	}
+	x, err := newEvaluator(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := Build(randomLog(rng, 300, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reused, differs := 0, 0
+	for i := 0; i < 6000; i++ {
+		src := truth(3)
+		p := x.program(src)
+		if p.err != nil || p.field == "" {
+			continue
+		}
+		reused++
+		seen := map[bool]bool{}
+		for k := 0; k < 8; k++ {
+			e := h.Events[rng.Intn(len(h.Events))]
+			if e.Request == nil {
+				continue
+			}
+			view := h.EventView(e)
+			full, _ := x.truth(src, histWorld{h: h, seq: e.Seq}, map[string]any{"event": view, "before": h.View(e.Path, e.Seq), "affected": k%2 == 0,
+				"permitted": k%3 == 0, "run": map[string]any{"id": "r1"}})
+			alone, _ := x.truth(src, nil, map[string]any{"event": map[string]any{p.field: view[p.field]}})
+			if full != alone {
+				t.Fatalf("%s: %v for %s, %v from its %s alone", src, full, describeEvent(h, e), alone, p.field)
+			}
+			seen[full] = true
+		}
+		if len(seen) == 2 {
+			differs++
+		}
+	}
+	t.Logf("%d conditions reused answers, %d of them gave both", reused, differs)
+	if reused < 200 || differs < 50 {
+		t.Errorf("only %d conditions reused answers and %d gave both: the test shows too little", reused, differs)
+	}
+}
+
+// TestOneHistoryJudgedAtOnce: judgements of one rebuilt run made at the same time are the same.
+func TestOneHistoryJudgedAtOnce(t *testing.T) {
+	h, err := Build(randomLog(rand.New(rand.NewSource(3)), 250, "two components"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := refPolicy(t)
+	out := make([]string, 4)
+	var wg sync.WaitGroup
+	for i := range out {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if j, err := JudgeHistory(h, res, Options{}); err == nil {
+				b, _ := json.Marshal(j)
+				out[i] = string(b)
+			}
+		}()
+	}
+	wg.Wait()
+	for _, s := range out {
+		if s == "" || s != out[0] {
+			t.Fatal("judgements made at the same time differ")
 		}
 	}
 }

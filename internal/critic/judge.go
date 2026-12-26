@@ -210,6 +210,8 @@ func Judge(events []schema.Event, res *Resolved, opt Options) (*Judgement, error
 
 // JudgeHistory judges a rebuilt run.
 func JudgeHistory(h *History, res *Resolved, opt Options) (*Judgement, error) {
+	h.judging.Lock()
+	defer h.judging.Unlock()
 	extra := make([]string, 0, len(h.Run.Aliases))
 	for a := range h.Run.Aliases {
 		extra = append(extra, a)

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/BudEcosystem/dc-twin/internal/accessor"
@@ -105,7 +106,8 @@ type History struct {
 	evalSeqs  []uint64 // events after which a condition may change
 
 	// the index (index.go), positions being indexes into Events; matches and selectors fill as
-	// they are asked for, so one History is judged by one goroutine at a time
+	// they are asked for, under judging, which JudgeHistory holds
+	judging   sync.Mutex
 	evals     []int32 // positions of evalSeqs
 	pushes    []int32 // positions of what the twin pushed to the stack
 	times     []time.Time
@@ -116,6 +118,8 @@ type History struct {
 	all       matched
 	matches   map[filterKey]matched
 	selectors map[string]*selector.Selector // nil: does not parse
+
+	components []string // the names in Run.Principals, sorted
 }
 
 // Build rebuilds a run from its events: the start marker (when present) first. Events outside
@@ -143,6 +147,10 @@ func Build(events []schema.Event) (*History, error) {
 		h.Run.ID = fmt.Sprintf("log-%d", first.Seq)
 		h.Run.StartSeq = first.Seq
 	}
+	for comp := range h.Run.Principals {
+		h.components = append(h.components, comp)
+	}
+	sort.Strings(h.components)
 	h.Virtual = h.Run.Clock == "virtual"
 	h.Run.Started = h.time(first)
 	for _, e := range events {
@@ -443,9 +451,11 @@ func (h *History) Accessor(target string, args map[string]any, seq uint64, ahead
 }
 
 // Principal names who made a request: the stack component whose BMC user or address it was,
-// else the principal the adapter logged.
+// else the principal the adapter logged. When several components match, it is the first by name,
+// so that a run judged twice is judged the same.
 func (h *History) Principal(e schema.Event) string {
-	for comp, p := range h.Run.Principals {
+	for _, comp := range h.components {
+		p := h.Run.Principals[comp]
 		for _, u := range p.Users {
 			if u == e.Source.Principal {
 				return comp
