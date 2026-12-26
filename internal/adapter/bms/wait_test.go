@@ -180,6 +180,27 @@ func TestUpWaitsForABrokerThatAnswers(t *testing.T) {
 	}
 }
 
+// A stack's broker that is up but takes longer than brokerAnswer over the login does not hold up,
+// and is connected by the same first attempt a moment later, with everything published.
+func TestSlowBrokerIsConnectedAfterUp(t *testing.T) {
+	addr := stackBroker(t, "127.0.0.1:0", &slowBroker{connect: brokerAnswer * 5 / 2})
+	_, a, logs := upWithBroker(t, addr, nil)
+	if isReady(a) {
+		t.Fatal("up waited for a broker slower than brokerAnswer")
+	}
+	select {
+	case <-a.Ready():
+	case <-time.After(15 * time.Second):
+		t.Fatal("the slow broker was never connected")
+	}
+	if len(a.Published("BMS/v1/PUB/Metadata/#", time.Time{})) == 0 || len(a.Published("BMS/v1/PUB/Value/#", time.Time{})) == 0 {
+		t.Error("the first publication is not complete")
+	}
+	if s := logs.String(); strings.Count(s, "not connected yet") != 1 || !strings.Contains(s, "no answer within 1s") {
+		t.Errorf("log:\n%s", s)
+	}
+}
+
 // A broker that comes after up gets the same first publications, in the same order, as one that
 // was there, with the state of that moment; and the log says the connection came.
 func TestLateBrokerGetsTheSamePublications(t *testing.T) {
