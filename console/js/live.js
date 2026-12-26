@@ -233,7 +233,9 @@ TC.Live = (() => {
     // while one is in flight goes together in the next, so a slow link never carries a queue of them.
     mark(...what) { for (const k of what) this.dirty[k] = true; this.schedule(300); }
     schedule(wait) {
-      if (this.flushT || this.flushing) return;
+      if (this.flushing || (this.flushT && this.flushAt <= Date.now() + wait)) return;
+      clearTimeout(this.flushT); // a retry that was to come later: something has happened since
+      this.flushAt = Date.now() + wait;
       this.flushT = setTimeout(async () => {
         this.flushT = null; this.flushing = true;
         const ok = await this.flush().catch(() => false);

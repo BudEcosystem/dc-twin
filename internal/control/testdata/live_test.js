@@ -121,8 +121,11 @@ async function check(live, when) {
   await api('/cable', { link: link.id, state: 'pull' });
   live.mark('devices', 'links');
   await until('a request that hangs', () => hung >= 2);
+  await until('the hung refresh given up', () => live.flushT && !live.flushing);
   net.via = (url, opt) => fetch(url, opt);
-  await idle(live); await check(live, 'after a hung connection');
+  const t = Date.now(); live.mark('faults'); // an event, an act, the stream back: no waiting for the retry
+  await idle(live); assert(Date.now() - t < 3000, `read again after ${Date.now() - t} ms`);
+  await check(live, 'after a hung connection');
 
   // someone else's apply: another floor, another engine, and versions this one never gave out
   let was = null; live.onRestart = (x) => { was = x; };
