@@ -195,8 +195,14 @@ func TestAClientThatNamesItselfHasAShareOfStreams(t *testing.T) {
 			t.Errorf("stream %d was told %q", i, l)
 		}
 	}
-	if code, _ := openStream(t, srv, "?client=b&page=new"); code != http.StatusOK {
+	// and so is one it opens from then on
+	if code, lines := openStream(t, srv, "?client=a&page=1"); code != http.StatusOK || nextLine(t, lines) != ": crowded" {
+		t.Errorf("a crowded client's next stream: %d, or it was not told", code)
+	}
+	if code, lines := openStream(t, srv, "?client=b&page=new"); code != http.StatusOK {
 		t.Errorf("another client's stream: %d", code)
+	} else if id := eng.Commit(schema.Event{Kind: "twin", Message: "for all"}); nextLine(t, lines) != fmt.Sprintf("id: %d", id) {
+		t.Error("another client was told something")
 	}
 }
 
