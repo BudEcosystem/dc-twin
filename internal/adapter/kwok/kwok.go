@@ -17,9 +17,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -53,11 +55,42 @@ const (
 	reportFrequency = 5 * time.Minute
 	resyncEvery     = 10 * time.Second
 	debounce        = 100 * time.Millisecond
-	workers         = 16
 )
 
-// renewEvery is the kubelet's lease renewal interval (a var so a test can shorten it).
-var renewEvery = 10 * time.Second
+// limits bounds one of the adapter's two API clients.
+type limits struct {
+	qps     float32
+	burst   int
+	workers int // requests in flight at once
+}
+
+// nodeLimits bounds the writes that say what the hosts are: registration and status. The rate
+// follows the number of hosts, so registering takes a few seconds rather than growing with the
+// estate, up to a ceiling: past that a large estate takes longer rather than asking one API
+// server for more. The burst is the same at every size.
+func nodeLimits(hosts int) limits { return clientLimits(hosts, 1000, 64) }
+
+// leaseLimits bounds lease renewals, which have a client of their own, as a kubelet's heartbeat
+// has, so that no amount of registering can hold them up. The rate is twice what the hosts'
+// kubelets would send between them, so a round is spread over half the interval, and one that
+// has to re-read every lease first (after the API server was away) still fits in it. It has no
+// ceiling: a rate below the kubelets' own would let healthy nodes' leases lapse.
+func leaseLimits(hosts int) limits {
+	return clientLimits(2*hosts/int(renewInterval/time.Second), math.MaxInt, math.MaxInt)
+}
+
+// clientLimits is a client that sends qps requests/s, at least 100 and at most maxQPS. A worker
+// waits for each answer, so there are enough of them to keep the rate up at 125 ms an answer.
+func clientLimits(qps, maxQPS, maxWorkers int) limits {
+	qps = min(max(qps, 100), maxQPS)
+	return limits{qps: float32(qps), burst: 200, workers: min(max(qps/8, 16), maxWorkers)}
+}
+
+// renewInterval is the kubelet's lease renewal interval; renewEvery is a var so a test can
+// shorten it.
+const renewInterval = 10 * time.Second
+
+var renewEvery = renewInterval
 
 func init() {
 	twin.Register(Name, func() adapter.Adapter { return New() })
@@ -66,7 +99,10 @@ func init() {
 // Adapter is the kwok projection.
 type Adapter struct {
 	rt     *adapter.Runtime
-	cs     kubernetes.Interface
+	cs     kubernetes.Interface // registers nodes and posts their status
+	hb     kubernetes.Interface // renews leases
+	nodes  limits
+	leases limits
 	server string
 	estate string
 
@@ -86,8 +122,9 @@ type Adapter struct {
 	wg     sync.WaitGroup
 }
 
-// host is one model host and what the adapter last wrote for it. Fields after `d` are touched
-// only by the worker syncing that host, which the dirty set serialises.
+// host is one model host and what the adapter last wrote for it. mu guards the fields after it
+// and is held while the host is synced, API calls included. leaseMu guards the lease, which the
+// heartbeat renews without waiting for a sync; whoever takes both takes mu first.
 type host struct {
 	d      *model.Device
 	name   string
@@ -102,7 +139,12 @@ type host struct {
 	up        bool
 	condSince map[corev1.NodeConditionType]metav1.Time
 	condWas   map[corev1.NodeConditionType]corev1.ConditionStatus
-	lease     *coordinationv1.Lease
+
+	leaseMu sync.Mutex
+	lease   *coordinationv1.Lease
+	// beating says the heartbeat renews this host's lease: its Node exists and its kubelet would
+	// be running. It is written with leaseMu held, and uid does not change while it is true.
+	beating atomic.Bool
 }
 
 // New returns an unstarted adapter.
@@ -124,12 +166,29 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 		return fmt.Errorf("kwok: kubeconfig: %w", err)
 	}
 	cfg.UserAgent = "dc-twin-kwok"
-	cfg.QPS, cfg.Burst = 100, 200
+	e := rt.Engine
+	var ds []*model.Device
+	e.Read(func(m *model.Model) {
+		for _, d := range m.Devices {
+			if d.IsHost() && d.Fidelity == "model" {
+				ds = append(ds, d)
+			}
+		}
+	})
+	a.nodes, a.leases = nodeLimits(len(ds)), leaseLimits(len(ds))
+	cfg.QPS, cfg.Burst = a.nodes.qps, a.nodes.burst
 	cs, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
 		return fmt.Errorf("kwok: %w", err)
 	}
 	a.cs = cs
+	hbCfg := rest.CopyConfig(cfg)
+	hbCfg.QPS, hbCfg.Burst = a.leases.qps, a.leases.burst
+	// As a kubelet does: a renewal nobody answers is given up by the time the next is due.
+	hbCfg.Timeout = renewInterval
+	if a.hb, err = kubernetes.NewForConfig(hbCfg); err != nil {
+		return fmt.Errorf("kwok: %w", err)
+	}
 	if u, err := url.Parse(cfg.Host); err == nil {
 		a.server = u.Host
 	} else {
@@ -140,14 +199,10 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 		// A kubelet at the control plane's version: no version-skew rule can object.
 		kubeletVersion = v.GitVersion
 	}
-	e := rt.Engine
 	a.byPath = map[string]*host{}
 	e.Read(func(m *model.Model) {
 		a.estate = m.Name
-		for _, d := range m.Devices {
-			if !d.IsHost() || d.Fidelity != "model" {
-				continue
-			}
+		for _, d := range ds {
 			h := &host{d: d, name: NodeName(d), condSince: map[corev1.NodeConditionType]metav1.Time{}, condWas: map[corev1.NodeConditionType]corev1.ConditionStatus{}}
 			h.static = buildStatic(d, m.Name, m.Site, m.Seed, scaleUpDomain(m, d), kubeletVersion)
 			a.hosts = append(a.hosts, h)
@@ -313,11 +368,15 @@ func (a *Adapter) loop(ctx context.Context) {
 		if !a.gcDone {
 			a.gc(ctx)
 		}
-		a.parallel(ctx, batch, a.sync)
+		a.parallel(ctx, batch, a.nodes.workers, func(ctx context.Context, h *host) error {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return a.sync(ctx, h)
+		})
 	}
 }
 
-func (a *Adapter) parallel(ctx context.Context, hs []*host, f func(context.Context, *host) error) {
+func (a *Adapter) parallel(ctx context.Context, hs []*host, workers int, f func(context.Context, *host) error) {
 	sem := make(chan struct{}, workers)
 	var wg sync.WaitGroup
 	for _, h := range hs {
@@ -328,9 +387,7 @@ func (a *Adapter) parallel(ctx context.Context, hs []*host, f func(context.Conte
 		wg.Add(1)
 		go func(h *host) {
 			defer func() { <-sem; wg.Done() }()
-			h.mu.Lock()
 			err := f(ctx, h)
-			h.mu.Unlock()
 			if err != nil && ctx.Err() == nil {
 				a.fail(h, err)
 			}
@@ -379,14 +436,22 @@ func (a *Adapter) heartbeat(ctx context.Context) {
 		}
 		var live []*host
 		for _, h := range a.hosts {
-			h.mu.Lock()
-			if h.exists && h.up {
+			if h.beating.Load() {
 				live = append(live, h)
 			}
-			h.mu.Unlock()
 		}
-		a.parallel(ctx, live, a.renew)
+		a.parallel(ctx, live, a.leases.workers, a.beat)
 	}
+}
+
+// beat renews one host's lease, unless the host stopped since the round began.
+func (a *Adapter) beat(ctx context.Context, h *host) error {
+	h.leaseMu.Lock()
+	defer h.leaseMu.Unlock()
+	if !h.beating.Load() {
+		return nil
+	}
+	return a.renew(ctx, a.hb, h)
 }
 
 // ---------------------------------------------------------------- writes
@@ -450,17 +515,30 @@ func (a *Adapter) sync(ctx context.Context, h *host) error {
 	}
 	wasUp := h.up
 	h.up = des.up
-	if des.up && !wasUp {
-		return a.renew(ctx, h)
+	if h.beating.Load() == h.up {
+		return nil
 	}
-	return nil
+	h.leaseMu.Lock()
+	defer h.leaseMu.Unlock()
+	var err error
+	if h.up && !wasUp {
+		// The first lease is part of registering, so it goes through that client: renewals of
+		// the nodes already registered do not queue behind it.
+		err = a.renew(ctx, a.cs, h)
+	}
+	h.beating.Store(h.up)
+	return err
 }
 
 // lost forgets a node someone deleted, so the next pass registers it again, as a kubelet
 // re-registers its Node.
 func (a *Adapter) lost(h *host, err error) error {
 	if apierrors.IsNotFound(err) {
-		h.exists, h.lease, h.specFP, h.statusFP = false, nil, "", ""
+		h.exists, h.specFP, h.statusFP = false, "", ""
+		h.leaseMu.Lock()
+		h.lease = nil
+		h.beating.Store(false)
+		h.leaseMu.Unlock()
 		a.mu.Lock()
 		a.registered--
 		a.mu.Unlock()
@@ -609,9 +687,9 @@ func (a *Adapter) patchStatus(ctx context.Context, h *host, des desired, now met
 	return err
 }
 
-// renew creates or renews the host's node Lease in kube-node-lease. The caller holds h.mu.
-func (a *Adapter) renew(ctx context.Context, h *host) error {
-	leases := a.cs.CoordinationV1().Leases(leaseNS)
+// renew creates or renews the host's node Lease in kube-node-lease. The caller holds h.leaseMu.
+func (a *Adapter) renew(ctx context.Context, cs kubernetes.Interface, h *host) error {
+	leases := cs.CoordinationV1().Leases(leaseNS)
 	now := metav1.NewMicroTime(time.Now())
 	if h.lease == nil {
 		l, err := leases.Get(ctx, h.name, metav1.GetOptions{})
@@ -625,7 +703,7 @@ func (a *Adapter) renew(ctx context.Context, h *host) error {
 			l, err = leases.Create(ctx, l, metav1.CreateOptions{FieldManager: fieldManager})
 			if apierrors.IsNotFound(err) {
 				// kube-node-lease is a system namespace the API server creates; make it if not.
-				_, _ = a.cs.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: leaseNS}}, metav1.CreateOptions{})
+				_, _ = cs.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: leaseNS}}, metav1.CreateOptions{})
 				return err
 			}
 			if err != nil {
