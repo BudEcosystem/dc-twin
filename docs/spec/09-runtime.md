@@ -127,7 +127,7 @@ dctwin down                                          # M0
 ## Control API
 
 - gRPC, with a REST mapping and an OpenAPI description, plus a server-sent event stream of the
-  committed log. Versioned independently of the file formats ([13 — Compatibility](13-schemas.md#compatibility)).
+  committed log, which ends when the estate goes down or an apply restarts it. Versioned independently of the file formats ([13 — Compatibility](13-schemas.md#compatibility)).
 - Bound to the control namespace: a unix socket and a loopback listener with a per-estate token;
   beyond loopback only when the operator says so, for a twin behind a Kubernetes Ingress
   ([D54](11-decisions.md)); OIDC for shared twins; three roles ([15](15-security.md#users-and-the-control-api)).
