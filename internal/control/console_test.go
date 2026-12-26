@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os/exec"
 	"strings"
 	"testing"
@@ -103,9 +104,58 @@ func TestAClientThatDoesNotReadHoldsUpNoApply(t *testing.T) {
 	}
 }
 
+// TestAClientThatNamesItselfHasAShareOfStreams: past its share it is refused, which costs no one
+// else a stream, and one that ends, closed or cut off, leaves its place.
+func TestAClientThatNamesItselfHasAShareOfStreams(t *testing.T) {
+	srv := serveRestartable(t)
+	open := func(q string) *http.Response {
+		return get(t, "http://"+srv.Info.Addr+"/v1/events/stream"+q, srv.Info.Token)
+	}
+	var held []*http.Response
+	for i := 0; i < streamsPerClient; i++ {
+		r := open("?client=a")
+		defer r.Body.Close()
+		if held = append(held, r); r.StatusCode != http.StatusOK {
+			t.Fatalf("stream %d: %d", i, r.StatusCode)
+		}
+	}
+	for q, want := range map[string]int{"?client=a": http.StatusTooManyRequests, "?client=b": http.StatusOK, "": http.StatusOK} {
+		r := open(q)
+		r.Body.Close()
+		if r.StatusCode != want {
+			t.Errorf("stream%s: %d, want %d", q, r.StatusCode, want)
+		}
+	}
+	held[0].Body.Close()
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
+		r := open("?client=a")
+		r.Body.Close()
+		if r.StatusCode == http.StatusOK {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a stream that ended keeps its place")
+		}
+	}
+	for _, r := range held {
+		r.Body.Close()
+	}
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
+		srv.streamsMu.Lock()
+		n := len(srv.streams)
+		srv.streamsMu.Unlock()
+		if n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d clients still counted", n)
+		}
+	}
+}
+
 // TestConsoleClientFollowsTheTwin runs the console's own client, console/js/live.js, against a
 // twin (testdata/live_test.js): what it holds is the full lists after acts, a storm on a slow link,
-// a hung connection, another client's apply, and against a twin from before versions.
+// a hung connection, eight windows of one browser, another client's apply, and against a twin from before versions.
 func TestConsoleClientFollowsTheTwin(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -116,7 +166,7 @@ func TestConsoleClientFollowsTheTwin(t *testing.T) {
 	}
 	srv := serveRestartable(t)
 	cmd := exec.Command(node, "testdata/live_test.js", "../../console", "http://"+srv.Info.Addr, srv.Info.Token)
-	timer := time.AfterFunc(3*time.Minute, func() { _ = cmd.Process.Kill() })
+	timer := time.AfterFunc(8*time.Minute, func() { _ = cmd.Process.Kill() })
 	defer timer.Stop()
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, out)

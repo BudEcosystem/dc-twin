@@ -40,8 +40,16 @@ the devices every 5 s and after an event or an act, the cabling every 15 s. The 
 before the cabling has come. When the event stream comes back after a drop, what changed is asked
 for at once. One refresh is in flight at a time, and one on which no byte has come for 20 s is given
 up and made again. When the version turns out to be of an estate that has since
-restarted (someone else's apply, a new twin), the page reads everything again. A field of a device
-that `js/live.js` comes to draw has to be in the twin's console view too (`internal/engine/console.go`).
+restarted (someone else's apply, a new twin), the page reads everything again.
+
+Any number of tabs and windows can be open. A hidden one closes its event stream (a browser opens
+only six connections to a twin for all of them together, and a stream keeps one) and when shown
+reads the events it missed and what changed. Of the visible ones, three have a stream; any more ask
+for the events every 2 s, which the top bar shows as `stream polling`, until one of the three is
+closed or hidden ([09 — Several windows of one browser](../docs/spec/09-runtime.md#several-windows-of-one-browser)).
+
+A field of a device that
+`js/live.js` comes to draw has to be in the twin's console view too (`internal/engine/console.go`).
 
 When feeds A and B each reach the racks through a UPS (`facility.power.topology`), the floor draws
 the switchgear, the UPS and a panel per row and feed from the twin's power chain, and their acts

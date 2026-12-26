@@ -59,6 +59,9 @@ type Server struct {
 	gen        chan struct{} // closed when a restart begins: event streams end
 	restarting bool
 	lastApply  *ApplyResult
+
+	streamsMu sync.Mutex
+	streams   map[string]int // event streams open, by the client that named itself
 }
 
 // Twin is the running twin (it changes when an apply restarts the estate).
@@ -580,6 +583,33 @@ func eventFilter(q map[string][]string) func(schema.Event) bool {
 // streamKeepAlive is how often a quiet event stream sends a comment line.
 var streamKeepAlive = 20 * time.Second
 
+// streamsPerClient is how many event streams a client that names itself (?client=) may hold. The
+// console names its browser, which opens six HTTP/1.1 connections to a host for all its windows
+// together. A stream keeps one, and every other request of every window has the rest to share.
+const streamsPerClient = 3
+
+// takeStream counts a stream of client, and is false when it has its share already.
+func (s *Server) takeStream(client string) bool {
+	s.streamsMu.Lock()
+	defer s.streamsMu.Unlock()
+	if s.streams[client] >= streamsPerClient {
+		return false
+	}
+	if s.streams == nil {
+		s.streams = map[string]int{}
+	}
+	s.streams[client]++
+	return true
+}
+
+func (s *Server) leaveStream(client string) {
+	s.streamsMu.Lock()
+	defer s.streamsMu.Unlock()
+	if s.streams[client]--; s.streams[client] == 0 {
+		delete(s.streams, client)
+	}
+}
+
 // stream sends the twin's events as server-sent events until the client goes, or until an apply
 // restarts the estate (the client reconnects to the new one).
 func (s *Server) stream(w http.ResponseWriter, r *http.Request, t *twin.Twin, gen chan struct{}, filter func(schema.Event) bool) {
@@ -587,6 +617,13 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, t *twin.Twin, ge
 	if !ok {
 		jsonErr(w, 500, "streaming unsupported")
 		return
+	}
+	if client := r.URL.Query().Get("client"); client != "" {
+		if !s.takeStream(client) {
+			jsonErr(w, http.StatusTooManyRequests, "this client has its share of event streams: ask for /v1/events?since=")
+			return
+		}
+		defer s.leaveStream(client)
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
