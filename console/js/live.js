@@ -274,7 +274,7 @@ TC.Live = (() => {
       if (!x || Array.isArray(x)) { this.views = {}; for (const v of x || []) this.views[v.path] = v; this.devVer = ''; return true; } // a twin from before versions
       if (x.full && this.devVer) return false;
       if (x.full) this.views = {};
-      for (const v of x.devices) this.views[v.path] = v;
+      for (const v of x.devices) this.views[v.path] = { ...this.views[v.path], ...v }; // changed: only the fields that did
       this.devVer = x.version;
       return true;
     }

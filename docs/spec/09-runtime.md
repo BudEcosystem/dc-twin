@@ -157,8 +157,8 @@ before.
 
 | Request | Answer |
 |---|---|
-| `GET /v1/devices?view=console` | `{version, full: true, devices}`: every device, with the fields the console draws, named and valued as in the full list. An empty list or map, a parent or lease there is none of, and a component's health when it is `OK`, are left out |
-| `…&since=<version>` | `{version, full: false, devices}`: the devices that changed after that version, each complete |
+| `GET /v1/devices?view=console` | `{version, full: true, devices}`: every device, with the fields the console draws, named and valued as in the full list. A component's health is left out when it is `OK` |
+| `…&since=<version>` | `{version, full: false, devices}`: the devices that changed after that version: of each, its `path` and the fields that changed, each with its whole new value (an empty one too) |
 | `GET /v1/links?view=console` | `{version, full: true, names, devices, links, down}`: the cabling as a table. `devices` holds `[path, rack, class]`; a link is `[kind, fabric, device, port, device, port]`, where kind, fabric and port (what follows the device's path in the port's ref) are places in `names` and device is a place in `devices`. Links are in the order of `GET /v1/links`, and a link's id is its two refs, sorted, joined by `~`. `down` holds the places of the links that are down |
 | `…&since=<version>` | `{version, full: false, down, up}`: the places of the links that went down or came up after that version |
 

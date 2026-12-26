@@ -25,7 +25,7 @@ type consoleState struct {
 	id string // this engine's part of a version
 
 	devMu sync.Mutex
-	devs  []versioned[[]byte] // each device as last rendered, in the estate's order
+	devs  []renderedDevice // each device as last rendered, in the estate's order
 	ver   uint64
 	at    time.Time // when the last rendering began (wall)
 	seq   uint64    // and the event and the engine clock it was made at
@@ -44,13 +44,55 @@ type versioned[T any] struct {
 	ver uint64
 }
 
+// renderedDevice is a device's JSON and the version it last changed at; fields, once it has changed,
+// has the same of each of its fields.
+type renderedDevice struct {
+	b      json.RawMessage
+	ver    uint64
+	fields map[string]versioned[json.RawMessage]
+}
+
+// change puts a new rendering in place of the last.
+func (r *renderedDevice) change(b []byte, ver uint64) {
+	var was, now map[string]json.RawMessage
+	if r.b != nil {
+		_ = json.Unmarshal(b, &now)
+		if r.fields == nil {
+			_ = json.Unmarshal(r.b, &was)
+			r.fields = make(map[string]versioned[json.RawMessage], len(was))
+			for k, v := range was {
+				r.fields[k] = versioned[json.RawMessage]{v, r.ver}
+			}
+		}
+		for k, v := range now {
+			if !bytes.Equal(v, r.fields[k].v) {
+				r.fields[k] = versioned[json.RawMessage]{v, ver}
+			}
+		}
+	}
+	r.b, r.ver = b, ver
+}
+
+// after is the device's path and the fields that changed after a version.
+func (r *renderedDevice) after(ver uint64) json.RawMessage {
+	out := map[string]json.RawMessage{"path": r.fields["path"].v}
+	for k, f := range r.fields {
+		if f.ver > ver {
+			out[k] = f.v
+		}
+	}
+	b, _ := json.Marshal(out)
+	return b
+}
+
 // consoleShare is how long a rendering answers other polls, so that many consoles, or one during a
 // storm of events, cost at most one rendering per consoleShare.
 var consoleShare = 250 * time.Millisecond
 
 // consoleDevice is a device as the console draws it: the fields of deviceView it reads (live.js), with
-// the same names and values. An empty list, map, parent or lease is left out, and so is a component's
-// health when it is OK. A field live.js comes to read has to be added here.
+// the same names and values, but that a component's health is left out when it is OK. A field live.js
+// comes to read has to be added here. A field that can change is never left out when it is empty: a
+// client that holds the last value would keep it.
 type consoleDevice struct {
 	Path       string                     `json:"path"`
 	Name       string                     `json:"name"`
@@ -67,11 +109,11 @@ type consoleDevice struct {
 	DrawW      float64                    `json:"drawW"`
 	Identity   consoleIdentity            `json:"identity"`
 	Endpoint   consoleEndpoint            `json:"endpoint"`
-	Lease      string                     `json:"lease,omitempty"`
-	Firmware   map[string]consoleFirmware `json:"firmware,omitempty"`
-	Faults     []consoleFault             `json:"faults,omitempty"`
-	Sensors    map[string]float64         `json:"sensors,omitempty"`
-	Components []consoleComponent         `json:"components,omitempty"`
+	Lease      string                     `json:"lease"`
+	Firmware   map[string]consoleFirmware `json:"firmware"`
+	Faults     []consoleFault             `json:"faults"`
+	Sensors    map[string]float64         `json:"sensors"`
+	Components []consoleComponent         `json:"components"`
 }
 
 type consoleIdentity struct {
@@ -117,18 +159,15 @@ func (e *Engine) consoleDevice(d *model.Device) consoleDevice {
 	if d.State.Lease != nil {
 		v.Lease = d.State.Lease.IP
 	}
-	if len(d.State.Firmware) > 0 {
-		v.Firmware = make(map[string]consoleFirmware, len(d.State.Firmware))
-		for k, f := range d.State.Firmware {
-			v.Firmware[k] = consoleFirmware{f.Version, f.Baseline}
-		}
+	v.Firmware = make(map[string]consoleFirmware, len(d.State.Firmware))
+	for k, f := range d.State.Firmware {
+		v.Firmware[k] = consoleFirmware{f.Version, f.Baseline}
 	}
+	v.Faults = []consoleFault{}
 	for _, f := range e.faultsTouching(d) {
 		v.Faults = append(v.Faults, consoleFault{f.ID, f.Fault, f.Target})
 	}
-	if len(d.Components) > 0 {
-		v.Components = make([]consoleComponent, 0, len(d.Components))
-	}
+	v.Components = make([]consoleComponent, 0, len(d.Components))
 	for _, c := range d.Components {
 		h := e.componentHealth(c)
 		if h == model.OK {
@@ -139,7 +178,8 @@ func (e *Engine) consoleDevice(d *model.Device) consoleDevice {
 	return v
 }
 
-// ConsoleDevices is the devices that changed after a version, or every device when Full.
+// ConsoleDevices is every device when Full, else those that changed after a version: of each, its
+// path and the fields that changed.
 type ConsoleDevices struct {
 	Version string            `json:"version"`
 	Full    bool              `json:"full"`
@@ -170,8 +210,11 @@ func (e *Engine) ConsoleDevices(since string) ConsoleDevices {
 	from := c.since(since, c.ver)
 	out := ConsoleDevices{Version: c.version(c.ver), Full: from == 0, Devices: []json.RawMessage{}}
 	for i := range c.devs {
-		if c.devs[i].ver > from {
-			out.Devices = append(out.Devices, c.devs[i].v)
+		switch d := &c.devs[i]; {
+		case out.Full:
+			out.Devices = append(out.Devices, d.b)
+		case d.ver > from:
+			out.Devices = append(out.Devices, d.after(from))
 		}
 	}
 	return out
@@ -192,12 +235,13 @@ func (e *Engine) renderConsole() {
 	e.mu.RUnlock()
 	next, changed := c.ver+1, c.devs == nil
 	if c.devs == nil {
-		c.devs = make([]versioned[[]byte], len(views))
+		c.devs = make([]renderedDevice, len(views))
 	}
 	for i := range views {
 		b, _ := json.Marshal(&views[i])
-		if !bytes.Equal(b, c.devs[i].v) {
-			c.devs[i], changed = versioned[[]byte]{b, next}, true
+		if !bytes.Equal(b, c.devs[i].b) {
+			c.devs[i].change(b, next)
+			changed = true
 		}
 	}
 	if changed {

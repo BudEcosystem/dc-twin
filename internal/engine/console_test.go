@@ -35,7 +35,12 @@ func (c *consoleClient) poll(t *testing.T, e *Engine) {
 		if err := json.Unmarshal(b, &v); err != nil {
 			t.Fatal(err)
 		}
-		c.devices[v["path"].(string)] = v
+		if d.Full {
+			c.devices[v["path"].(string)] = v
+		}
+		for k, x := range v {
+			c.devices[v["path"].(string)][k] = x
+		}
 	}
 	c.version = d.Version
 	l := e.ConsoleLinks(c.linkVersion)
@@ -283,8 +288,13 @@ func TestConsoleSendsOnlyWhatChanged(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if d := e.ConsoleDevices(all.Version); len(d.Devices) != 1 {
-				t.Errorf("after a fault on one BMC: %d devices, want the one", len(d.Devices))
+			d := e.ConsoleDevices(all.Version)
+			var v map[string]any
+			if len(d.Devices) == 1 {
+				_ = json.Unmarshal(d.Devices[0], &v)
+			}
+			if v["path"] != bmc.Path || v["faults"] == nil || v["components"] != nil || v["identity"] != nil {
+				t.Errorf("after a fault on one BMC: %d devices, %s; want the one, and of it only what changed", len(d.Devices), d.Devices)
 			}
 		}()
 	}
