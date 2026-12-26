@@ -2,6 +2,7 @@ package kwok
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,10 +16,13 @@ import (
 
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/BudEcosystem/dc-twin/internal/adapter"
 	"github.com/BudEcosystem/dc-twin/internal/engine"
@@ -123,21 +127,78 @@ func eventually(t *testing.T, what string, f func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-func TestLimitsFollowTheNumberOfHosts(t *testing.T) {
+func TestLeaseLimitsFollowTheHosts(t *testing.T) {
 	for _, c := range []struct {
-		hosts        int
-		node, leases limits
-	}{
-		{1, limits{100, 200, 16}, limits{100, 200, 16}},
-		{100, limits{100, 200, 16}, limits{100, 200, 16}},
-		{200, limits{200, 200, 25}, limits{100, 200, 16}},
-		{1000, limits{1000, 200, 64}, limits{200, 200, 25}},
-		{4000, limits{1000, 200, 64}, limits{800, 200, 100}},
-	} {
-		if n, l := nodeLimits(c.hosts), leaseLimits(c.hosts); n != c.node || l != c.leases {
-			t.Errorf("%d hosts: nodes %+v, leases %+v; want %+v, %+v", c.hosts, n, l, c.node, c.leases)
+		hosts          int
+		qps            float32
+		burst, workers int
+	}{{1, 100, 200, 16}, {100, 100, 200, 16}, {200, 100, 200, 16}, {1000, 125, 16, 31}, {4000, 500, 16, 125}} {
+		if q, b, w := leaseLimits(c.hosts); q != c.qps || b != c.burst || w != c.workers {
+			t.Errorf("%d hosts: %v/s, burst %d, %d workers; want %v, %d, %d", c.hosts, q, b, w, c.qps, c.burst, c.workers)
 		}
 	}
+}
+
+// TestPaceFollowsTheServer: the registration rate rises from the base only while the server
+// answers quickly and the rate is in use, and falls when the server pushes back or slows down.
+func TestPaceFollowsTheServer(t *testing.T) {
+	now := time.Now()
+	window := func(p *pace, took time.Duration, refused bool) {
+		p.answered(now, took, refused) // opens the first window, or falls inside this one
+		p.sent = 1 << 20
+		now = now.Add(paceWindow)
+		p.answered(now, took, refused)
+	}
+	want := func(p *pace, when string, qps float32, workers int) {
+		t.Helper()
+		if p.QPS() != qps || p.workers() != workers {
+			t.Errorf("%s: %v/s with %d workers, want %v and %d", when, p.QPS(), p.workers(), qps, workers)
+		}
+	}
+	const quick, far = 5 * time.Millisecond, 200 * time.Millisecond
+
+	small := newPace(100)
+	for _, refused := range []bool{false, true} {
+		window(small, quick, refused)
+		want(small, "100 hosts", 100, 16)
+	}
+
+	p := newPace(1000)
+	want(p, "at the start", 100, 16)
+	for range 4 {
+		window(p, quick, false)
+	}
+	want(p, "after two seconds of quick answers", 1000, 32)
+	window(p, quick, true)
+	want(p, "refused", 500, 32)
+	window(p, quick, false)
+	want(p, "quick again", 600, 32)
+	window(p, far, false)
+	want(p, "answers slowed down", 300, 32)
+	for range 8 {
+		window(p, far, false)
+	}
+	want(p, "still slow", 25, 16)
+
+	// A server that is only far away is not a slow one.
+	p = newPace(1000)
+	for range 4 {
+		window(p, far, false)
+	}
+	want(p, "every answer takes 200 ms", 1000, 32)
+
+	// Renewals alone do not raise the rate, and a quiet spell takes it back to the base.
+	q := newPace(1000)
+	for range 4 {
+		q.answered(now, quick, false)
+		now = now.Add(paceWindow)
+	}
+	want(q, "nothing registered", 100, 16)
+	p.lastSend = time.Now().Add(-2 * paceIdle)
+	if err := p.Wait(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want(p, "after a quiet spell", 100, 16)
 }
 
 // TestRegisteringCosts: each host is registered with the same five requests at any limit, and the
@@ -157,9 +218,23 @@ func TestRegisteringCosts(t *testing.T) {
 		}
 	})
 	node, lease := a.cs.CoreV1().RESTClient().GetRateLimiter(), a.hb.CoordinationV1().RESTClient().GetRateLimiter()
-	if node == lease || node.QPS() != nodeLimits(n).qps || lease.QPS() != leaseLimits(n).qps {
+	if node == lease || node.QPS() != baseQPS || lease.QPS() != baseQPS {
 		t.Errorf("limiters: nodes %v/s, leases %v/s, shared %v", node.QPS(), lease.QPS(), node == lease)
 	}
+	// What the watcher does when the engine drops it for falling behind: look at every host
+	// again. Hosts that have not changed cost the API server nothing.
+	for _, h := range a.hosts {
+		h.mu.Lock()
+		if err := a.sync(context.Background(), h); err != nil {
+			t.Errorf("%s: %v", h.name, err)
+		}
+		h.mu.Unlock()
+	}
+	s.read(func() {
+		if !maps.Equal(s.counts, want) {
+			t.Errorf("requests after looking at every host again: %v, want %v", s.counts, want)
+		}
+	})
 }
 
 // TestRenewalsDoNotWaitForRegistration: while the API server sits on node creations, the nodes
@@ -237,4 +312,48 @@ func TestStoppedHostIsNotRenewed(t *testing.T) {
 		t.Fatal("a status write to a deleted Node succeeded")
 	}
 	step("Node deleted", beat, 2)
+}
+
+// TestRenewalAfterAFailure: a renewal that failed on the way is sent again as it was, one request
+// a host when the API server comes back; one that finds the lease changed reads it and renews it
+// in the same round.
+func TestRenewalAfterAFailure(t *testing.T) {
+	ctx := context.Background()
+	cs := fake.NewSimpleClientset()
+	a := New()
+	h := &host{name: "n"}
+	var fail error
+	cs.PrependReactor("update", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+		err := fail
+		fail = nil
+		return err != nil, nil, err
+	})
+	verbs := func() (v string) {
+		for _, act := range cs.Actions() {
+			v += act.GetVerb() + " "
+		}
+		cs.ClearActions()
+		return v
+	}
+	for _, c := range []struct {
+		what  string
+		fail  error
+		ok    bool
+		verbs string
+	}{
+		{"first", nil, true, "get create "},
+		{"connection refused", errors.New("connection refused"), false, "update "},
+		{"server back", nil, true, "update "},
+		{"changed by someone else", apierrors.NewConflict(schema.GroupResource{Resource: "leases"}, "n", nil), true, "update get update "},
+		{"deleted", apierrors.NewNotFound(schema.GroupResource{Resource: "leases"}, "n"), false, "update "},
+		{"after it was deleted", nil, true, "get update "},
+	} {
+		fail = c.fail
+		if err := a.renew(ctx, cs, h); (err == nil) != c.ok {
+			t.Errorf("%s: %v", c.what, err)
+		}
+		if v := verbs(); v != c.verbs {
+			t.Errorf("%s: requests %q, want %q", c.what, v, c.verbs)
+		}
+	}
 }
