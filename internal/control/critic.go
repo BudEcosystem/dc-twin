@@ -166,20 +166,19 @@ func (s *Server) criticRoute(w http.ResponseWriter, r *http.Request, p string, b
 		if run == "" {
 			// the latest run: in memory when the engine still holds its start, else in the log
 			runs := critic.RunsIn(s.T.Engine.Events(0, func(e schema.Event) bool { return e.Kind == "run" }))
-			if len(runs) == 0 && dir != "" {
+			if len(runs) > 0 {
+				run = runs[len(runs)-1]
+			} else if dir != "" {
 				s.T.Engine.FlushLog()
-				evs, err := critic.ReadLog(dir)
-				if err != nil {
+				if run, err = critic.LastRun(dir); err != nil {
 					jsonErr(w, 500, err.Error())
 					return true
 				}
-				runs = critic.RunsIn(evs)
 			}
-			if len(runs) == 0 {
+			if run == "" {
 				jsonErr(w, 404, "no run in the log")
 				return true
 			}
-			run = runs[len(runs)-1]
 		}
 		j, err := critic.JudgeRun(s.T, run, res, critic.Options{})
 		if err != nil {
