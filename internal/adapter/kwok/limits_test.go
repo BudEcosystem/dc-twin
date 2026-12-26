@@ -38,6 +38,8 @@ type apiStub struct {
 	// gate, when set, holds node creations past the first `free` until it is closed.
 	free int
 	gate chan struct{}
+	// slow, when set, is how long a lease update takes.
+	slow time.Duration
 }
 
 func (s *apiStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -45,6 +47,9 @@ func (s *apiStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p, kind := r.URL.Path, "node"
 	if strings.Contains(p, "/leases") {
 		kind = "lease"
+	}
+	if r.Method == http.MethodPut && kind == "lease" {
+		time.Sleep(s.slow)
 	}
 	s.mu.Lock()
 	what := r.Method + " " + kind
@@ -76,7 +81,9 @@ func (s *apiStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else if kind == "lease" {
 			s.renewals[p]++
 		}
-		s.objs[p] = o
+		if r.Method == http.MethodPost || s.objs[p] != nil {
+			s.objs[p] = o
+		}
 	}
 	o := s.objs[strings.TrimSuffix(p, "/status")]
 	if o == nil {
@@ -356,4 +363,108 @@ func TestRenewalAfterAFailure(t *testing.T) {
 			t.Errorf("%s: requests %q, want %q", c.what, v, c.verbs)
 		}
 	}
+}
+
+// TestStopDeleteAndReregisterDuringRenewals: hosts stop and start, and their Nodes and leases are
+// deleted, while renewals of the same hosts are on their way. Run it with -race. Afterwards every
+// host is registered once, the running ones are renewed, the stopped ones are not, and nothing is
+// sent once the adapter has stopped.
+func TestStopDeleteAndReregisterDuringRenewals(t *testing.T) {
+	s := &apiStub{slow: 2 * time.Millisecond}
+	a := startOn(t, s, 5*time.Millisecond)
+	e := a.rt.Engine
+	n := len(a.hosts)
+	node := func(h *host) string { return "/api/v1/nodes/" + h.name }
+	lease := func(h *host) string {
+		return "/apis/coordination.k8s.io/v1/namespaces/" + leaseNS + "/leases/" + h.name
+	}
+	eventually(t, "every host's lease", func() (ok bool) {
+		s.read(func() { ok = s.counts["POST lease"] == n })
+		return
+	})
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 300 {
+				h := a.hosts[(i*7+w*13)%n]
+				switch (i + w) % 4 {
+				case 0:
+					e.SetBooted(h.d.Path, "firmware", src)
+				case 1:
+					e.SetBooted(h.d.Path, "os", src)
+				case 2:
+					s.read(func() { delete(s.objs, node(h)) })
+				case 3:
+					s.read(func() { delete(s.objs, lease(h)) })
+				}
+				a.markPath(h.d.Path)
+				time.Sleep(time.Millisecond)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Every host stops once more, in a way it has not before, so that the adapter writes to each
+	// Node and finds the ones still missing. Then every other host starts.
+	settled := func(up func(i int) bool) func() bool {
+		return func() bool {
+			a.markAll()
+			ok := true
+			for i, h := range a.hosts {
+				h.mu.Lock()
+				ok = ok && h.exists && h.up == up(i) && h.beating.Load() == up(i)
+				h.mu.Unlock()
+				s.read(func() { ok = ok && s.objs[node(h)] != nil && (!up(i) || s.objs[lease(h)] != nil) })
+			}
+			return ok
+		}
+	}
+	for _, h := range a.hosts {
+		e.SetBooted(h.d.Path, "firmware, for the last time", src)
+	}
+	eventually(t, "every host to be registered and stopped", settled(func(int) bool { return false }))
+	for i, h := range a.hosts {
+		if i%2 == 0 {
+			e.SetBooted(h.d.Path, "os", src)
+		}
+	}
+	eventually(t, "every other host to run", settled(func(i int) bool { return i%2 == 0 }))
+	a.mu.Lock()
+	if a.registered != n {
+		t.Errorf("%d hosts counted as registered, want %d", a.registered, n)
+	}
+	a.mu.Unlock()
+	time.Sleep(50 * time.Millisecond) // renewals already on their way when the hosts stopped
+	before := map[string]int{}
+	s.read(func() { maps.Copy(before, s.renewals) })
+	eventually(t, "the running hosts to be renewed", func() (ok bool) {
+		s.read(func() {
+			ok = true
+			for i, h := range a.hosts {
+				ok = ok && (i%2 == 1 || s.renewals[lease(h)] >= before[lease(h)]+3)
+			}
+		})
+		return
+	})
+	if err := a.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	after := map[string]int{}
+	s.read(func() {
+		maps.Copy(after, s.counts)
+		for i, h := range a.hosts {
+			if i%2 == 1 && s.renewals[lease(h)] != before[lease(h)] {
+				t.Errorf("%s is stopped and its lease was renewed", h.name)
+			}
+		}
+	})
+	time.Sleep(50 * time.Millisecond)
+	s.read(func() {
+		if !maps.Equal(s.counts, after) {
+			t.Errorf("requests after Stop: %v, then %v", after, s.counts)
+		}
+	})
 }
