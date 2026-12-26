@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -358,6 +359,50 @@ func HostArch() string {
 // host's architecture and the hypervisor is usable, else TCG, which only allowTCG accepts.
 // binDir, when set, is searched before PATH.
 func Find(arch, binDir string, allowTCG bool) (*Installation, error) {
+	return new(Finder).Find(arch, binDir, allowTCG)
+}
+
+// Finder finds QEMU for many machines, running each binary for its version once rather than once
+// a machine. Everything else is looked at afresh each time. Its zero value is ready to use.
+type Finder struct {
+	mu       sync.Mutex // held while a binary runs: machines asking at once wait for one run
+	versions map[string]binaryVersion
+}
+
+type binaryVersion struct {
+	file    os.FileInfo
+	version string
+}
+
+// version is what a QEMU binary says its version is, asked again when the file is another one, or
+// has another size or modification time, than when it last answered; "" when it does not say,
+// which is not kept.
+func (f *Finder) version(bin string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st, statErr := os.Stat(bin)
+	if v, ok := f.versions[bin]; ok && statErr == nil && os.SameFile(v.file, st) && v.file.Size() == st.Size() && v.file.ModTime().Equal(st.ModTime()) {
+		return v.version
+	}
+	out, err := exec.Command(bin, "--version").Output()
+	if err != nil {
+		return ""
+	}
+	words := strings.Fields(string(out))
+	if len(words) < 4 {
+		return ""
+	}
+	if statErr == nil {
+		if f.versions == nil {
+			f.versions = map[string]binaryVersion{}
+		}
+		f.versions[bin] = binaryVersion{st, words[3]}
+	}
+	return words[3]
+}
+
+// Find is the package's Find.
+func (f *Finder) Find(arch, binDir string, allowTCG bool) (*Installation, error) {
 	name := "qemu-system-" + arch
 	var bin string
 	if binDir != "" {
@@ -421,11 +466,7 @@ func Find(arch, binDir string, allowTCG bool) (*Installation, error) {
 		}
 		return nil, fmt.Errorf("a %s guest would run under TCG here (%s); pass --allow-tcg to accept it (09)", arch, why)
 	}
-	if out, err := exec.Command(in.Binary, "--version").Output(); err == nil {
-		if f := strings.Fields(string(out)); len(f) >= 4 {
-			in.Version = f[3]
-		}
-	}
+	in.Version = f.version(in.Binary)
 	return in, nil
 }
 

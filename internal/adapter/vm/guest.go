@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/BudEcosystem/dc-twin/internal/adapter/ipmi"
@@ -73,10 +74,12 @@ func GuestDir(assets, dir string, g GuestImage) string {
 }
 
 // Present checks every file of the image is in dir with its pinned digest.
-func (g GuestImage) Present(dir string) error {
+func (g GuestImage) Present(dir string) error { return g.present(dir, fileSHA256) }
+
+func (g GuestImage) present(dir string, digest func(string) (string, error)) error {
 	for _, f := range g.Files {
 		p := filepath.Join(dir, f.Name)
-		sum, err := fileSHA256(p)
+		sum, err := digest(p)
 		if err != nil {
 			return fmt.Errorf("the os: twin guest image %s is not present at %s; run `dctwin assets fetch` (from %s, licence %s)", g.Name, dir, g.Source, g.Licence)
 		}
@@ -163,6 +166,58 @@ func fileSHA256(p string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// digests are the SHA-256s of the files one start of the adapter has read. Every `os: twin` host
+// boots the same guest image, so each asks for the digests the host before it did. They last no
+// longer than the start: the next `up` or apply has its own adapter and reads the files again.
+type digests struct {
+	read func(string) (string, error) // fileSHA256
+
+	mu   sync.Mutex // held while a file is read: hosts asking at once wait for one reading
+	seen map[string]digest
+}
+
+type digest struct {
+	file os.FileInfo
+	sum  string
+}
+
+// of is a file's digest, read again when the file is another one, or has another size or
+// modification time, than when it was last read. A failure is not kept.
+func (c *digests) of(p string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// opened, not only looked up: a file that can no longer be read has no digest. Looked at
+	// before it is read, so one written to meanwhile is read again the next time.
+	f, err := os.Open(p)
+	if err != nil {
+		return "", err
+	}
+	st, err := f.Stat()
+	f.Close()
+	if err != nil {
+		return "", err
+	}
+	if d, ok := c.seen[p]; ok && os.SameFile(d.file, st) && d.file.Size() == st.Size() && d.file.ModTime().Equal(st.ModTime()) {
+		return d.sum, nil
+	}
+	sum, err := c.read(p)
+	if err != nil {
+		return "", err
+	}
+	if c.seen == nil {
+		c.seen = map[string]digest{}
+	}
+	c.seen[p] = digest{st, sum}
+	return sum, nil
+}
+
+// forget has every file read again.
+func (c *digests) forget() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.seen = nil
+}
+
 // guestInit is the twin's /init. It runs as PID 1 from the initramfs: it prints what the
 // firmware's SMBIOS tables say about the machine (as Linux reads them), loads the drivers that
 // deliver the ACPI power button from the module image appended beside it, prints the NICs'
@@ -239,14 +294,6 @@ const GuestReady = "dc-twin guest: up"
 // unpacks the archives in order, so the twin's /init replaces Alpine's. It is rebuilt when its
 // inputs change.
 func BuildInitrd(g GuestImage, dir string) (string, error) {
-	base, err := os.ReadFile(filepath.Join(dir, "initramfs-virt"))
-	if err != nil {
-		return "", err
-	}
-	modloop, err := os.ReadFile(filepath.Join(dir, "modloop-virt"))
-	if err != nil {
-		return "", err
-	}
 	// the in-host agent's kernel module, when one was built for this image (internal/inhost/kmod)
 	kmod, _ := os.ReadFile(filepath.Join(dir, inhost.KernelModule))
 	kmodSum := sha256.Sum256(kmod)
@@ -257,6 +304,14 @@ func BuildInitrd(g GuestImage, dir string) (string, error) {
 		if _, err := os.Stat(out); err == nil {
 			return out, nil
 		}
+	}
+	base, err := os.ReadFile(filepath.Join(dir, "initramfs-virt"))
+	if err != nil {
+		return "", err
+	}
+	modloop, err := os.ReadFile(filepath.Join(dir, "modloop-virt"))
+	if err != nil {
+		return "", err
 	}
 	var buf bytes.Buffer
 	buf.Write(base)

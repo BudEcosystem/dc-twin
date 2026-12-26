@@ -61,10 +61,15 @@ type Adapter struct {
 	wg       sync.WaitGroup // observers: QMP and process watchers, console followers
 	stopped  chan struct{}
 	stopOnce sync.Once
+	// what every host of a start asks alike: QEMU's version and the guest image's digests
+	qemu   qemu.Finder
+	images digests
 }
 
 // New returns an adapter that has not started.
-func New() *Adapter { return &Adapter{machines: map[string]*machine{}, stopped: make(chan struct{})} }
+func New() *Adapter {
+	return &Adapter{machines: map[string]*machine{}, stopped: make(chan struct{}), images: digests{read: fileSHA256}}
+}
 
 func (a *Adapter) Name() string { return Name }
 
@@ -116,7 +121,7 @@ func (a *Adapter) Accepts(est *schema.Estate, d *model.Device, allowTCG bool) er
 	if err != nil {
 		return err
 	}
-	if _, err := qemu.Find(p.arch, est.Spec.Adapters.VM.QEMU, allowTCG); err != nil {
+	if _, err := a.qemu.Find(p.arch, est.Spec.Adapters.VM.QEMU, allowTCG); err != nil {
 		return err
 	}
 	if d.OS == "twin" {
@@ -124,7 +129,7 @@ func (a *Adapter) Accepts(est *schema.Estate, d *model.Device, allowTCG bool) er
 		if !ok {
 			return fmt.Errorf("os: twin needs the twin's guest image, and none is pinned for %s", p.arch)
 		}
-		if err := g.Present(GuestDir(twin.AssetsDir(), est.Spec.Adapters.VM.Guest, g)); err != nil {
+		if err := g.present(GuestDir(twin.AssetsDir(), est.Spec.Adapters.VM.Guest, g), a.images.of); err != nil {
 			return err
 		}
 	}
@@ -210,6 +215,9 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 			return fmt.Errorf("the stack's %s output: %w", siteNetworkOutput, err)
 		}
 	}
+	// read the guest image again: a real NOS's network can take minutes to start after Accepts
+	// read it, and an initrd built from the image is kept from run to run
+	a.images.forget()
 	for _, d := range devs {
 		m, err := a.plan(d)
 		if err == nil {
@@ -253,7 +261,7 @@ func (a *Adapter) plan(d *model.Device) (*machine, error) {
 	if err != nil {
 		return nil, err
 	}
-	inst, err := qemu.Find(p.arch, a.opts.QEMU, a.rt.AllowTCG)
+	inst, err := a.qemu.Find(p.arch, a.opts.QEMU, a.rt.AllowTCG)
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +285,7 @@ func (a *Adapter) plan(d *model.Device) (*machine, error) {
 			return nil, fmt.Errorf("no twin guest image is pinned for %s", p.arch)
 		}
 		gdir := GuestDir(a.rt.Assets, a.opts.Guest, g)
-		if err := g.Present(gdir); err != nil {
+		if err := g.present(gdir, a.images.of); err != nil {
 			return nil, err
 		}
 		build := BuildInitrd
