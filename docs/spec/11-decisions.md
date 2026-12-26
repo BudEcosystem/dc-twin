@@ -1004,7 +1004,9 @@ merge; null unsets), `PATCH /nvue_v1/revision/<id>` `{"state":"apply"}`, `GET` o
 `frr-reload.py --reload` (each VRF's stanza given to vtysh first, so frr-reload sends no `vrf`
 line, which its diff could put in a `router bgp` context, D57), and restarts dhcrelay when its arguments change; a revision that cannot
 render is `invalid` before the switch is touched, one a tool fails on is `apply_fail` with what it
-printed, and the applied configuration stays the last that applied. Only part of NVUE's schema is
+printed, and the applied configuration stays the last that applied. A request's body has a minute to
+arrive (a change's at most 1 MiB), and is refused (400) after it; a client slow to send or to read
+holds up no other. Only part of NVUE's schema is
 emulated (interfaces, the one bridge domain, VLAN VNIs, VRFs with L3 VNIs on VLANs from 4024 up,
 BGP per VRF with ipv4-unicast and l2vpn-evpn, the NVE, EVPN, the default VRF's relay); a path
 outside it is refused by name. A VNI is a VXLAN device of its own in the bridge, not Cumulus 5's
