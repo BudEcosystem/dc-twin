@@ -13,6 +13,7 @@ TC.Live = (() => {
   const STREAM_LIMIT = 3000;
   const CROWDED_POLL = 2000; // ms between asks for events by a window that is refused a stream
   const STALL = 20000; // ms without a byte after which a refresh is given up
+  const WHOLE = 300000; // ms between full rereads: should what is held ever differ from the twin's, it does not last
 
   // What the console draws of the devices and the cabling, and with &since= only what changed. A twin
   // from before versions reads only select, and answers with the whole list.
@@ -137,8 +138,8 @@ TC.Live = (() => {
       this.fac = fac.value || { feeds: [], loops: [], racks: [] };
       for (const n of (report.value && report.value.notModelled) || []) this.isNot[n.subject] = n.isNot || [];
       this.putDevices(devs.value);
-      // a floor without its layout is no floor: hold a version no twin knows, so that the next refresh loads it all again
-      if (layout.status === 'rejected') this.devVer = 'none';
+      // a floor without its layout is no floor: hold a run no twin has, so that the next refresh loads it all again
+      if (layout.status === 'rejected') this.run = 'none';
       this.index();
       await this.backfill(0);
       this.mark('links'); // the largest answer, which only the fabrics are drawn from: the floor does not wait for it
@@ -147,7 +148,7 @@ TC.Live = (() => {
     async readAgain() {
       await this.pollStatus(true);
       this.gen++; // what is still being read is of the estate before
-      Object.assign(this, { views: {}, devVer: '', links: [], linkVer: '', linksRead: false, dirty: {}, events: [], seen: new Set(), depth: new Map(), lastSeq: 0, reqs: {}, rf: {}, ports: {}, isNot: {}, plan: null, planKey: null });
+      Object.assign(this, { views: {}, run: '', devVer: '', links: [], linkVer: '', linksRead: false, dirty: {}, events: [], seen: new Set(), depth: new Map(), lastSeq: 0, reqs: {}, rf: {}, ports: {}, isNot: {}, plan: null, planKey: null });
       await this.load();
       this.openStream();
       this.changed();
@@ -156,6 +157,7 @@ TC.Live = (() => {
       this.openStream();
       setInterval(() => this.pollStatus().catch(() => {}), 3000);
       setInterval(() => { if (!document.hidden) this.mark('devices', 'facility', 'storage'); }, 5000);
+      setInterval(() => { if (!document.hidden) this.mark('devices', 'links', 'whole'); }, WHOLE);
       setInterval(() => { if (!document.hidden) this.mark('links'); }, 15000);
       document.addEventListener('visibilitychange', () => this.shownOrHidden());
       setInterval(() => this.changed(), 1000); // the clock and the event flashes move without data
@@ -260,7 +262,7 @@ TC.Live = (() => {
         this.flushT = null; this.flushing = true;
         const { behind } = this, ok = await this.flush().catch(() => false);
         this.flushing = false; if (ok && behind) { this.behind = false; this.changed(); }
-        if (Object.keys(this.dirty).length) this.schedule(ok ? 300 : 5000);
+        if (Object.keys(this.dirty).length) this.schedule(ok ? 300 : 1000);
       }, wait);
     }
     async flush() {
@@ -269,14 +271,15 @@ TC.Live = (() => {
       let ok = true, restarted = false;
       const read = async (what, path, put) => {
         if (!d[what]) return;
-        try { const x = await this.poll(path); if (gen === this.gen) put(x); } catch (e) { this.dirty[what] = true; ok = false; } // read again next time
+        try { const x = await this.poll(path); if (gen === this.gen) put(x); } catch (e) { this.dirty[what] = true; if (d.whole) this.dirty.whole = true; ok = false; } // read again next time
       };
+      const since = (ver) => '&since=' + (d.whole ? '' : ver || '');
       await Promise.all([
-        read('devices', DEVICES + '&since=' + (this.devVer || ''), (x) => { restarted = !this.putDevices(x); }),
+        read('devices', DEVICES + since(this.devVer), (x) => { restarted = !this.putDevices(x); }),
         read('faults', '/faults', (x) => { this.faultViews = x || []; }),
         read('domains', '/domains', (x) => { this.domains = x || []; }),
         read('facility', '/facility', (x) => { this.fac = x || this.fac; }),
-        read('links', LINKS + '&since=' + (this.linkVer || ''), (x) => this.putLinks(x)),
+        read('links', LINKS + since(this.linkVer), (x) => this.putLinks(x)),
         read('storage', '/storage', (x) => { this.storage = x || []; }),
       ]);
       if (gen !== this.gen) return ok;
@@ -290,14 +293,15 @@ TC.Live = (() => {
       this.changed();
       return ok;
     }
-    // The devices: all of them, then those that changed since the version held. False when that
-    // version is of an estate that has since restarted: its racks, and its events, may be others.
+    // The devices: all of them, then those that changed since the version held. False when the answer
+    // is of another run of the estate than what is held: its racks, and its events, may be others.
     putDevices(x) {
-      if (!x || Array.isArray(x)) { this.views = {}; for (const v of x || []) this.views[v.path] = v; this.devVer = ''; return true; } // a twin from before versions
-      if (x.full && this.devVer) return false;
+      if (!x || Array.isArray(x)) { this.views = {}; for (const v of x || []) this.views[v.path] = v; this.run = this.devVer = ''; return true; } // a twin from before versions
+      const run = x.version.split('.')[0];
+      if (this.run && run !== this.run) return false;
       if (x.full) this.views = {};
       for (const v of x.devices) this.views[v.path] = { ...this.views[v.path], ...v }; // changed: only the fields that did
-      this.devVer = x.version;
+      this.run = run; this.devVer = x.version;
       return true;
     }
     // The cabling: a table of it once, then the links that went down or up since the version held.
@@ -411,6 +415,7 @@ TC.Live = (() => {
         } catch (x) { /* dropped or refused: reconnect below */ }
         if (ctl.signal.aborted) return;
         this.stream = 'reconnecting'; this.changed();
+        this.markAll(); // tried each second until the twin is back, which is before the stream is
         setTimeout(() => { if (!ctl.signal.aborted) run(); }, wait);
         wait = Math.min(wait * 2, 15000);
       };

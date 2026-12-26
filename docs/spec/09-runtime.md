@@ -157,16 +157,18 @@ before.
 
 | Request | Answer |
 |---|---|
-| `GET /v1/devices?view=console` | `{version, full: true, devices}`: every device, with the fields the console draws, named and valued as in the full list. A component's health is left out when it is `OK` |
+| `GET /v1/devices?view=console` | `{version, full: true, devices}`: every device, with the fields the console draws, named and valued as in the full list |
 | `…&since=<version>` | `{version, full: false, devices}`: the devices that changed after that version: of each, its `path` and the fields that changed, each with its whole new value (an empty one too) |
 | `GET /v1/links?view=console` | `{version, full: true, names, devices, links, down}`: the cabling as a table. `devices` holds `[path, rack, class]`; a link is `[kind, fabric, device, port, device, port]`, where kind, fabric and port (what follows the device's path in the port's ref) are places in `names` and device is a place in `devices`. Links are in the order of `GET /v1/links`, and a link's id is its two refs, sorted, joined by `~`. `down` holds the places of the links that are down |
 | `…&since=<version>` | `{version, full: false, down, up}`: the places of the links that went down or came up after that version |
 
-- A version belongs to one run of the estate. The devices and cables are fixed for that run, so a
-  change never adds or removes one. A version from before an apply or a restart of the twin, or any
-  other the twin did not give out, is answered in full: **a full answer to a request that named a
-  version means the estate restarted**, and the client reads the layout, the catalogues and the
-  events again too.
+- A version is `<run>.<number>` and belongs to one run of the estate. The devices and cables are
+  fixed for that run, so a change never adds or removes one. A version from before an apply or a
+  restart of the twin, or any other the twin did not give out, is answered in full. **An answer of
+  another run than the last means the estate restarted**, and the client reads the layout, the
+  catalogues and the events again too.
+- A client that asks without `since` now and then, as the console does every 5 minutes, puts right
+  whatever it may have come to hold wrongly.
 - An answer holds every event committed before the request. What moves without an event (sensors,
   power draw) is at most 250 ms old. All clients share one rendering, made at most every 250 ms, so
   a request may wait that long while events keep coming.
@@ -178,13 +180,19 @@ before.
 
 A browser opens six HTTP/1.1 connections to a host for all its tabs and windows together, and an
 event stream keeps one for as long as it is open. So `GET /v1/events/stream` takes an opt-in
-`client=<name>`, any string, and a client may hold three streams under one name: the next is
-answered `429`, and reads `GET /v1/events?since=<seq>` instead. A stream leaves its
-place when its connection closes; one cut off without a word keeps it until TCP gives up. Without
-`client` a stream is neither counted nor refused.
+`client=<name>`, any string, and a client may hold five streams under one name.
+
+- **The sixth is refused** with `429` and `{error, events}`: `events` are what `GET /v1/events`
+  answers to the same `since`, `limit` and filters, so a window that asks again now and then misses
+  nothing. The client's open streams are each sent a comment line, `: crowded`, and so is each one
+  it opens after that while it has any: a window that can do without its stream closes it.
+- **`page=<name>`** says which window a stream is of. Its next stream ends the one before, whose
+  connection may have been cut off without a word.
+- Without `client` a stream is never counted, refused, told or ended.
 
 The console names its browser (a random string kept in the browser's storage) unless it was loaded
-over HTTP/2 or HTTP/3, which have no such limit.
+over HTTP/2 or HTTP/3, which have no such limit. Its windows change nothing until the browser is
+crowded; from then on a hidden one has no stream.
 
 ## Implementation language
 

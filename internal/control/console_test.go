@@ -5,9 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
+	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -78,30 +79,54 @@ func TestConsoleViewIsOptIn(t *testing.T) {
 	}
 }
 
-// TestAClientThatDoesNotReadHoldsUpNoApply: a response is written with no lock held, so a client
-// that asked for the largest one and went away keeps the estate neither from restarting nor, with
-// that, from answering anyone else.
-func TestAClientThatDoesNotReadHoldsUpNoApply(t *testing.T) {
+// TestConsoleViewHasWhatTheConsoleReads: no field that only the full list has is read by the
+// console's client. One it comes to read is added to the engine's consoleDevice.
+func TestConsoleViewHasWhatTheConsoleReads(t *testing.T) {
 	srv := serveRestartable(t)
-	for i := 0; i < 4; i++ {
-		c, err := net.Dial("tcp", srv.Info.Addr)
-		if err != nil {
+	names := func(path string) map[string]bool {
+		_, b := getBody(t, srv, path)
+		var v any
+		if err := json.Unmarshal([]byte(b), &v); err != nil {
 			t.Fatal(err)
 		}
-		defer c.Close()
-		_ = c.(*net.TCPConn).SetReadBuffer(4096)
-		// more than the sockets' buffers take: the cabling several times over
-		for j := 0; j < 20; j++ {
-			fmt.Fprintf(c, "GET /v1/links HTTP/1.1\r\nHost: twin\r\nAuthorization: Bearer %s\r\n\r\n", srv.Info.Token)
+		if o, ok := v.(map[string]any); ok {
+			v = o["devices"]
+		}
+		out := map[string]bool{}
+		var walk func(any)
+		walk = func(v any) {
+			switch v := v.(type) {
+			case []any:
+				for _, x := range v {
+					walk(x)
+				}
+			case map[string]any:
+				for k, x := range v {
+					out[k] = true
+					walk(x)
+				}
+			}
+		}
+		walk(v)
+		return out
+	}
+	js, err := os.ReadFile("../../console/js/live.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	drawn, left := names("/devices?view=console"), 0
+	others := map[string]bool{"u": true, "protocol": true} // read of the layout's devices and of an event's request
+	for f := range names("/devices?select=**") {
+		if drawn[f] || others[f] {
+			continue
+		}
+		left++
+		if m := regexp.MustCompile(`.*(\.|\[')` + regexp.QuoteMeta(f) + `\b.*`).Find(js); m != nil {
+			t.Errorf("live.js reads %q, which view=console leaves out: add it to consoleDevice, or to others here if it is no device's:%s", f, m)
 		}
 	}
-	time.Sleep(3 * time.Second)
-	locked := make(chan struct{})
-	go func() { srv.mu.Lock(); srv.mu.Unlock(); close(locked) }() //nolint:staticcheck // what a restart takes
-	select {
-	case <-locked:
-	case <-time.After(10 * time.Second):
-		t.Fatal("clients that do not read hold the server's lock")
+	if left == 0 {
+		t.Error("nothing is left out: the lists were not compared")
 	}
 }
 

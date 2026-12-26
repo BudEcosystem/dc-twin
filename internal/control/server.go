@@ -133,13 +133,6 @@ func (s *Server) Close() {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/v1/") && r.URL.Path != "/v1/events/stream" {
-		// sent once mu is released: a client that reads slowly, or not at all, holds up no apply,
-		// and with it every other request
-		hw := &heldResponse{ResponseWriter: w}
-		defer hw.send()
-		w = hw
-	}
 	// compressed for a client that accepts it, but the event stream, which flushes event by event
 	if r.URL.Path != "/v1/events/stream" && r.Header.Get("Range") == "" && acceptsGzip(r) {
 		gw := &gzipResponse{ResponseWriter: w}

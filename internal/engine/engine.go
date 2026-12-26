@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"math/rand"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -94,7 +93,7 @@ func New(m *model.Model, reg *pack.Registry, logPath string) (*Engine, error) {
 		health: map[string]string{}, sensorSt: map[string]string{}, anchors: map[string]anchor{},
 		domains: map[string]string{}, flowLost: map[string]time.Time{}, rng: rand.New(rand.NewSource(m.Seed)),
 		stop: make(chan struct{}), transition: map[string]uint64{}, fwTasks: map[string][]fwTask{},
-		storageDown: map[string]*storageNodeDown{}, console: consoleState{id: strconv.FormatInt(time.Now().UnixNano(), 36)}}
+		storageDown: map[string]*storageNodeDown{}}
 	if e.scale <= 0 {
 		e.scale = 1
 	}

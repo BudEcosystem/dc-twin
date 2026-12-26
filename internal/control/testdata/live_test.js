@@ -62,8 +62,11 @@ async function check(live, when) {
   const devs = await api('/devices?select=**'), links = await api('/links');
   // indexDevices is what the screens read: the same from the console's cache as from the full list
   const got = live.devs, views = live.views;
+  // and so is what else the client reads of a device: the faults and the points it offers
+  const offers = () => JSON.parse(JSON.stringify([Object.values(live.devs).map((D) => live.faultsFor(D)), Object.values(live.racks).map((R) => live.rackFaults(R)), live.bmsPoints()]));
   live.views = {}; for (const v of devs) live.views[v.path] = v;
-  live.indexDevices(); const want = JSON.parse(JSON.stringify(live.devs));
+  live.indexDevices(); const want = JSON.parse(JSON.stringify(live.devs)), offered = offers();
+  live.views = Object.fromEntries(devs.map((v) => [v.path, views[v.path]])); live.indexDevices(); same(offers(), offered, when + ': offered');
   live.views = views; live.indexDevices();
   assert.strictEqual(Object.keys(got).length, devs.length, when);
   for (const p of Object.keys(want)) { want[p].faults = want[p].faults.length; const g = { ...got[p], faults: got[p].faults.length }; same(g, want[p], `${when}: ${p}`); }
@@ -108,24 +111,41 @@ async function checkEvents(live, when) {
   assert(Object.values(live.devs).filter((d) => d.cls === 'server' && d.power === 'Off').length > 0, 'the servers show off');
   await live.call('POST', '/power', { select: '**', action: 'on' }); await api('/clock/advance', { duration: '10m' }); live.mark('devices', 'facility'); await idle(live);
 
-  // the event stream drops, and while it is down a cable is pulled, one that is no cable goes down
-  // with it, and a fault is raised: the page has them once the stream is back, no poll's help needed
-  let cut = null;
-  net.via = (url, opt) => { if (!url.includes('/events/stream')) return fetch(url, opt); if (cut === 'down') return Promise.reject(new Error('no route')); const c = new AbortController(); cut = () => c.abort(); opt.signal.addEventListener('abort', cut); return fetch(url, { ...opt, signal: c.signal }); };
+  // the link drops, and while it is down a cable is pulled and one that is no cable goes down with it:
+  // the page has them once the twin can be reached, before its stream is back and with no poll's help
+  let cut = null, atOpen = null;
+  net.via = async (url, opt) => {
+    if (cut === 'all' || (cut === 'stream' && url.includes('/events/stream'))) throw new Error('no route');
+    if (!url.includes('/events/stream')) return fetch(url, opt);
+    if (atOpen) { await idle(live); await atOpen(); atOpen = null; }
+    const c = new AbortController(); cut = () => c.abort(); opt.signal.addEventListener('abort', cut); return fetch(url, { ...opt, signal: c.signal });
+  };
   live.openStream(); await until('the stream open', () => live.stream === 'open'); await idle(live);
-  const drop = cut; cut = 'down'; drop();
+  const drop = cut; cut = 'all'; drop();
   await until('the stream lost', () => live.stream === 'reconnecting');
   const fixed = live.links.find((l) => l.kind !== 'cable'), before = live.faultViews.length;
   await api('/cable', { link: link.id, state: 'pull' });
   if (fixed) await api('/cable', { link: fixed.id, state: 'pull' });
-  await api('/faults', { select: dev.path, fault: 'generic/bmc/errors' });
-  await sleep(500); assert(!live.pulled.has(link.id), 'nothing was asked for while the stream was down');
-  cut = null; await until('the pulled cable, once the stream is back', () => live.pulled.has(link.id)); await idle(live);
+  await sleep(500); assert(!live.pulled.has(link.id), 'nothing comes through while the link is down');
+  cut = 'stream'; await until('the pulled cable, once the twin can be reached', () => live.pulled.has(link.id)); await idle(live);
+  assert.strictEqual(live.stream, 'reconnecting');
   assert(!fixed || live.pulled.has(fixed.id), 'a downed link that is no cable counts as pulled too');
-  assert(live.faultViews.length > before, 'the fault raised meanwhile shows');
+  // a fault raised after the last refresh and before the stream is open again
+  atOpen = () => api('/faults', { select: dev.path, fault: 'generic/bmc/errors' });
+  cut = null; await until('the fault raised meanwhile, once the stream is back', () => live.faultViews.length > before); await idle(live);
   await check(live, 'after the stream was down');
   live.closeStream(); net.via = (url, opt) => fetch(url, opt);
   await api('/cable', { link: link.id, state: 'replace' }); live.mark('links'); await idle(live);
+
+  // what is held and is wrong, whatever made it so, does not outlast the next full reread, and that is
+  // no restart; one that fails is made again
+  const spoil = () => { const v = live.views[dev.path]; v.power = 'Off'; v.name = 'wrong'; delete live.views[Object.keys(live.views).pop()]; live.links[0].up = !live.links[0].up; };
+  const gen = live.gen; spoil(); live.mark('devices', 'links'); await idle(live);
+  assert.strictEqual(live.views[dev.path].name, 'wrong', 'a poll for what changed does not see it');
+  let lost = 0; net.via = (url, opt) => (/view=console/.test(url) ? (lost++, Promise.reject(new Error('lost'))) : fetch(url, opt));
+  live.mark('devices', 'links', 'whole'); await until('a reread that fails', () => lost >= 2 && !live.flushing);
+  net.via = (url, opt) => fetch(url, opt); await idle(live);
+  await check(live, 'after a full reread'); assert.strictEqual(live.gen, gen, 'a full reread is no restart');
 
   // a storm on a slow link: one refresh in flight, and the last state is what stays
   net.via = async (url, opt) => { await sleep(700); return fetch(url, opt); };
@@ -208,7 +228,7 @@ async function checkEvents(live, when) {
   const rack = Object.values(live.racks).find((r) => r.f === 'cpu') || Object.values(live.racks)[0], etag = live.etag, seen = live.lastSeq;
   await api('/estate/apply', { etag, ops: [{ op: 'rack.remove', name: rack.name }] });
   await until('the estate back', () => { api('/status').then((s) => { was = was || (s.apply && s.apply.state === 'up' ? 'back' : null); }, () => {}); return was === 'back'; }, 60000);
-  was = null; live.mark('devices');
+  was = null; live.mark('devices', 'links', 'whole'); // a full reread finds it out as well as a poll does
   await until('the new estate read', () => was); await idle(live);
   assert(!live.racks[rack.name] && !Object.keys(live.devs).some((p) => p.startsWith(rack.path + '/')), 'the removed rack is gone');
   assert(was.etag === etag && live.etag !== etag, 'the designer is told the file changed');
