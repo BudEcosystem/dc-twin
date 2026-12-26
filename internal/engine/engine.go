@@ -125,6 +125,7 @@ func New(m *model.Model, reg *pack.Registry, logPath string) (*Engine, error) {
 
 // Start runs the wall clock loop. Virtual estates advance only by Advance.
 func (e *Engine) Start() {
+	go e.nvramLoop()
 	if e.virtual {
 		return
 	}
@@ -164,7 +165,7 @@ func (e *Engine) Stop() {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.closeNVRAM()
+	e.foldNVRAM() // the one file then holds everything, for an older dctwin too (D96)
 	if e.log != nil {
 		e.log.close()
 		e.log = nil

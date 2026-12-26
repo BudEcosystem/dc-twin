@@ -399,9 +399,9 @@ func TestBMCNVRAMOnAFullDisk(t *testing.T) {
 	incidents(3, "")
 	sameRecords(t, "the change after it", dir, keptNow(e))
 
-	// and at the stop
+	// and at the stop, which is no news
 	e.Stop()
-	incidents(4, "not rewritten at the stop")
+	incidents(3, "")
 	_ = os.Remove(tmp)
 	if next := keep(t, virtualNVL(t), dir); !hasPassword(next, a, "a-6") || !hasPassword(next, b, "b-1") {
 		t.Fatal("a stop that could not rewrite the file lost what the journal held")
@@ -492,5 +492,163 @@ func TestBMCNVRAMKeepsAFaultsAccountChanges(t *testing.T) {
 			t.Fatal(err)
 		}
 		sameRecords(t, fault, dir, keptNow(e))
+	}
+}
+
+// While the engine runs, bmc-nvram.json alone soon has every change, which is all an older dctwin
+// reads and what a power loss leaves; a run of changes does not rewrite it each time.
+func TestBMCNVRAMFileFollowsTheJournal(t *testing.T) {
+	dir := t.TempDir()
+	e := virtualNVL(t)
+	bmcs := bmcsWithAccounts(e)
+	keep(t, e, dir)
+	path := filepath.Join(dir, nvramFile)
+	alone := func(when string) {
+		t.Helper()
+		want, _ := json.Marshal(keptNow(e))
+		for end := time.Now().Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			var saved map[string]nvramRecord
+			if err := json.Unmarshal(readFile(t, path), &saved); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := json.Marshal(saved); bytes.Equal(got, want) {
+				return
+			}
+			if time.Now().After(end) {
+				t.Fatalf("%s: %s alone does not have the changes", when, nvramFile)
+			}
+		}
+	}
+	e.Start()
+	setPassword(t, e, bmcs[0].Path, "first")
+	alone("one change")
+
+	file, rewrites, changes := readFile(t, path), 0, 0
+	start := time.Now()
+	for time.Since(start) < 2500*time.Millisecond {
+		setPassword(t, e, bmcs[changes%len(bmcs)].Path, fmt.Sprint("p", changes))
+		changes++
+		if changes%10 == 0 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if now := readFile(t, path); !bytes.Equal(now, file) {
+			file = now
+			rewrites++
+		}
+	}
+	if most := int(time.Since(start)/nvramEvery) + 2; rewrites == 0 || rewrites > most {
+		t.Fatalf("%d changes rewrote %s %d times; want 1 to %d", changes, nvramFile, rewrites, most)
+	}
+	alone("a run of changes")
+
+	// nothing can be written, and then it can: saved without another change, after one incident
+	if _, err := os.Stat("/dev/full"); err == nil {
+		for _, name := range []string{nvramJournal, nvramFile + ".tmp"} {
+			if err := os.Symlink("/dev/full", filepath.Join(dir, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		setPassword(t, e, bmcs[0].Path, "on a full disk")
+		time.Sleep(2500 * time.Millisecond)
+		if n := nvramIncidents(e); n != 1 {
+			t.Fatalf("%d incidents for one change that could not be saved", n)
+		}
+		_ = os.Remove(filepath.Join(dir, nvramFile+".tmp"))
+		alone("the disk has space again")
+	}
+	e.Stop()
+}
+
+// Two dctwins on one state directory, or files deleted under a running one: after each change the
+// directory holds what a full rewrite by the engine that made the change left.
+func TestBMCNVRAMFilesChangedBySomethingElse(t *testing.T) {
+	dir := t.TempDir()
+	one, two := virtualNVL(t), virtualNVL(t)
+	bmcs := bmcsWithAccounts(one)
+	keep(t, one, dir)
+	setPassword(t, one, bmcs[0].Path, "one-0")
+	keep(t, two, dir)
+	rng := rand.New(rand.NewSource(2))
+	for i := 0; i < 200; i++ {
+		e := []*Engine{one, two}[rng.Intn(2)]
+		setPassword(t, e, bmcs[rng.Intn(len(bmcs))].Path, fmt.Sprint("p", i))
+		sameRecords(t, fmt.Sprint("two engines, change ", i), dir, keptNow(e))
+	}
+	for i, names := range [][]string{{nvramFile}, {nvramJournal}, {nvramFile, nvramJournal}} {
+		setPassword(t, one, bmcs[0].Path, fmt.Sprint("a", i))
+		setPassword(t, one, bmcs[0].Path, fmt.Sprint("b", i))
+		for _, name := range names {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		setPassword(t, one, bmcs[1].Path, fmt.Sprint("c", i))
+		sameRecords(t, fmt.Sprint(names, " deleted"), dir, keptNow(one))
+	}
+	if n := nvramIncidents(one) + nvramIncidents(two); n != 0 {
+		t.Fatalf("%d incidents", n)
+	}
+}
+
+// A journal that can't be read costs what it held, not what bmc-nvram.json has, nor the start.
+func TestBMCNVRAMWithAnUnreadableJournal(t *testing.T) {
+	dir := t.TempDir()
+	e := virtualNVL(t)
+	a := bmcsWithAccounts(e)[0].Path
+	keep(t, e, dir)
+	setPassword(t, e, a, "a-1")
+	e.Stop()
+	if err := os.MkdirAll(filepath.Join(dir, nvramJournal, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	next := keep(t, virtualNVL(t), dir)
+	if n := nvramIncidents(next); n != 1 || !hasPassword(next, a, "a-1") {
+		t.Fatalf("%d incidents, want 1, and the file's records", n)
+	}
+	setPassword(t, next, a, "a-2") // the journal can't be started either: the file is rewritten
+	var saved map[string]nvramRecord
+	if err := json.Unmarshal(readFile(t, dir, nvramFile), &saved); err != nil || saved[a].Accounts[0].Password != "a-2" {
+		t.Fatalf("the change is not in %s: %v", nvramFile, err)
+	}
+}
+
+// Every file made is mode 0600, a half-done rewrite's too, and no incident or event has a password.
+func TestBMCNVRAMKeepsPasswordsToItsFiles(t *testing.T) {
+	const secret = "s3cret-Pw"
+	dir := t.TempDir()
+	e := virtualNVL(t)
+	bmcs := bmcsWithAccounts(e)
+	keep(t, e, dir)
+	setPassword(t, e, bmcs[0].Path, secret)
+	private := func(want ...string) {
+		t.Helper()
+		for _, name := range want {
+			if st, err := os.Stat(filepath.Join(dir, name)); err != nil || st.Mode().Perm() != 0o600 {
+				t.Fatalf("%s: %v, %v; want mode 0600", name, st, err)
+			}
+		}
+	}
+	private(nvramFile, nvramJournal)
+	// a damaged line with a password in it
+	j := append(readFile(t, dir, nvramJournal), []byte(`{"path":"x","record":{"accounts":[{"Password":"`+secret+`"}]`+"\n")...)
+	writeFile(t, j, dir, nvramJournal)
+	next := keep(t, virtualNVL(t), dir)
+	// and a rewrite that can't put its file in place
+	if err := os.Remove(filepath.Join(dir, nvramFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, nvramFile, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	setPassword(t, next, bmcs[1].Path, secret)
+	private(nvramFile + ".tmp")
+	if n := nvramIncidents(next); n != 2 {
+		t.Fatalf("%d incidents, want the damaged line's and the failed save's", n)
+	}
+	for _, e := range []*Engine{e, next} {
+		b, _ := json.Marshal(e.Events(0, nil))
+		if strings.Contains(string(b), secret) {
+			t.Fatal("a password is in the event log")
+		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"time"
 
 	"github.com/BudEcosystem/dc-twin/internal/model"
 	"github.com/BudEcosystem/dc-twin/internal/schema"
@@ -25,23 +26,27 @@ import (
 // so an estate whose seed or profile changed starts from the factory. Sessions, locked-out
 // accounts and everything else of a BMC's state start afresh, as after a BMC reboot.
 //
-// Two files hold the records. bmc-nvram.json has every BMC's, as of the last time it was written.
-// A change appends the changed BMC's whole record to bmc-nvram.journal before the call returns, so
-// that a change costs one record and not the site's. The journal's first line names the
-// bmc-nvram.json it goes on from by its SHA-256, and a start replays it over that file only: a
-// journal left behind by a crash halfway through a rewrite, or by an older dctwin (which reads
-// and writes bmc-nvram.json alone), is older than the file beside it and is ignored. Neither file
-// is fsynced: a change outlives the process, not a power loss of the machine running the twin.
+// Two files hold the records. bmc-nvram.json has every BMC's. Writing it costs in proportion to the
+// site, so a change does not: it appends the changed BMC's whole record to bmc-nvram.journal
+// before the call returns, and bmc-nvram.json is rewritten with all changes so far within about a
+// second (nvramLoop). The journal's first line names the bmc-nvram.json it goes on from by its
+// SHA-256, and a start replays it over that file only: a journal left behind by a crash halfway
+// through a rewrite, or by an older dctwin (which reads and writes bmc-nvram.json alone), is
+// older than the file beside it and is ignored.
 
 const (
 	nvramFile    = "bmc-nvram.json"
 	nvramJournal = "bmc-nvram.journal"
 )
 
-// nvramJournalMin is the least a journal grows to before bmc-nvram.json is rewritten and the
-// journal started again. Past it, a journal may grow as large as that file, so a rewrite is paid
-// for by as many bytes of changes and the cost per change does not grow with the site.
+// nvramJournalMin is the least a journal grows to before the change that got it there rewrites
+// bmc-nvram.json itself, without waiting for nvramLoop (which can't run while a virtual clock
+// advances). Past it, a journal may grow as large as that file, so the cost per change still does
+// not grow with the site.
 const nvramJournalMin = 1 << 20
+
+// nvramEvery is the least time between two rewrites by nvramLoop.
+const nvramEvery = time.Second
 
 // logIDBlock is how many log entry ids a save reserves, so that not every entry is a write; a
 // restart skips what is left of the block.
@@ -67,6 +72,8 @@ type nvramRecord struct {
 	LogSeq int `json:"logSeq,omitempty"`
 }
 
+var errNVRAMReplaced = errors.New("the BMC NVRAM files were changed by something else")
+
 var nvramSrc = schema.EventSource{Class: "twin", Principal: "nvram"}
 
 // nvramLine is one line of the journal: the file it goes on from (the first line), or a BMC's
@@ -80,12 +87,16 @@ type nvramLine struct {
 // nvramStore is where the records are written; the engine's lock guards it.
 type nvramStore struct {
 	dir      string
-	snapshot string // SHA-256 of bmc-nvram.json as last written
-	size     int64  // bytes in the journal that goes on from it; 0 before the first change
-	limit    int64  // the size at which the journal is folded into bmc-nvram.json
+	snapshot string      // SHA-256 of bmc-nvram.json as last written
+	file     os.FileInfo // and that file, to tell when something else has replaced it
+	size     int64       // bytes in the journal that goes on from it; 0 before the first change
+	limit    int64       // the size at which the journal is folded into bmc-nvram.json
 	// behind is set when a change could not be written, until bmc-nvram.json is rewritten with
 	// it: the journal lacks that change and may end in part of a line
 	behind bool
+	// stuck is set while bmc-nvram.json can't be rewritten, which is one incident and not one at
+	// every try
+	stuck bool
 }
 
 // readNVRAM reads the records kept in dir, and how many lines of the journal are damaged.
@@ -106,8 +117,8 @@ func readNVRAM(dir string) (saved map[string]nvramRecord, damaged int, err error
 	if errors.Is(err, os.ErrNotExist) {
 		return saved, 0, nil
 	}
-	if err != nil {
-		return nil, 0, err
+	if err != nil { // the file is still good
+		return saved, 1, nil
 	}
 	for first := true; len(j) > 0; first = false {
 		line, rest, whole := bytes.Cut(j, []byte("\n"))
@@ -148,7 +159,7 @@ func (e *Engine) KeepNVRAM(dir string) ([]string, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if damaged > 0 {
-		e.nvramIncident(fmt.Sprintf("BMC NVRAM: %d damaged record(s) in %s skipped; a BMC they were for keeps what was saved before them (D96)", damaged, nvramJournal))
+		e.nvramIncident(fmt.Sprintf("BMC NVRAM: %d damaged or unreadable part(s) of %s skipped; a BMC they were for keeps what was saved before them (D96)", damaged, nvramJournal))
 	}
 	var restored []string
 	for p, rec := range saved {
@@ -229,22 +240,33 @@ func (e *Engine) rewriteNVRAM() error {
 		return err
 	}
 	path := filepath.Join(s.dir, nvramFile)
+	// not fsynced here, under the engine's lock: nvramLoop does it
 	if err := os.WriteFile(path+".tmp", b, 0o600); err != nil {
 		return err
 	}
 	if err := os.Rename(path+".tmp", path); err != nil {
 		return err
 	}
-	// The old journal does not name the new file, so it is ignored from here on, and the next
-	// change truncates it: a remove that fails, or a crash before it, costs nothing.
+	// The old journal does not name the new file, so a crash before this ignores it. If it can't
+	// be removed the next change can't start a new one, and rewrites the file again.
 	_ = os.Remove(filepath.Join(s.dir, nvramJournal))
-	s.snapshot, s.size, s.behind = fingerprint(b), 0, false
+	s.file, _ = os.Stat(path)
+	s.snapshot, s.size, s.behind, s.stuck = fingerprint(b), 0, false, false
 	s.limit = max(nvramJournalMin, int64(len(b)))
 	return nil
 }
 
-// append adds d's record to the journal.
+// append adds d's record to the journal. It fails if the files aren't as this engine left them (one
+// was deleted, or another dctwin runs on the state directory), as the journal would then not be
+// read: bmc-nvram.json has to be rewritten.
 func (s *nvramStore) append(d *model.Device) error {
+	st, err := os.Stat(filepath.Join(s.dir, nvramFile))
+	if err != nil {
+		return err
+	}
+	if s.file == nil || !os.SameFile(st, s.file) || st.Size() != s.file.Size() || !st.ModTime().Equal(s.file.ModTime()) {
+		return errNVRAMReplaced
+	}
 	b, err := json.Marshal(nvramLine{Path: d.Path, Record: nvramRecordOf(d)})
 	if err != nil {
 		return err
@@ -252,16 +274,19 @@ func (s *nvramStore) append(d *model.Device) error {
 	b = append(b, '\n')
 	flag := os.O_WRONLY | os.O_APPEND
 	if s.size == 0 {
-		flag = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+		flag = os.O_WRONLY | os.O_CREATE | os.O_EXCL
 		b = append([]byte(`{"snapshot":"`+s.snapshot+"\"}\n"), b...)
 	}
-	// opened for each change, so that a journal deleted under the twin is an error and not a
-	// change written to a file no one can open again
 	f, err := os.OpenFile(filepath.Join(s.dir, nvramJournal), flag, 0o600)
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(b)
+	if st, err = f.Stat(); err == nil && st.Size() != s.size {
+		err = errNVRAMReplaced
+	}
+	if err == nil {
+		_, err = f.Write(b)
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -273,8 +298,8 @@ func (s *nvramStore) append(d *model.Device) error {
 
 // nvramChanged saves d's record after a change to its kept state, before the call that made the
 // change returns; the caller holds e.mu. It is a no-op until KeepNVRAM has run. A write that fails
-// is an incident, not the request's failure: the BMC took the change, and the next change to any
-// BMC writes it too.
+// is an incident, not the request's failure: the BMC took the change, and nvramLoop or the next
+// change to any BMC writes it too.
 func (e *Engine) nvramChanged(d *model.Device) {
 	s := e.nvram
 	if s == nil || !d.HasBMC() {
@@ -284,10 +309,8 @@ func (e *Engine) nvramChanged(d *model.Device) {
 		err := s.append(d)
 		if err == nil {
 			if s.size >= s.limit {
-				if err := e.rewriteNVRAM(); err != nil {
-					s.limit = s.size + s.limit // not again at every change
-					e.nvramIncident(fmt.Sprintf("BMC NVRAM: %s not rewritten, %s keeps the changes and grows (D96): %v", nvramFile, nvramJournal, err))
-				}
+				s.limit += s.size // if it fails, not again at every change
+				e.foldNVRAM()
 			}
 			return
 		}
@@ -298,20 +321,76 @@ func (e *Engine) nvramChanged(d *model.Device) {
 	}
 }
 
-// closeNVRAM folds the journal into bmc-nvram.json when the engine stops, so that the one file
-// holds everything for an older dctwin, and stops writing: the next engine on the state directory
-// owns the files. The caller holds e.mu.
-func (e *Engine) closeNVRAM() {
+// foldNVRAM rewrites bmc-nvram.json with the changes it doesn't have yet, and reports whether it
+// did. A failure loses nothing: the journal has the changes, or the incident of the change that
+// got into neither file has been raised. The caller holds e.mu.
+func (e *Engine) foldNVRAM() bool {
 	s := e.nvram
-	if s == nil {
-		return
+	if s == nil || (s.size == 0 && !s.behind) {
+		return false
 	}
-	if s.size > 0 || s.behind {
-		if err := e.rewriteNVRAM(); err != nil {
-			e.nvramIncident(fmt.Sprintf("BMC NVRAM: %s not rewritten at the stop (D96): %v", nvramFile, err))
+	err := e.rewriteNVRAM()
+	if err != nil && !s.behind && !s.stuck {
+		s.stuck = true
+		e.nvramIncident(fmt.Sprintf("BMC NVRAM: %s not rewritten, %s keeps the changes (D96): %v", nvramFile, nvramJournal, err))
+	}
+	return err == nil
+}
+
+// nvramLoop keeps bmc-nvram.json close behind the changes while the engine runs: a first change is
+// in it within 0.1 s, and a run of them at most once per nvramEvery. A rewrite that takes long (a
+// large site on a starved machine) waits 50 times as long before the next, up to 5 s, so that
+// rewrites hold the lock for about 2% of the time. The file is then fsynced, outside the lock. So
+// an older dctwin started after this one was killed, or this one after the machine lost power,
+// misses about the last second of changes, and the last 5 s at worst.
+func (e *Engine) nvramLoop() {
+	t := time.NewTicker(100 * time.Millisecond)
+	defer t.Stop()
+	var next time.Time
+	unsynced := false // reported once: a filesystem may have no fsync at all
+	for {
+		select {
+		case <-e.stop:
+			return
+		case <-t.C:
 		}
+		if time.Now().Before(next) {
+			continue
+		}
+		e.mu.Lock()
+		s, start := e.nvram, time.Now()
+		todo := s != nil && (s.size > 0 || s.behind)
+		folded := e.foldNVRAM()
+		took := time.Since(start)
+		e.mu.Unlock()
+		if !todo {
+			continue
+		}
+		if folded {
+			if err := syncNVRAM(s.dir); err != nil && !unsynced {
+				unsynced = true
+				e.Incident("nvram", "BMC NVRAM not flushed to disk (D96): "+err.Error())
+			}
+		}
+		next = time.Now().Add(min(max(nvramEvery, 50*took), 5*nvramEvery))
 	}
-	e.nvram = nil
+}
+
+// syncNVRAM makes bmc-nvram.json, and its name in dir, outlive a power loss.
+func syncNVRAM(dir string) error {
+	f, err := os.Open(filepath.Join(dir, nvramFile))
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if d, err := os.Open(dir); err == nil { // not every filesystem can, or needs to, sync a directory
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 func (e *Engine) nvramIncident(msg string) {
