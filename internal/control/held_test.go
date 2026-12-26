@@ -3,9 +3,7 @@ package control
 import (
 	"bufio"
 	"bytes"
-	"compress/gzip"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -104,6 +102,11 @@ func TestStalledClientsHoldUpNothing(t *testing.T) {
 		restarts.Add(1)
 		return old, nil
 	}
+	t.Cleanup(func() {
+		if n := s.plain.Load(); n != 0 {
+			t.Errorf("%d bytes counted as held once all was sent", n)
+		}
+	})
 	var readers []io.Reader
 	for _, path := range []string{"/v1/devices", "/v1/links", "/v1/estate"} {
 		c := open(t, s, p, "GET", path, "", 0)
@@ -223,92 +226,6 @@ spec: { estate: {}, stack: {}, timeout: 1m, steps: [ { act: { seconds: 1 } } ] }
 	}
 }
 
-// A client that stalls for the stall time is let go; one that is only slow is not, however long
-// the whole takes, and neither is a request that runs for longer than it once its body is in.
-func TestOnlyAStalledClientIsCutOff(t *testing.T) {
-	s, p := slowServer(t)
-	s.stall = time.Second
-	const fault = `{"select":"a01/compute-tray-07/gpu-2","fault":"nvidia/xid/xid-79","id":"slow"}`
-	t.Run("stalled reader", func(t *testing.T) {
-		t.Parallel()
-		c := open(t, s, p, "GET", "/v1/devices", "", 0)
-		_, _ = io.ReadFull(c, make([]byte, 1))
-		time.Sleep(3 * time.Second)
-		if _, err := io.Copy(io.Discard, c); err != nil {
-			t.Fatal(err)
-		}
-		// the pipe is closed, so nothing is left at the server's end to write to
-		if _, err := c.Write([]byte("x")); !errors.Is(err, io.ErrClosedPipe) {
-			t.Fatalf("still connected: %v", err)
-		}
-	})
-	t.Run("stalled sender", func(t *testing.T) {
-		t.Parallel()
-		c := open(t, s, p, "POST", "/v1/power", `{"action":"off",`, 100)
-		if code, b := answer(t, c); code != http.StatusBadRequest || !bytes.Contains(b, []byte("did not arrive")) {
-			t.Fatalf("%d %s", code, b)
-		}
-	})
-	t.Run("stalled sender without the token", func(t *testing.T) {
-		t.Parallel()
-		c := open(t, &Server{Info: Info{Token: "another"}}, p, "POST", "/v1/power", "{", 100)
-		_ = c.SetReadDeadline(time.Now().Add(20 * time.Second))
-		if b, err := io.ReadAll(c); err != nil || !bytes.HasPrefix(b, []byte("HTTP/1.1 401 ")) {
-			t.Fatalf("not refused and let go: %v %s", err, b)
-		}
-	})
-	t.Run("stalled stream", func(t *testing.T) {
-		t.Parallel()
-		c := open(t, s, p, "GET", "/v1/events/stream", "", 0)
-		_, _ = io.ReadFull(c, make([]byte, 1))
-		time.Sleep(3 * time.Second)
-		if _, err := c.Write([]byte("x")); !errors.Is(err, io.ErrClosedPipe) {
-			t.Fatalf("still connected: %v", err)
-		}
-	})
-	t.Run("slow reader", func(t *testing.T) {
-		t.Parallel()
-		c := open(t, s, p, "GET", "/v1/links", "", 0)
-		t0 := time.Now()
-		slow := readerFunc(func(b []byte) (int, error) {
-			if time.Since(t0) < 3*time.Second {
-				time.Sleep(50 * time.Millisecond)
-				b = b[:min(len(b), 2048)]
-			}
-			return c.Read(b)
-		})
-		code, b := answer(t, slow)
-		if code != 200 || !json.Valid(b) || time.Since(t0) < 3*time.Second {
-			t.Fatalf("%d, %d bytes in %s", code, len(b), time.Since(t0))
-		}
-	})
-	t.Run("slow sender", func(t *testing.T) {
-		t.Parallel()
-		c := open(t, s, p, "POST", "/v1/faults", "", len(fault))
-		for i := range fault {
-			time.Sleep(30 * time.Millisecond)
-			if _, err := io.WriteString(c, fault[i:i+1]); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if code, b := answer(t, c); code != 200 {
-			t.Fatalf("%d %s", code, b)
-		}
-	})
-	t.Run("long request", func(t *testing.T) {
-		t.Parallel()
-		sc := "apiVersion: dc-twin/v1alpha1\nkind: Scenario\nmetadata: { name: long }\nspec: { estate: {}, stack: {}, timeout: 1m, steps: [ { act: { seconds: 2.5 } } ] }\n"
-		c := open(t, s, p, "POST", "/v1/scenarios/run", sc, len(sc), "Content-Type: application/yaml")
-		if code, b := answer(t, c); code != 200 || !bytes.Contains(b, []byte(`"verdict": "passed"`)) {
-			t.Fatalf("%d %s", code, b)
-		}
-	})
-}
-
-type readerFunc func([]byte) (int, error)
-
-func (f readerFunc) Read(b []byte) (int, error) { return f(b) }
-
 // watched is a client that looks, at everything it sends or takes, whether the twin is locked.
 type watched struct {
 	*httptest.ResponseRecorder
@@ -366,36 +283,62 @@ func TestNoClientIOUnderTheLock(t *testing.T) {
 	}
 }
 
-// A large response is held compressed, whether or not its client takes it so, and arrives as it was.
-func TestALargeResponseIsHeldCompressed(t *testing.T) {
-	big := bytes.Repeat([]byte(`{"ref":"r001/tray-01:eth0","kind":"osfp","network":"backend"},`), 300_000) // 18 MB
-	for _, parts := range []int{1, 7} {
-		rec := httptest.NewRecorder()
-		h := &held{ResponseWriter: rec}
-		for i := range parts {
-			if n, err := h.Write(big[len(big)*i/parts : len(big)*(i+1)/parts]); err != nil || n == 0 {
+// Large responses are held as they are while they are few, and compressed once they come to more
+// than maxPlain; either way each arrives as it was, and what it took is given back.
+func TestLargeResponsesHeldAreBounded(t *testing.T) {
+	big := bytes.Repeat([]byte(`{"ref":"r001/tray-01:eth0","kind":"osfp","network":"backend"},`), 700_000) // 43 MB
+	var plain atomic.Int64
+	var hs []*held
+	kept, compressed := 0, 0
+	for i := range 12 {
+		h := &held{ResponseWriter: httptest.NewRecorder(), plain: &plain}
+		parts := 1 + i%3
+		for p := range parts {
+			part := big[len(big)*p/parts : len(big)*(p+1)/parts]
+			if n, err := h.Write(part); err != nil || n != len(part) {
 				t.Fatal(n, err)
 			}
 		}
-		if h.body.Cap() > maxPlain {
-			t.Errorf("%d bytes kept for a response of %d", h.body.Cap(), len(big))
+		if h.gz != nil {
+			compressed++
 		}
-		h.send()
-		if rec.Code != 200 || rec.Header().Get("Content-Encoding") != "" || !bytes.Equal(rec.Body.Bytes(), big) {
-			t.Errorf("in %d parts: %d, %d bytes arrived of %d", parts, rec.Code, rec.Body.Len(), len(big))
+		if plain.Load() > maxPlain {
+			t.Fatalf("%d bytes held uncompressed", plain.Load())
 		}
+		kept += h.body.Len()
+		hs = append(hs, h)
 	}
-	// one compressed for its client already is not compressed again
+	if hs[0].gz != nil || compressed < 9 {
+		t.Errorf("%d of 12 compressed, the first: %v", compressed, hs[0].gz != nil)
+	}
+	if kept > maxPlain+12*len(big)/50 {
+		t.Errorf("%d bytes kept for %d", kept, 12*len(big))
+	}
+	// a small response, and one compressed for its client already, are held as they are even now
 	rec := httptest.NewRecorder()
 	rec.Header().Set("Content-Encoding", "gzip")
-	h := &held{ResponseWriter: rec}
-	var z bytes.Buffer
-	zw, _ := gzip.NewWriterLevel(&z, gzip.NoCompression)
-	_, _ = zw.Write(big)
-	_ = zw.Close()
-	_, _ = h.Write(z.Bytes())
-	h.send()
-	if !bytes.Equal(rec.Body.Bytes(), z.Bytes()) {
-		t.Error("a compressed response was changed")
+	for i, h := range []*held{{ResponseWriter: httptest.NewRecorder(), plain: &plain}, {ResponseWriter: rec, plain: &plain}} {
+		plain.Add(maxPlain)
+		b := big[:largePlain>>(1-i)+i]
+		_, _ = h.Write(b)
+		if h.gz != nil || h.count != 0 {
+			t.Error("compressed, or counted, needlessly")
+		}
+		h.send()
+		if !bytes.Equal(h.ResponseWriter.(*httptest.ResponseRecorder).Body.Bytes(), b) {
+			t.Error("changed")
+		}
+		plain.Add(-maxPlain)
+	}
+	for i, h := range hs {
+		h.send()
+		h.release()
+		rec := h.ResponseWriter.(*httptest.ResponseRecorder)
+		if rec.Code != 200 || rec.Header().Get("Content-Encoding") != "" || !bytes.Equal(rec.Body.Bytes(), big) {
+			t.Errorf("%d: %d, %d bytes arrived of %d", i, rec.Code, rec.Body.Len(), len(big))
+		}
+	}
+	if plain.Load() != 0 {
+		t.Errorf("%d bytes still counted", plain.Load())
 	}
 }

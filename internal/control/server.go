@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/BudEcosystem/dc-twin/internal/adapter"
@@ -51,10 +52,10 @@ type Server struct {
 	Down chan struct{}
 	// Restart, when set, lets POST /v1/estate/apply bring the estate down and up again on a
 	// changed file. T is swapped under mu; requests hold mu for reading, but never while their
-	// client sends or takes anything (slowclient.go).
+	// client sends or takes anything (held.go).
 	Restart Restarter
 	mu      sync.RWMutex
-	stall   time.Duration // how long a client may stall
+	plain   atomic.Int64 // bytes of large responses held uncompressed
 
 	crit       criticState
 	genMu      sync.Mutex
@@ -113,7 +114,7 @@ func ServeWith(t *twin.Twin, addr string, static http.Handler, o ServeOptions) (
 		at = net.JoinHostPort("127.0.0.1", port)
 	}
 	s := &Server{T: t, Static: static, Info: Info{Addr: at, Token: token, Estate: t.Estate.Metadata.Name,
-		StateDir: t.Runtime.StateDir, PID: os.Getpid(), Gateway: t.Net.Gateway}, Down: make(chan struct{}), gen: make(chan struct{}), stall: stallTime}
+		StateDir: t.Runtime.StateDir, PID: os.Getpid(), Gateway: t.Net.Gateway}, Down: make(chan struct{}), gen: make(chan struct{})}
 	b, _ := json.MarshalIndent(s.Info, "", "  ")
 	if err := os.WriteFile(filepath.Join(t.Runtime.StateDir, "control.json"), b, 0o600); err != nil {
 		return nil, err
@@ -133,18 +134,12 @@ func (s *Server) Close() {
 // once serve has returned, and so with no lock held; the event stream and the files are written as
 // they come, under none.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	c := newClient(w, s.stall)
-	if r.ContentLength != 0 {
-		// for a body refused unread: net/http reads on before it sends the refusal, so half the
-		// time, which leaves the refusal some of its own. A body that is read has it all, each time
-		_ = c.ctl.SetReadDeadline(time.Now().Add(s.stall / 2))
-		r.Body = slowBody{r.Body, c}
-	}
 	if !strings.HasPrefix(r.URL.Path, "/v1/") || r.URL.Path == "/v1/events/stream" && r.Method == http.MethodGet {
-		s.serve(c, r)
+		s.serve(w, r)
 		return
 	}
-	h := &held{ResponseWriter: c}
+	h := &held{ResponseWriter: w, plain: &s.plain}
+	defer h.release()
 	s.serve(h, r)
 	h.send()
 }
@@ -179,11 +174,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	// may have begun to while the body came
 	var body map[string]any
 	if r.Method == http.MethodPost || r.Method == http.MethodPut {
-		data, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
-		if err != nil {
-			jsonErr(w, http.StatusBadRequest, "the request's body did not arrive whole: "+err.Error())
-			return
-		}
+		data, _ := io.ReadAll(io.LimitReader(r.Body, 16<<20))
 		if strings.Contains(r.Header.Get("Content-Type"), "yaml") {
 			body = map[string]any{"_raw": string(data)}
 		} else {
