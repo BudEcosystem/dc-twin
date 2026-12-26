@@ -303,11 +303,7 @@ func (a *Adapter) Stop() error {
 	if a.subID != 0 {
 		a.eng.Unsubscribe(a.subID)
 	}
-	for _, s := range a.servers {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = s.Shutdown(ctx)
-		cancel()
-	}
+	adapter.StopServers(a.servers, adapter.StopGrace)
 	return nil
 }
 

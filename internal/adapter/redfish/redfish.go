@@ -35,6 +35,7 @@ type Adapter struct {
 	id           *identity.Deriver
 	bmcs         map[string]*bmc
 	servers      []*http.Server
+	stopping     context.Context // ends when the twin goes down; event streams end with it
 	authOptional bool
 	captureDPUs  bool
 	// captureDrives serves captured trees' drives as captured (spec.adapters.redfish.drives: capture)
@@ -107,7 +108,7 @@ func Hostname(d *model.Device) string {
 }
 
 func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
-	a.rt, a.eng = rt, rt.Engine
+	a.rt, a.eng, a.stopping = rt, rt.Engine, ctx
 	a.id = identity.New(rt.Engine.M.Seed)
 	a.authOptional = rt.Engine.M.Estate.Spec.Adapters.Redfish.Auth == "optional"
 	a.captureDPUs = rt.Engine.M.Estate.Spec.Adapters.Redfish.DPUs == "capture"
@@ -348,11 +349,7 @@ func (a *Adapter) Stop() error {
 	if a.subID != 0 {
 		a.eng.Unsubscribe(a.subID)
 	}
-	for _, s := range a.servers {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = s.Shutdown(ctx)
-		cancel()
-	}
+	adapter.StopServers(a.servers, adapter.StopGrace)
 	return nil
 }
 
@@ -478,6 +475,8 @@ func (b *bmc) serveSSE(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-b.a.stopping.Done():
 			return
 		case <-ping.C:
 			fmt.Fprint(w, ": keep-alive\n\n")
