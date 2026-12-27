@@ -34,6 +34,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -43,7 +44,9 @@ const IsNot = "Loopback substrate: each endpoint is its own TCP/UDP port on this
 type Net struct {
 	mu        sync.Mutex
 	BindIP    string
-	next      int
+	base      int                          // the first port to allocate, and next the one to try next
+	next      int                          // to 65535
+	lastBind  error                        // why the last port passed over could not be bound
 	Endpoints map[string]map[string]string // device path -> kind -> host:port
 	routes    map[string]string            // site host[:port] -> local host:port
 	services  []Service                    // the stack's site services (siteServices)
@@ -64,7 +67,7 @@ func New(stateDir string, basePort int) (*Net, error) {
 	if basePort == 0 {
 		basePort = 24000
 	}
-	n := &Net{BindIP: "127.0.0.1", next: basePort, Endpoints: map[string]map[string]string{}, routes: map[string]string{}, stateDir: stateDir}
+	n := &Net{BindIP: "127.0.0.1", base: basePort, next: basePort, Endpoints: map[string]map[string]string{}, routes: map[string]string{}, stateDir: stateDir}
 	if err := n.loadOrCreateCA(); err != nil {
 		return nil, err
 	}
@@ -300,37 +303,60 @@ func (n *Net) SubstrateIsNot() []string {
 func (n *Net) listenLoopback(device, kind string) (net.Listener, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	for tries := 0; tries < 2000; tries++ {
-		addr := fmt.Sprintf("%s:%d", n.BindIP, n.next)
-		n.next++
-		l, err := net.Listen("tcp", addr)
-		if err != nil {
-			continue
-		}
-		n.record(device, kind, addr)
-		n.listeners = append(n.listeners, l)
-		return l, nil
+	var l net.Listener
+	addr, err := n.bindNext(func(addr string) (err error) {
+		l, err = net.Listen("tcp", addr)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%s %s: %w", device, kind, err)
 	}
-	return nil, fmt.Errorf("no free port for %s %s", device, kind)
+	n.record(device, kind, addr)
+	n.listeners = append(n.listeners, l)
+	return l, nil
 }
 
 // ListenUDP opens the next free UDP port for a device endpoint.
 func (n *Net) ListenUDP(device, kind string) (*net.UDPConn, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	for tries := 0; tries < 2000; tries++ {
-		addr := fmt.Sprintf("%s:%d", n.BindIP, n.next)
-		n.next++
-		ua, _ := net.ResolveUDPAddr("udp", addr)
-		c, err := net.ListenUDP("udp", ua)
+	var c *net.UDPConn
+	addr, err := n.bindNext(func(addr string) error {
+		ua, err := net.ResolveUDPAddr("udp", addr)
 		if err != nil {
-			continue
+			return err
 		}
-		n.record(device, kind, addr)
-		n.listeners = append(n.listeners, c)
-		return c, nil
+		c, err = net.ListenUDP("udp", ua)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%s %s: %w", device, kind, err)
 	}
-	return nil, fmt.Errorf("no free UDP port for %s %s", device, kind)
+	n.record(device, kind, addr)
+	n.listeners = append(n.listeners, c)
+	return c, nil
+}
+
+// bindNext binds the next free port and returns its address. It passes over ports that are taken
+// (another twin on this host may hold thousands in a row) or not this user's to bind, each once in
+// the twin's life; any other failure would be the same on every port. The caller holds n.mu.
+func (n *Net) bindNext(bind func(addr string) error) (string, error) {
+	for ; n.next <= 65535; n.next++ {
+		addr := fmt.Sprintf("%s:%d", n.BindIP, n.next)
+		err := bind(addr)
+		switch {
+		case err == nil:
+			n.next++
+			return addr, nil
+		case !errors.Is(err, syscall.EADDRINUSE) && !errors.Is(err, syscall.EACCES):
+			return "", err
+		}
+		n.lastBind = err
+	}
+	if n.lastBind == nil {
+		return "", fmt.Errorf("no free port left from %d to 65535 (spec.adapters.network.basePort)", n.base)
+	}
+	return "", fmt.Errorf("no free port left from %d to 65535 (spec.adapters.network.basePort): %w", n.base, n.lastBind)
 }
 
 // ListenUDPL2 is a device endpoint's UDP port on its own address: on the TAP substrate, a kind

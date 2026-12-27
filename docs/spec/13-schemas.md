@@ -261,7 +261,7 @@ Schema files are generated.
 |---|---|---|
 | `spec.timeScale` | O, D 1 | Multiplies every behaviour duration (D36); printed in the fidelity report |
 | `spec.adapters.redfish.auth` | O | `required` (D) or `optional` (oracle mode, D37) |
-| `spec.adapters.network.basePort` | O, D 24000 | First loopback port endpoints are allocated from (D34) |
+| `spec.adapters.network.basePort` | O, D 24000 | First loopback port endpoints are allocated from, passing over the ports already taken, up to 65535 (D34) |
 | `spec.adapters.redfish.dpus` | O, D `model` | `capture` keeps every DPU resource a captured tree holds, whatever the model's host has: oracle mode for a suite that counts the captured machine's devices (D37); printed in the fidelity report |
 | `spec.adapters.network.substrate` | O | `loopback` (D; D34) or `tap` (Linux, root; D20, D45): every BMC's management port its own TAP with the model's MAC, bridged per segment or wired into its real NOS; required by a fabric whose `nos` is not `none` |
 | `spec.adapters.network.nos.{runtime, image, underlay, memory}` | O | Where real NOS instances run (`docker`, D: the Engine's unix socket); an image replacing the registry's switch image for every switch (a NOS's relay container, SONiC's `dhcp_relay`, keeps the registry's); the IPv4 prefix fabric links' /31s are numbered from (D `10.255.0.0/16`); every NOS container's memory limit, with no swap beyond it (`512m`; D none) (D44) |
