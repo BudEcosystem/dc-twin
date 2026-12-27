@@ -372,7 +372,7 @@ func (e *Engine) commit(ev schema.Event) uint64 {
 		e.incidents = append(e.incidents, ev)
 	}
 	e.subMu.Lock()
-	e.subs.send(ev)
+	e.subs.send(&e.events[len(e.events)-1])
 	e.subMu.Unlock()
 	return ev.Seq
 }

@@ -261,7 +261,7 @@ func TestSubscribersOfEverythingGetEverything(t *testing.T) {
 func TestTheCheckSeesAMissedSubscriber(t *testing.T) {
 	s := newSubscribers()
 	s.add("a/b", 1, make(chan schema.Event, 1))
-	at, other := schema.Event{Path: "a/b:c"}, schema.Event{Path: "a/bc"}
+	at, other := &schema.Event{Path: "a/b:c"}, &schema.Event{Path: "a/bc"}
 	if w := s.check(at) + s.check(other); w != "" {
 		t.Fatalf("nothing is wrong yet, and it says %s", w)
 	}

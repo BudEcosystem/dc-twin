@@ -54,8 +54,16 @@ func (s *subscribers) remove(id int) {
 	}
 }
 
+// way is the paths whose subscribers get an event at a path.
+func (s *subscribers) way(path string) iter.Seq[string] {
+	if len(s.under) == 1 && s.under[""] != nil {
+		return upward("") // nobody asked for less than everything: nothing to look up on the way
+	}
+	return upward(path)
+}
+
 // send hands an event to the subscribers of its path and of each path that is under.
-func (s *subscribers) send(ev schema.Event) {
+func (s *subscribers) send(ev *schema.Event) {
 	if s.paths != nil {
 		if wrong := s.check(ev); wrong != "" {
 			// a panic here could be recovered (a server's handler does) and leave the lock held
@@ -63,10 +71,10 @@ func (s *subscribers) send(ev schema.Event) {
 			select {}
 		}
 	}
-	for path := range upward(ev.Path) {
+	for path := range s.way(ev.Path) {
 		for id, ch := range s.under[path] {
 			select {
-			case ch <- ev:
+			case ch <- *ev:
 			default:
 				// a subscriber that cannot keep up is dropped rather than slowing the engine
 				s.drop(path, id)
@@ -79,9 +87,9 @@ func (s *subscribers) send(ev schema.Event) {
 // for itself before there were paths to look up, and says what is wrong if send would hand the
 // event to others, or to one twice; send then stops the test. So every test that commits an event
 // also looks for a subscriber that is missed.
-func (s *subscribers) check(ev schema.Event) string {
+func (s *subscribers) check(ev *schema.Event) string {
 	var found, want []int
-	for path := range upward(ev.Path) {
+	for path := range s.way(ev.Path) {
 		for id := range s.under[path] {
 			found = append(found, id)
 		}
