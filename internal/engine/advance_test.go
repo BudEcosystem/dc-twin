@@ -152,6 +152,7 @@ func TestTheWallClockEqualsDerivingAtEveryTick(t *testing.T) {
 		t.Run(strings.TrimSuffix(filepath.Base(estate), ".yaml"), func(t *testing.T) {
 			t.Parallel()
 			l, marked, full := newAdvanceLockstep(t, estate, 0.02)
+			l.marked.recheck = false // the other engine is the check
 			l.advanceMarked = (&wallClock{step: (*Engine).clockStep}).run
 			l.advanceFull = (&wallClock{step: deriveEveryTick}).run
 			rng := rand.New(rand.NewSource(1))
@@ -181,6 +182,7 @@ func TestTheWallClockEqualsDerivingAtEveryTick(t *testing.T) {
 // takes the lock for writing derives at the next tick. Before, each of an hour's 7,200 ticks did.
 func TestAQuietWallClockDerivesNothing(t *testing.T) {
 	e := mixedHall(t)
+	e.recheck = false
 	derived := 0
 	e.rolling = func() { derived++ }
 	clock := &wallClock{step: (*Engine).clockStep}
@@ -202,6 +204,34 @@ func TestAQuietWallClockDerivesNothing(t *testing.T) {
 	if _ = clock.run(e, 500*time.Millisecond); derived != 2 {
 		t.Errorf("the first tick after a write rolled up %d times, want a derive's 2", derived)
 	}
+}
+
+// In a test, a write the lock was not taken for stops at the first tick that would have missed it,
+// here through a pointer to a plain field.
+func TestASkippedTickIsRechecked(t *testing.T) {
+	e := mixedHall(t)
+	clock := &wallClock{step: (*Engine).clockStep}
+	for range 60 {
+		if _ = clock.run(e, time.Minute); e.quiet {
+			break
+		}
+	}
+	if !e.quiet {
+		t.Fatal("the hall has not settled in an hour")
+	}
+	for _, d := range e.M.Devices {
+		if d.IsHost() && d.State.Power == model.On {
+			load := &d.State.Utilisation
+			*load = 0.9 - *load/2
+			break
+		}
+	}
+	defer func() {
+		if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "sensor targets") {
+			t.Errorf("the tick after an unmarked change of a host's load: %v", r)
+		}
+	}()
+	_ = clock.run(e, time.Second)
 }
 
 // Advance commits exactly what ticking at every step commits, and leaves the same state, on every

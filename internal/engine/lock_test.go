@@ -69,7 +69,7 @@ func TestQuietHoldsWriteNoState(t *testing.T) {
 		}
 	}
 	want := map[string]string{
-		"clockStep":  "chaos derive mu now pendingHooks quiet runDue seq settled",
+		"clockStep":  "chaos derive mu now pendingHooks quiet recheck recheckTick runDue seq settled",
 		"LogRead":    "logRequest mu",
 		"logRequest": "commit",
 		// the log and its window, which derive does not read
@@ -92,6 +92,8 @@ type checked struct {
 	path  string // in the module
 	files []*ast.File
 	info  *types.Info
+	// alias is the variables that share memory with the state: a map, a slice or a pointer taken from it
+	alias map[types.Object]bool
 }
 
 const module = "github.com/BudEcosystem/dc-twin/"
@@ -129,7 +131,8 @@ func checkRepository(t *testing.T) (*gotoken.FileSet, []checked) {
 	var pkgs []checked
 	for _, p := range ours {
 		c := checked{path: strings.TrimPrefix(p.ImportPath, module), info: &types.Info{Types: map[ast.Expr]types.TypeAndValue{},
-			Selections: map[*ast.SelectorExpr]*types.Selection{}, Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}}}
+			Selections: map[*ast.SelectorExpr]*types.Selection{}, Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}},
+			alias: map[types.Object]bool{}}
 		for _, name := range append(p.GoFiles, p.CgoFiles...) {
 			f, err := parser.ParseFile(fset, filepath.Join(p.Dir, name), nil, 0)
 			if err != nil {
@@ -191,43 +194,154 @@ func (c checked) writes(n ast.Node, which ...string) (written []ast.Expr) {
 		}
 	}
 	return slices.DeleteFunc(written, func(x ast.Expr) bool {
-		field, through := false, false
-		for x != nil {
-			switch y := x.(type) {
-			case *ast.ParenExpr:
-				x = y.X
-			case *ast.StarExpr:
-				through, field = true, field || of(c.info.Types[y.X].Type, which...)
-				x = y.X
-			case *ast.IndexExpr:
-				if _, array := c.info.Types[y.X].Type.Underlying().(*types.Array); !array {
-					through = true
-				}
-				x = y.X
-			case *ast.SliceExpr:
-				through, x = true, y.X
-			case *ast.SelectorExpr:
-				if c.info.Selections[y] == nil {
-					return true // another package's variable
-				}
-				on := c.info.Types[y.X].Type
-				field = field || of(on, which...)
-				if _, ptr := on.Underlying().(*types.Pointer); ptr {
-					through = true
-				}
-				x = y.X
-			default:
-				return !field || !through
+		state, through := c.reaches(x, which...)
+		return !state || !through
+	})
+}
+
+// reaches reports whether x is in the state (reached through a field of one of the types, or through
+// a variable that shares memory with one), and whether through a pointer, a map or a slice.
+func (c checked) reaches(x ast.Expr, which ...string) (state, through bool) {
+	for {
+		switch y := x.(type) {
+		case *ast.ParenExpr:
+			x = y.X
+		case *ast.StarExpr:
+			through, state = true, state || of(c.info.Types[y.X].Type, which...)
+			x = y.X
+		case *ast.IndexExpr:
+			if _, array := c.info.Types[y.X].Type.Underlying().(*types.Array); !array {
+				through = true
+			}
+			x = y.X
+		case *ast.SliceExpr:
+			through, x = true, y.X
+		case *ast.TypeAssertExpr:
+			x = y.X
+		case *ast.UnaryExpr:
+			if y.Op != gotoken.AND {
+				return false, false
+			}
+			x = y.X
+		case *ast.SelectorExpr:
+			if c.info.Selections[y] == nil {
+				return false, false // another package's variable
+			}
+			on := c.info.Types[y.X].Type
+			state = state || of(on, which...)
+			if _, ptr := on.Underlying().(*types.Pointer); ptr {
+				through = true
+			}
+			x = y.X
+		case *ast.Ident:
+			return state || c.alias[c.info.ObjectOf(y)], through
+		default:
+			return state, through
+		}
+	}
+}
+
+// shares reports whether a value of the type may share memory with what it was copied from.
+func shares(t types.Type) bool {
+	switch t.Underlying().(type) {
+	case *types.Pointer, *types.Map, *types.Slice, *types.Interface:
+		return true
+	}
+	return false
+}
+
+// handed is the parts of the state n gives away by reference, to be written where it cannot be seen
+// here: as an argument, a result, or into a field, a literal or a channel. A pointer to one of the
+// types themselves is not one of them, as its type says what is written through it.
+func (c checked) handed(n ast.Node, which ...string) (parts []ast.Expr) {
+	switch n := n.(type) {
+	case *ast.CallExpr:
+		if fn, ok := n.Fun.(*ast.Ident); ok && c.info.Types[fn].IsBuiltin() && fn.Name != "append" {
+			return nil
+		}
+		parts = slices.Clone(n.Args)
+		if n.Ellipsis.IsValid() && types.ExprString(n.Fun) == "append" {
+			parts = parts[:1] // the elements are copied, but what is appended to may be written
+		}
+	case *ast.ReturnStmt:
+		parts = slices.Clone(n.Results)
+	case *ast.SendStmt:
+		parts = []ast.Expr{n.Value}
+	case *ast.CompositeLit:
+		for _, x := range n.Elts {
+			if kv, ok := x.(*ast.KeyValueExpr); ok {
+				x = kv.Value
+			}
+			parts = append(parts, x)
+		}
+	case *ast.AssignStmt:
+		for i := range min(len(n.Lhs), len(n.Rhs)) {
+			if _, name := n.Lhs[i].(*ast.Ident); !name {
+				parts = append(parts, n.Rhs[i])
 			}
 		}
-		return true
+	}
+	return slices.DeleteFunc(parts, func(x ast.Expr) bool {
+		t := c.info.Types[x].Type
+		state, _ := c.reaches(x, which...)
+		return !state || t == nil || !shares(t) || of(t, which...)
 	})
+}
+
+// findAliases fills alias: what the package's functions name of the state, by its address or as a
+// map or a slice, also through another such name.
+func (c checked) findAliases(which ...string) {
+	name := func(to, from ast.Expr) {
+		id, ok := to.(*ast.Ident)
+		if !ok || c.info.ObjectOf(id) == nil {
+			return
+		}
+		t := c.info.Types[from].Type
+		if pair, ok := t.(*types.Tuple); ok && pair.Len() > 0 {
+			t = pair.At(0).Type() // v, ok := m[k]
+		}
+		if u, ok := from.(*ast.UnaryExpr); !ok || u.Op != gotoken.AND {
+			if t == nil || !shares(t) {
+				return
+			}
+		}
+		if state, _ := c.reaches(from, which...); state && shares(c.info.ObjectOf(id).Type()) {
+			c.alias[c.info.ObjectOf(id)] = true
+		}
+	}
+	for known := -1; known < len(c.alias); {
+		known = len(c.alias)
+		for _, f := range c.files {
+			ast.Inspect(f, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.AssignStmt:
+					for i := range n.Lhs {
+						if len(n.Lhs) == len(n.Rhs) {
+							name(n.Lhs[i], n.Rhs[i])
+						} else if i == 0 { // v, ok := m[k]
+							name(n.Lhs[0], n.Rhs[0])
+						}
+					}
+				case *ast.ValueSpec:
+					for i := range n.Values {
+						name(n.Names[i], n.Values[i])
+					}
+				case *ast.RangeStmt:
+					if n.Value != nil {
+						name(n.Value, n.X)
+					}
+				}
+				return true
+			})
+		}
+	}
 }
 
 // Outside the engine the model is written only in the function a Seed runs, under the lock for
 // writing: a write in a Read, or under no lock, would be a change no tick knows of. The types say
-// what is the model's, so a new field or a new adapter is looked at too. The compiler builds the
-// model before there is an engine.
+// what is the model's, so a new field or a new adapter is looked at too, and a write through a name a function
+// gave to a part of it. Where a function hands such a part on, it is on a list of those that only
+// read it. The compiler builds the model before there is an engine.
 func TestOnlyASeedWritesTheModel(t *testing.T) {
 	fset, pkgs := checkRepository(t)
 	onEngine := func(c checked, n ast.Node, method string) bool {
@@ -238,11 +352,21 @@ func TestOnlyASeedWritesTheModel(t *testing.T) {
 		fn, ok := call.Fun.(*ast.SelectorExpr)
 		return ok && fn.Sel.Name == method && of(c.info.Types[fn.X].Type, "internal/engine.Engine")
 	}
-	seeds, readers := 0, 0
+	// what is given a map, a slice or a pointer of the model, and was read to write none of them
+	readOnly := []string{
+		"internal/adapter/bluefield armPlan", "internal/adapter/bluefield num", "internal/adapter/ipmi fruImage",
+		"internal/adapter/ipmi sensorsFor", "internal/adapter/nicoagent impersonators", "internal/adapter/nmxc newShape",
+		"internal/adapter/redfish b.bootOrder", "internal/adapter/redfish copyMap", "internal/adapter/redfish modelStorages",
+		"internal/adapter/snmp containsDevice", "internal/adapter/vm num", "internal/control layoutOf", "internal/control num",
+	}
+	given := map[string]bool{}
+	seeds, readers, aliases := 0, 0, 0
 	for _, c := range pkgs {
 		if slices.Contains([]string{"internal/engine", "internal/model", "internal/compile"}, c.path) {
 			continue
 		}
+		c.findAliases("internal/model")
+		aliases += len(c.alias)
 		for _, f := range c.files {
 			var in []ast.Node // the nodes around n, and n
 			ast.Inspect(f, func(n ast.Node) bool {
@@ -253,6 +377,21 @@ func TestOnlyASeedWritesTheModel(t *testing.T) {
 				in = append(in, n)
 				if onEngine(c, n, "Read") {
 					readers++
+				}
+				for _, x := range c.handed(n, "internal/model") {
+					to := ""
+					if call, ok := n.(*ast.CallExpr); ok {
+						to = types.ExprString(call.Fun)
+					} else if fd, ok := in[1].(*ast.FuncDecl); ok {
+						to = fd.Name.Name
+					}
+					if slices.ContainsFunc(in, func(around ast.Node) bool { return onEngine(c, around, "Seed") }) {
+						continue
+					}
+					if to = c.path + " " + to; !slices.Contains(readOnly, to) {
+						t.Errorf("%s: hands a part of the model (%s) to %q: if that never writes it, list it here", fset.Position(x.Pos()), types.ExprString(x), to)
+					}
+					given[to] = true
 				}
 				for _, x := range c.writes(n, "internal/model") {
 					if slices.ContainsFunc(in, func(around ast.Node) bool { return onEngine(c, around, "Seed") }) {
@@ -268,7 +407,12 @@ func TestOnlyASeedWritesTheModel(t *testing.T) {
 	if seeds == 0 || readers == 0 {
 		t.Errorf("%d writes in a Seed and %d Reads found: this test no longer looks for the right thing", seeds, readers)
 	}
-	t.Logf("%d packages, %d Reads; %d writes, all in a Seed", len(pkgs), readers, seeds)
+	for _, to := range readOnly {
+		if !given[to] {
+			t.Errorf("%q is given no part of the model any more: take it off the list", to)
+		}
+	}
+	t.Logf("%d packages, %d Reads, %d names for a part of the model; %d writes, all in a Seed", len(pkgs), readers, aliases, seeds)
 
 	// In the engine, what holds the lock for reading writes no state, nor does anything it calls: only
 	// the log and its subscribers, for an event committed after the lock is released.

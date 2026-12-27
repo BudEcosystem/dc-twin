@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/BudEcosystem/dc-twin/internal/model"
@@ -24,6 +25,7 @@ import (
 type Engine struct {
 	mu        stateLock
 	quiet     bool // the last tick's derivation changed nothing, and time alone changes nothing (clockStep)
+	recheck   bool // in tests: what a tick skips is derived all the same, and must change nothing (recheckTick)
 	M         *model.Model
 	Reg       *pack.Registry
 	virtual   bool
@@ -98,7 +100,7 @@ func New(m *model.Model, reg *pack.Registry, logPath string) (*Engine, error) {
 		health: map[string]string{}, sensorSt: map[string]string{}, anchors: map[string]anchor{},
 		domains: map[string]string{}, flowLost: map[string]time.Time{}, rng: rand.New(rand.NewSource(m.Seed)),
 		stop: make(chan struct{}), transition: map[string]uint64{}, fwTasks: map[string][]fwTask{},
-		storageDown: map[string]*storageNodeDown{}, stale: newStale(m)}
+		storageDown: map[string]*storageNodeDown{}, stale: newStale(m), recheck: testing.Testing()}
 	if e.scale <= 0 {
 		e.scale = 1
 	}
@@ -177,6 +179,8 @@ func (e *Engine) clockStep(now time.Time, tick time.Duration) (hooks []func()) {
 			seq := e.seq
 			e.derive()
 			e.quiet, e.mu.written = e.seq == seq && e.settled(), false
+		} else if e.recheck {
+			e.recheckTick()
 		}
 		if e.chaos(tick) {
 			e.mu.written = true
