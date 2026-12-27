@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -143,7 +144,7 @@ func leaves(v any, prop string, f func(prop, s string)) {
 		f(prop, x)
 	case []any:
 		for i, e := range x {
-			leaves(e, fmt.Sprintf("%s[%d]", prop, i), f)
+			leaves(e, prop+"["+strconv.Itoa(i)+"]", f)
 		}
 	case map[string]any:
 		for k, e := range x {
@@ -158,13 +159,13 @@ func leaves(v any, prop string, f func(prop, s string)) {
 
 var (
 	// a property that by its name holds an identity
-	identityName = regexp.MustCompile(`(?i)(serial(number|no|numbers)?|uuid|guid|macaddress(es)?[0-9]?|macaddr|(router|base)mac[0-9]?|wwn|wwpn|wwnn|nqn|iqn|eui|duid|durablename|servicetag|assettag|(^|[/.])(nodeid|systemid|uniqueid)|identifier|engineid|initiatorname|chassisid|portid|hostname|fqdn|racname|commonname(_cn)?|identificationnumber|serviceidentification|switchconnection(id)?|sku|thumbprint|fingerprint)(\[\d+\])*$`)
+	identityName = regexp.MustCompile(`(?i)(serial(number|no|numbers)?|uuid|guid|macaddress(es)?[0-9]?|macaddr|(router|base)mac[0-9]?|wwn|wwpn|wwnn|nqn|iqn|eui|duid|durablename|servicetag|assettag|(^|\.)(nodeid|systemid|uniqueid)|identifier|engineid|initiatorname|chassisid|portid|hostname|fqdn|racname|commonname(_cn)?|identificationnumber|serviceidentification|switchconnection(id)?|sku|thumbprint|fingerprint)$`)
 	// and a value that is one wherever it is
 	anIdentity = regexp.MustCompile(`(?i)(^|[^0-9a-f:-])([0-9a-f]{2}[:-]){5,15}[0-9a-f]{2}($|[^0-9a-f:-])|[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}|MAC[(:][0-9a-f]{12}`)
 )
 
 func identityLike(prop, v string) bool {
-	return !isLink(prop, v) && (named(prop) || anIdentity.MatchString(v))
+	return !isLink(prop, v) && (named(prop) || strings.ContainsAny(v, ":-(") && anIdentity.MatchString(v))
 }
 
 func isLink(prop, v string) bool {
@@ -174,10 +175,12 @@ func isLink(prop, v string) bool {
 var namedProps = map[string]bool{} // identityName's answers
 
 func named(prop string) bool {
-	is, ok := namedProps[prop]
+	last := prop[strings.LastIndexByte(prop, '/')+1:] // identityName looks at no more
+	last, _, _ = strings.Cut(last, "[")
+	is, ok := namedProps[last]
 	if !ok {
-		is = identityName.MatchString(prop)
-		namedProps[prop] = is
+		is = identityName.MatchString(last)
+		namedProps[last] = is
 	}
 	return is
 }
@@ -291,6 +294,9 @@ func TestNoTwoDevicesShareAnIdentity(t *testing.T) {
 					}
 					if first[v] && identityLike(prop, v) && !allowed(path, prop, v) {
 						shared[v] = path + "#" + prop
+						return
+					}
+					if digits(v) < 2 { // as no word of captured
 						return
 					}
 					for _, w := range words(v) {
