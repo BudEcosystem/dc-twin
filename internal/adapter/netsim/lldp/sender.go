@@ -11,8 +11,13 @@ import (
 // Info names its own; and, on Stop, a shutdown frame with a TTL of 0. It sends nothing while info
 // says not now (the endpoint powered off or its port without carrier), so its neighbour ages it
 // out after the TTL, as it would a device that lost power.
+//
+// lldpd sends when its port comes up, too. Nothing tells the twin that a real switch brought its
+// end up (until then the port refuses the frame), so what could not be sent is tried again every
+// second.
 type Sender struct {
 	interval time.Duration
+	retry    time.Duration
 	write    func([]byte) error
 	info     func() (Info, bool)
 	// ticker makes the transmit clock (tests replace it).
@@ -27,13 +32,17 @@ type Sender struct {
 	once    sync.Once
 }
 
+// sendRetry is the wait after a frame that could not be sent: about how soon a neighbour sees an
+// endpoint whose port has come up.
+const sendRetry = time.Second
+
 // NewSender makes a sender. interval is the transmit interval, 30 s when 0; write sends one
 // Ethernet frame on the endpoint's port; info is what to send, false meaning not now.
 func NewSender(interval time.Duration, write func([]byte) error, info func() (Info, bool)) *Sender {
 	if interval <= 0 {
-		interval = DefaultInterval * time.Second
+		interval = DefaultInterval
 	}
-	return &Sender{interval: interval, write: write, info: info,
+	return &Sender{interval: interval, retry: sendRetry, write: write, info: info,
 		ticker: func(d time.Duration) (<-chan time.Time, func()) {
 			t := time.NewTicker(d)
 			return t.C, t.Stop
@@ -60,7 +69,14 @@ func (s *Sender) Run(ctx context.Context) {
 	defer close(s.stopped)
 	tick, stopTick := s.ticker(s.interval)
 	defer stopTick()
-	s.send()
+	var retry <-chan time.Time
+	send := func() {
+		retry = nil
+		if !s.send() {
+			retry = time.After(s.retry)
+		}
+	}
+	send()
 	for {
 		select {
 		case <-ctx.Done():
@@ -69,9 +85,11 @@ func (s *Sender) Run(ctx context.Context) {
 			s.shutdown()
 			return
 		case <-tick:
-			s.send()
+			send()
 		case <-s.trigger:
-			s.send()
+			send()
+		case <-retry:
+			send()
 		}
 	}
 }
@@ -102,10 +120,11 @@ func (s *Sender) Errors() int {
 	return s.errs
 }
 
-func (s *Sender) send() {
+// send reports whether a frame went out.
+func (s *Sender) send() bool {
 	in, ok := s.info()
 	if !ok {
-		return
+		return false
 	}
 	if in.TTL == 0 {
 		in.TTL = s.TTL()
@@ -115,9 +134,10 @@ func (s *Sender) send() {
 	defer s.mu.Unlock()
 	if err != nil {
 		s.errs++
-		return
+		return false
 	}
 	s.last = &in
+	return true
 }
 
 // shutdown sends the shutdown frame for what was last sent, when the endpoint can still send

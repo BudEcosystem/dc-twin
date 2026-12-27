@@ -138,17 +138,20 @@ func TestParseErrors(t *testing.T) {
 // ---------------------------------------------------------------- the sender
 
 type fakeLink struct {
-	mu     sync.Mutex
-	frames []Info
-	up     bool
-	fail   bool
-	info   Info
+	mu      sync.Mutex
+	frames  []Info
+	up      bool
+	fail    bool
+	info    Info
+	down    int // times asked while not up
+	refused int // writes failed
 }
 
 func (l *fakeLink) write(f []byte) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.fail {
+		l.refused++
 		return errors.New("no carrier")
 	}
 	p, err := Parse(f)
@@ -162,6 +165,9 @@ func (l *fakeLink) write(f []byte) error {
 func (l *fakeLink) get() (Info, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if !l.up {
+		l.down++
+	}
 	return l.info, l.up
 }
 
@@ -179,10 +185,15 @@ func (l *fakeLink) sent() []Info {
 
 func waitFor(t *testing.T, l *fakeLink, n int) {
 	t.Helper()
+	waitCount(t, "frames", n, func() int { return len(l.sent()) })
+}
+
+func waitCount(t *testing.T, what string, n int, count func() int) {
+	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
-	for len(l.sent()) < n {
+	for count() < n {
 		if time.Now().After(deadline) {
-			t.Fatalf("%d frames, want %d", len(l.sent()), n)
+			t.Fatalf("%d %s, want %d", count(), what, n)
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -192,6 +203,7 @@ func waitFor(t *testing.T, l *fakeLink, n int) {
 func TestSenderTicks(t *testing.T) {
 	l := &fakeLink{up: true, info: Info{ChassisMAC: mac, PortID: "eth0", SysName: "host1"}}
 	s := NewSender(0, l.write, l.get)
+	s.retry = time.Hour // only ticks and the trigger send here
 	ticks := make(chan time.Time)
 	var interval time.Duration
 	s.ticker = func(d time.Duration) (<-chan time.Time, func()) { interval = d; return ticks, func() {} }
@@ -204,7 +216,9 @@ func TestSenderTicks(t *testing.T) {
 	waitFor(t, l, 2)
 	l.set(func(l *fakeLink) { l.up = false }) // powered off: nothing sent
 	ticks <- time.Time{}
-	ticks <- time.Time{} // the second send returns only after the first tick was handled
+	ticks <- time.Time{}
+	// both ticks handled before the link changes: a tick is taken before its frame is sent
+	waitCount(t, "ticks while down", 2, func() int { l.mu.Lock(); defer l.mu.Unlock(); return l.down })
 	if n := len(l.sent()); n != 2 {
 		t.Errorf("sent %d while down", n)
 	}
@@ -214,6 +228,7 @@ func TestSenderTicks(t *testing.T) {
 	l.set(func(l *fakeLink) { l.fail = true })
 	ticks <- time.Time{}
 	ticks <- time.Time{}
+	waitCount(t, "refused writes", 2, func() int { l.mu.Lock(); defer l.mu.Unlock(); return l.refused })
 	if s.Errors() == 0 {
 		t.Errorf("no write error counted")
 	}
@@ -269,5 +284,60 @@ func TestSenderStopWhileDown(t *testing.T) {
 	<-s.Done()
 	if n := len(l.sent()); n != 1 {
 		t.Errorf("%d frames", n)
+	}
+}
+
+// DefaultInterval is a duration: a sender given it, as the TAP substrate's are, sends one frame and
+// then waits 30 s. (It was the bare number 30, so those senders sent every 30 ns.)
+func TestSenderDefaultInterval(t *testing.T) {
+	l := &fakeLink{up: true, info: Info{ChassisMAC: mac, PortID: "bmc"}}
+	s := NewSender(DefaultInterval, l.write, l.get)
+	go s.Run(context.Background())
+	waitFor(t, l, 1)
+	time.Sleep(50 * time.Millisecond)
+	s.Stop()
+	<-s.Done()
+	got := l.sent()
+	if len(got) != 2 { // the first and the shutdown
+		t.Fatalf("%d frames in 50 ms, want the first and the shutdown", len(got))
+	}
+	if got[0].TTL != 120 {
+		t.Errorf("TTL %d, want 120", got[0].TTL)
+	}
+}
+
+// A port that refuses the frame, or has no carrier, is tried again after a wait, not at once and
+// not only at the next interval.
+func TestSenderRetries(t *testing.T) {
+	for name, block := range map[string]func(*fakeLink, bool){
+		"refused":    func(l *fakeLink, b bool) { l.fail = b },
+		"no carrier": func(l *fakeLink, b bool) { l.up = !b },
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := &fakeLink{up: true, info: Info{ChassisMAC: mac, PortID: "bmc"}}
+			block(l, true)
+			var mu sync.Mutex
+			asked := 0
+			s := NewSender(time.Hour, l.write, func() (Info, bool) {
+				mu.Lock()
+				asked++
+				mu.Unlock()
+				return l.get()
+			})
+			s.retry = 20 * time.Millisecond
+			start := time.Now()
+			go s.Run(context.Background())
+			time.Sleep(200 * time.Millisecond)
+			mu.Lock()
+			n, most := asked, int(time.Since(start)/s.retry)+1
+			mu.Unlock()
+			if n < 2 || n > most {
+				t.Errorf("tried %d times, want 2 to %d", n, most)
+			}
+			l.set(func(l *fakeLink) { block(l, false) })
+			waitFor(t, l, 1)
+			s.Stop()
+			<-s.Done()
+		})
 	}
 }
