@@ -74,8 +74,9 @@ leak detectors tripping in the trays the rule names) and never by code in the ca
 A fault can be **injected** (`dctwin fault inject <selector> <fault>`), **scheduled** in a
 scenario, or **random**: a rate per device class, drawn from the estate's seed, set in the
 scenario's `chaos` block or through the control API. The rate is per device and hour of the
-estate's clock, and holds however far that clock moves in one step; a fault drawn for a device it
-cannot land on does not happen. A fault's effects are applied by the engine;
+estate's clock, at most 7,200 (one per device every half second), and holds however far that clock
+moves in one step; a fault drawn for a device it cannot land on does not happen. A fault's effects
+are applied by the engine;
 a fault never reaches into a protocol directly.
 
 ## Clocks

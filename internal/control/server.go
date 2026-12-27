@@ -355,8 +355,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 				faults = append(faults, fmt.Sprint(f))
 			}
 		}
-		eng.SetChaos(rate, faults)
-		writeJSON(w, map[string]any{"rate": rate})
+		writeJSON(w, map[string]any{"rate": eng.SetChaos(rate, faults)})
 	case p == "/clock/advance" && r.Method == http.MethodPost:
 		d, err := time.ParseDuration(str("duration"))
 		if err == nil {

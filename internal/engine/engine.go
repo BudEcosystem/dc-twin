@@ -569,13 +569,20 @@ func (e *Engine) settled() bool {
 	return true
 }
 
-// SetChaos sets the random fault rate per device per hour (seeded, 08).
-func (e *Engine) SetChaos(rate float64, faults []string) {
+// maxChaosRate is one fault per device in each of the wall clock's half-second ticks. A step does
+// all of its faults with the model locked, so without a limit a mistyped rate stops the twin.
+const maxChaosRate = 7200
+
+// SetChaos sets the random fault rate per device per hour (seeded, 08), at most maxChaosRate, and
+// returns it.
+func (e *Engine) SetChaos(rate float64, faults []string) float64 {
+	rate = min(rate, maxChaosRate)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.chaosRate, e.chaosFault = rate, faults
 	e.commit(schema.Event{Kind: "act", Source: schema.EventSource{Class: "user", Principal: "chaos"}, Path: e.M.Site,
 		Message: fmt.Sprintf("chaos rate %.3g per device-hour", rate), Data: map[string]any{"rate": rate, "faults": faults}})
+	return rate
 }
 
 // chaos injects the random faults of the last dt, and reports whether one was due. They arrive at
