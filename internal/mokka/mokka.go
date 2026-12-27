@@ -119,9 +119,8 @@ type Platform struct {
 // {pci} names in kernel-log lines (internal/adapter/metrics, renderDCGM).
 func BusID(index int) string { return fmt.Sprintf("0000:%02X:00.0", 0x18+index*0x10) }
 
-// HostOf reads a host's GPUs from the model. ok is false when the host has no NVIDIA GPU. Only
-// fields the compiler writes once are read (structure, identity, the firmware baselines), so it
-// needs no engine lock.
+// HostOf reads a host's GPUs from the model. ok is false when the host has no NVIDIA GPU. It
+// is called under the engine's lock once an engine runs: a firmware update changes the GPUs' version.
 func HostOf(m *model.Model, d *model.Device) (Host, bool) {
 	id := identity.New(m.Seed)
 	h := Host{Path: d.Path, Node: NodeName(d), Profile: d.ProfileName, Arch: model.HostArch(d), UUID: d.Identity.UUID}

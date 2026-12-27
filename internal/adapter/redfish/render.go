@@ -107,12 +107,28 @@ func (b *bmc) snapshot() snapshot {
 	return s
 }
 
+// copyMap copies a map of the model with every object and array in it: what a render does with it is
+// its own.
 func copyMap(m map[string]any) map[string]any {
 	out := make(map[string]any, len(m))
 	for k, v := range m {
-		out[k] = v
+		out[k] = copyValue(v)
 	}
 	return out
+}
+
+func copyValue(v any) any {
+	switch v := v.(type) {
+	case map[string]any:
+		return copyMap(v)
+	case []any:
+		out := make([]any, len(v))
+		for i := range v {
+			out[i] = copyValue(v[i])
+		}
+		return out
+	}
+	return v
 }
 
 func redfishPower(p string) string {

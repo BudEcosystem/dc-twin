@@ -799,7 +799,9 @@ func (e *Engine) MapVolume(r Request, id, hostNQN string, unmap bool) (model.Blo
 		verb = "unmapped"
 	}
 	e.objectEvent(r, s, c, "volume", v.ID, "", verb, map[string]any{"host": hostNQN, "hosts": len(v.Hosts)})
-	return *v, nil
+	out := *v
+	out.Hosts = slices.Clone(v.Hosts) // the caller reads it after the lock; the next unmapping shifts the model's in place
+	return out, nil
 }
 
 // CreateBucket makes an S3 bucket.

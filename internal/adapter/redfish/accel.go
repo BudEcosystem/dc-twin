@@ -50,7 +50,10 @@ func (b *bmc) modelGPUs() []*model.Component {
 				b.gpus = append(b.gpus, c)
 			}
 		}
-		if h, ok := mokka.HostOf(b.a.eng.M, b.dev); ok {
+		var h mokka.Host
+		var ok bool
+		b.a.eng.Read(func(m *model.Model) { h, ok = mokka.HostOf(m, b.dev) })
+		if ok {
 			b.gpuIDs = map[string]mokka.GPU{}
 			for _, g := range h.GPUs {
 				b.gpuIDs[g.Path] = g

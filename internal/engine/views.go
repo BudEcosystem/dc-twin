@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"maps"
 	"sort"
 
 	"github.com/BudEcosystem/dc-twin/internal/model"
@@ -19,7 +20,7 @@ func (e *Engine) deviceView(d *model.Device) map[string]any {
 	comps := []any{}
 	for _, c := range d.Components {
 		cv := map[string]any{"name": c.Name, "path": c.Path, "kind": c.Kind, "model": c.Model, "vendor": c.Vendor,
-			"health": e.componentHealth(c), "state": e.componentState(c), "counters": c.State.Counters}
+			"health": e.componentHealth(c), "state": e.componentState(c), "counters": maps.Clone(c.State.Counters)}
 		if di := c.Drive; di != nil {
 			s := e.driveStatus(c)
 			ctl := ""
@@ -145,7 +146,7 @@ func (e *Engine) Status() map[string]any {
 	}
 	racks := []any{}
 	for _, r := range e.M.Racks {
-		racks = append(racks, map[string]any{"name": r.Name, "path": r.Path, "format": r.FormatName, "powerW": round(e.rackPower(r)), "isolated": r.Isolated})
+		racks = append(racks, map[string]any{"name": r.Name, "path": r.Path, "format": r.FormatName, "powerW": round(e.rackPower(r)), "isolated": maps.Clone(r.Isolated)})
 	}
 	feeds := map[string]bool{}
 	for k, f := range e.M.Feeds {
@@ -245,7 +246,7 @@ func (e *Engine) Facility() map[string]any {
 			row = r.Row.Name
 		}
 		racks = append(racks, map[string]any{"name": r.Name, "path": r.Path, "row": row, "position": r.Position, "format": r.FormatName,
-			"powerW": round(e.rackPower(r)), "capacityW": capW, "feeds": feeds, "feedW": byFeed, "loop": loop, "inputs": inputs, "isolated": r.Isolated})
+			"powerW": round(e.rackPower(r)), "capacityW": capW, "feeds": feeds, "feedW": byFeed, "loop": loop, "inputs": inputs, "isolated": maps.Clone(r.Isolated)})
 	}
 	feeds := []any{}
 	for _, f := range e.M.Feeds {
