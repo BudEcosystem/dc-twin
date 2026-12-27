@@ -1,11 +1,14 @@
 package redfish_test
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -1148,3 +1151,65 @@ func TestCapturedGPUsAreNotServedTwice(t *testing.T) {
 		}
 	}
 }
+
+// TestALargeUploadIsAnsweredOnceItIsAllSent uploads a firmware image larger than what is used of a
+// body, from a client that sends all of a request before it reads the answer, as most do. A BMC that
+// answered early would close the connection on it.
+func TestALargeUploadIsAnsweredOnceItIsAllSent(t *testing.T) {
+	tw, a := up(t)
+	d := dev(tw, "site-1/hall-a/a01/compute-tray-07")
+	addr, _, _ := a.BMC(d.Path)
+	c, err := tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // test
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(time.Minute))
+	answers := bufio.NewReader(c)
+	const image = 100 << 20
+	for _, chunked := range []bool{false, true} { // both on the one connection, which stays open
+		since := tw.Engine.Seq()
+		pr, pw := io.Pipe()
+		go func() {
+			mw := multipart.NewWriter(pw)
+			_ = mw.SetBoundary("B")
+			w, _ := mw.CreateFormFile("UpdateFile", "image.fwpkg")
+			_, _ = io.CopyN(w, zeros{}, image)
+			_ = mw.Close()
+			_ = pw.Close()
+		}()
+		r, _ := http.NewRequest(http.MethodPost, "https://"+addr+"/redfish/v1/UpdateService/upload", pr)
+		r.Header.Set("Content-Type", "multipart/form-data; boundary=B")
+		r.SetBasicAuth(d.Identity.BMCUser, d.Identity.BMCPassword)
+		if !chunked {
+			var empty bytes.Buffer
+			mw := multipart.NewWriter(&empty)
+			_ = mw.SetBoundary("B")
+			_, _ = mw.CreateFormFile("UpdateFile", "image.fwpkg")
+			_ = mw.Close()
+			r.ContentLength = int64(empty.Len()) + image
+		}
+		if err := r.Write(c); err != nil {
+			t.Fatalf("chunked %v: the upload was cut off: %v", chunked, err)
+		}
+		resp, err := http.ReadResponse(answers, r)
+		if err != nil {
+			t.Fatalf("chunked %v: %v", chunked, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		if resp.StatusCode != http.StatusAccepted || resp.Close {
+			t.Fatalf("chunked %v: %s, closing the connection %v", chunked, resp.Status, resp.Close)
+		}
+		evs := tw.Engine.Events(since, func(e schema.Event) bool {
+			return e.Path == d.Path && e.Request != nil && e.Request.Canonical == "firmware.update.multipart" && e.Request.Status == http.StatusAccepted
+		})
+		if len(evs) != 1 {
+			t.Fatalf("chunked %v: %d updates logged, want 1", chunked, len(evs))
+		}
+	}
+}
+
+// zeros reads as zero bytes without end.
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error) { clear(p); return len(p), nil }

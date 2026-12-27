@@ -261,18 +261,35 @@ func (b *bmc) expandQuery(rd *renderer, doc map[string]any, q string) {
 
 // ---------------------------------------------------------------- POST
 
+// maxBody is how much of a request's body is used. The rest is read and dropped: a request answered
+// while its body is still arriving has its connection closed on it, so a client uploading a larger
+// firmware image could lose the answer.
+const maxBody = 64 << 20
+
+func isMultipart(r *http.Request) bool {
+	return strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/")
+}
+
 func readBody(r *http.Request) map[string]any {
+	if r.Body != nil && isMultipart(r) {
+		// a firmware image, of which only the length is kept: it is not held in memory
+		n, _ := io.Copy(io.Discard, io.LimitReader(r.Body, maxBody))
+		_, _ = io.Copy(io.Discard, r.Body)
+		return map[string]any{"__multipart__": int(n)}
+	}
 	body, _ := readBodyRaw(r)
 	return body
 }
 
+// readBodyRaw also returns the body's bytes, which a captured answer to a PATCH is matched against.
 func readBodyRaw(r *http.Request) (map[string]any, []byte) {
 	body := map[string]any{}
 	if r.Body == nil {
 		return body, nil
 	}
-	data, _ := io.ReadAll(io.LimitReader(r.Body, 64<<20))
-	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
+	data, _ := io.ReadAll(io.LimitReader(r.Body, maxBody))
+	_, _ = io.Copy(io.Discard, r.Body)
+	if isMultipart(r) {
 		body["__multipart__"] = len(data)
 		return body, data
 	}

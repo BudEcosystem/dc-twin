@@ -1,6 +1,7 @@
 package nvue
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -21,6 +22,11 @@ const APIPort = 8765
 
 // User is the account the twin's NVUE authenticates (Cumulus Linux's default user).
 const User = "cumulus"
+
+// bodyTime is how long a client has to send a request's body, from its headers' arrival: at the
+// largest body a change takes (1 MiB) some 18 KB/s. It bounds a client that stalls or dribbles,
+// whose request otherwise stays open for as long as its connection does.
+const bodyTime = time.Minute
 
 // Applier takes a switch to rendered files: write them, run ifreload and frr-reload.py, restart
 // the relay. It returns what they printed, and an error when one of them failed.
@@ -99,6 +105,7 @@ type Server struct {
 	started   time.Time
 	notify    func(Event)
 	onApplied func()
+	bodyTime  time.Duration
 
 	// auth checks a request's HTTP Basic credentials against the switch's accounts; nil: the
 	// single password of User (a switch the twin configures, D56)
@@ -112,7 +119,9 @@ type Server struct {
 	groupSeen map[string]groupsAt
 
 	applyMu sync.Mutex // one apply at a time, as NVUE serialises them
-	mu      sync.Mutex // the state below; never held while the switch applies
+	// mu guards the state below; it is never held while the switch applies, nor while a client
+	// sends its request's body or takes its response, so a slow client holds up only itself
+	mu      sync.Mutex
 	startup Tree
 	applied Tree
 	files   Files // the applied configuration's
@@ -125,7 +134,7 @@ type Server struct {
 
 // NewServer makes a switch's NVUE. Its applied configuration is empty until ApplyStartup.
 func NewServer(sw nos.Switch, password string, apply Applier) *Server {
-	return &Server{sw: sw, password: password, apply: apply, applied: Tree{}, revs: map[string]*revision{}, next: 1, started: time.Now(),
+	return &Server{sw: sw, password: password, apply: apply, applied: Tree{}, revs: map[string]*revision{}, next: 1, started: time.Now(), bodyTime: bodyTime,
 		pending: map[string]string{}, groupSeen: map[string]groupsAt{}}
 }
 
@@ -281,7 +290,36 @@ func (s *Server) applyRevision(ctx context.Context, r *revision) {
 // User, by HTTP Basic, with the switch's one password; on a factory switch as any of its
 // accounts, as Cumulus's NVUE authenticates through PAM; and from the switch's own `nv` by the
 // local trust path. The twin's own endpoints for `nv` are under /nvue_v1/dctwin (cliEndpoint).
+//
+// The response is sent once the handler has returned, and so with no lock held: handlers write it
+// under the state lock, and one larger than the connection's buffers waits for its client.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.ContentLength != 0 {
+		// the body's alone: net/http lifts it once the body is in, so an apply may outlast it. A
+		// writer without deadlines (a test's recorder) has no slow client either
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(s.bodyTime))
+	}
+	h := &held{ResponseWriter: w, code: http.StatusOK}
+	s.serve(h, r)
+	h.send()
+}
+
+// held is a response kept in memory until send. Its headers go straight to the writer's.
+type held struct {
+	http.ResponseWriter
+	code int
+	body bytes.Buffer
+}
+
+func (h *held) WriteHeader(code int)        { h.code = code }
+func (h *held) Write(b []byte) (int, error) { return h.body.Write(b) }
+
+func (h *held) send() {
+	h.ResponseWriter.WriteHeader(h.code)
+	_, _ = h.ResponseWriter.Write(h.body.Bytes())
+}
+
+func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	who, code, why := s.authenticate(r)
 	if code != 0 {
 		if code == http.StatusUnauthorized {
@@ -388,6 +426,13 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request, path []string) {
 
 func (s *Server) change(w http.ResponseWriter, r *http.Request, path []string) {
 	id := r.URL.Query().Get("rev")
+	// the body is read before the lock, and what is wrong with it said after what is wrong with
+	// the revision
+	var v any
+	var bodyErr error
+	if r.Method == http.MethodPatch {
+		v, bodyErr = readChange(r)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// refused is the schema's refusal of the change, by name (a path the twin does not emulate,
@@ -426,14 +471,8 @@ func (s *Server) change(w http.ResponseWriter, r *http.Request, path []string) {
 		writeJSON(w, http.StatusOK, map[string]any{})
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil {
-		problem(w, http.StatusBadRequest, "Bad Request", err.Error())
-		return
-	}
-	var v any
-	if err := json.Unmarshal(body, &v); err != nil {
-		problem(w, http.StatusBadRequest, "Bad Request", "the body is not JSON: "+err.Error())
+	if bodyErr != nil {
+		problem(w, http.StatusBadRequest, "Bad Request", bodyErr.Error())
 		return
 	}
 	if len(path) == 0 {
@@ -458,6 +497,18 @@ func (s *Server) change(w http.ResponseWriter, r *http.Request, path []string) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// readChange is a change's body, a JSON value of at most 1 MiB.
+func readChange(r *http.Request) (v any, err error) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(body, &v); err != nil {
+		return nil, fmt.Errorf("the body is not JSON: %w", err)
+	}
+	return v, nil
+}
+
 func status(rv *revision) map[string]any {
 	issue := map[string]any{}
 	if rv.issue != "" {
@@ -468,6 +519,13 @@ func status(rv *revision) map[string]any {
 }
 
 func (s *Server) revision(w http.ResponseWriter, r *http.Request, rest []string) {
+	// the body is read before the lock, and what is wrong with it said after what is wrong with
+	// the revision
+	var body revisionPatch
+	var bodyErr error
+	if r.Method == http.MethodPatch && len(rest) > 0 {
+		bodyErr = json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(rest) == 0 {
@@ -492,7 +550,7 @@ func (s *Server) revision(w http.ResponseWriter, r *http.Request, rest []string)
 	}
 	id := strings.Join(rest, "/")
 	if id == "applied" {
-		s.appliedRevision(w, r)
+		s.appliedRevision(w, r, body, bodyErr)
 		return
 	}
 	rv := s.revs[id]
@@ -514,8 +572,7 @@ func (s *Server) revision(w http.ResponseWriter, r *http.Request, rest []string)
 	case http.MethodPatch:
 		// NICo's client also sends "auto-prompt" (ays_yes, ignore_fail_no): the twin's NVUE
 		// never prompts, and fails a revision whose apply fails, which is what it asks
-		var body revisionPatch
-		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil || body.State != "apply" {
+		if bodyErr != nil || body.State != "apply" {
 			problem(w, http.StatusBadRequest, "Bad Request", `apply a revision with {"state": "apply"}`)
 			return
 		}
