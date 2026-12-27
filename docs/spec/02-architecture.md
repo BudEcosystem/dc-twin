@@ -105,6 +105,10 @@ One engine process per estate. It is the **single writer** of the model.
   report lists every substrate-owned field a run depended on ([07](07-fidelity.md#isnot-and-the-fidelity-report)).
 - **Ordering.** The model applies changes in event-log order. A projection may lag, never
   reorder; lag beyond a threshold is a twin incident ([16](16-testing.md#twin-incidents)).
+  A subscriber that falls further behind than its buffer (one power feed lost on a large estate
+  commits thousands of events at once) is dropped by the engine, subscribes again, and either goes
+  on with the events it missed, in order and once each, or looks at the state as it is. Events that
+  have left the engine's memory by then (it keeps at least the last 100,000) are an incident.
 - **Writes from different interfaces converge.** A power-off through IPMI and a power-on through
   Redfish are two requests to the same behaviour, ordered by the engine, and both carry a
   canonical request name ([14](14-expressions.md#canonical-request-names)).

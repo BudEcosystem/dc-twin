@@ -64,7 +64,6 @@ type Adapter struct {
 	fronts  map[string]*front // by device path
 	order   []string
 	servers []*http.Server
-	subID   int
 	cancel  context.CancelFunc
 	// fetch is the BMCs' outbound HTTP(S) client for SimpleUpdate image URIs. It dials directly
 	// from the twin, as a BMC on the management network reaches the stack's image server.
@@ -146,8 +145,7 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 		return err
 	}
 	id, ch := rt.Engine.Subscribe(4096)
-	a.subID = id
-	go a.watch(ctx, ch)
+	go a.watch(ctx, id, ch)
 	go a.keepRoutes(ctx)
 	return nil
 }
@@ -270,17 +268,24 @@ func (a *Adapter) takeRoutes(routes iter.Seq2[string, string], started time.Time
 
 // watch follows the events a front acts on: its BMC rebooting (a pending CSR key is lost, as on
 // a real BMC), its lease moving (the factory certificate names the new address) and the DPU
-// powering off (a staged Mode.Set takes effect at a power cycle).
-func (a *Adapter) watch(ctx context.Context, ch <-chan schema.Event) {
+// powering off (a staged Mode.Set takes effect at a power cycle). Dropped for falling behind the
+// log, it goes on with the events it missed.
+func (a *Adapter) watch(ctx context.Context, id int, ch <-chan schema.Event) {
+	defer func() { a.eng.Unsubscribe(id) }()
+	var last uint64
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case ev, ok := <-ch:
 			if !ok {
-				a.eng.Incident("bluefield", "event subscription dropped: the bluefield front fell behind the log")
-				return
+				var lost bool
+				if id, ch, lost = a.eng.Resubscribe("bluefield", last, 4096); lost {
+					a.catchUp()
+				}
+				continue
 			}
+			last = ev.Seq
 			f := a.fronts[ev.Path]
 			if f == nil || ev.State == nil {
 				continue
@@ -301,6 +306,20 @@ func (a *Adapter) watch(ctx context.Context, ch <-chan schema.Event) {
 	}
 }
 
+// catchUp acts on a BMC that is down and a DPU that is off now, for events that are lost.
+func (a *Adapter) catchUp() {
+	for _, f := range a.fronts {
+		var up, off bool
+		a.eng.Read(func(*model.Model) { up, off = f.dev.State.BMCUp, f.dev.State.Power == model.Off })
+		if !up {
+			f.bmcRebooted()
+		}
+		if off {
+			f.applyPendingMode()
+		}
+	}
+}
+
 func (a *Adapter) Stop() error {
 	if a.cancel != nil {
 		a.cancel()
@@ -312,9 +331,6 @@ func (a *Adapter) Stop() error {
 	select {
 	case <-done:
 	case <-time.After(15 * time.Second):
-	}
-	if a.subID != 0 {
-		a.eng.Unsubscribe(a.subID)
 	}
 	adapter.StopServers(a.servers, adapter.StopGrace)
 	return nil

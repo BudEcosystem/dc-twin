@@ -715,7 +715,8 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, t *twin.Twin, ge
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no") // a proxy in front (an Ingress) passes each event on as it comes
 	id, ch := t.Engine.Subscribe(4096)
-	defer t.Engine.Unsubscribe(id)
+	defer func() { t.Engine.Unsubscribe(id) }()
+	var last uint64
 	fl.Flush()
 	// a comment line now and then keeps a quiet stream open through a proxy's idle timeout
 	keep := time.NewTicker(streamKeepAlive)
@@ -749,9 +750,14 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, t *twin.Twin, ge
 			fmt.Fprint(w, ": keep-alive\n\n")
 			fl.Flush()
 		case ev, ok := <-ch:
-			if !ok {
-				return
+			if !ok { // dropped for falling behind the log
+				var lost bool
+				if id, ch, lost = t.Engine.Resubscribe("control", last, 4096); lost {
+					return // the client connects again, and knows it must read the state again
+				}
+				continue
 			}
+			last = ev.Seq
 			send(ev)
 		}
 	}

@@ -439,6 +439,36 @@ func (e *Engine) Unsubscribe(id int) {
 	}
 }
 
+// Resubscribe is Subscribe for a subscriber the engine dropped for falling behind (its channel
+// closed), last being the last event it handled: the channel holds what was committed since, and
+// then carries on, so it handles every event in order and once. One further behind than buf gets
+// the next buf events and is dropped again after them, so what waits for a slow one stays small.
+// The events come from the retained window; if some have left it already, that is an incident in
+// source's name and lost is true: the subscriber must look at the state as it is instead.
+func (e *Engine) Resubscribe(source string, last uint64, buf int) (id int, events <-chan schema.Event, lost bool) {
+	e.mu.RLock() // no commit falls between the window and the subscription
+	missed := e.events[sort.Search(len(e.events), func(i int) bool { return e.events[i].Seq > last }):]
+	ch := make(chan schema.Event, 2*buf)
+	for _, ev := range missed[:min(len(missed), buf)] {
+		ch <- ev
+	}
+	e.subMu.Lock()
+	e.subSeq++
+	id = e.subSeq
+	if len(missed) > buf {
+		close(ch)
+	} else {
+		e.subs[id] = ch
+	}
+	e.subMu.Unlock()
+	e.mu.RUnlock()
+	if len(missed) > 0 && missed[0].Seq > last+1 {
+		lost = true
+		e.Incident(source, fmt.Sprintf("fell behind the log: %d events it had not handled are no longer in memory", missed[0].Seq-last-1))
+	}
+	return id, ch, lost
+}
+
 // Events returns retained events with seq > since that pass the filter.
 func (e *Engine) Events(since uint64, filter func(schema.Event) bool) []schema.Event {
 	return e.LastEvents(since, 0, filter)
