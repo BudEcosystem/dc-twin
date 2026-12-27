@@ -20,18 +20,18 @@ import (
 
 const sessionsPath = engine.SessionServicePath + "/Sessions"
 
-// upVirtual brings the lab up on a clock the test moves.
-func upVirtual(t *testing.T) (*twin.Twin, *Adapter) {
+// upVirtual brings an example estate up on a clock the test moves.
+func upVirtual(t *testing.T, estate string) (*twin.Twin, *Adapter) {
 	t.Helper()
 	reg, err := compile.Registry()
 	if err != nil {
 		t.Fatal(err)
 	}
-	est, _, err := compile.LoadEstate("../../../examples/estates/lab-model.yaml")
+	est, _, err := compile.LoadEstate("../../../examples/estates/" + estate + ".yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	est.Spec.Clock = "virtual"
+	est.Spec.Clock, est.Spec.Adapters.Redfish.Auth = "virtual", ""
 	tw, err := twin.UpEstate(est, "", reg, twin.Options{StateDir: t.TempDir(), Adapters: []string{"redfish"}})
 	if err != nil {
 		t.Fatal(err)
@@ -62,61 +62,68 @@ func (b *bmc) login(t *testing.T) (token, uri string) {
 	return h.Get("X-Auth-Token"), h.Get("Location")
 }
 
-// Every BMC's sessions last as long as it advertises, counted from their last use.
-func TestSessionsExpireAsAdvertised(t *testing.T) {
-	tw, a := upVirtual(t)
-	advertised := map[time.Duration]bool{}
-	for _, b := range a.bmcs {
-		if acct, ok := a.eng.Authenticate(b.dev, b.dev.Identity.BMCUser, b.dev.Identity.BMCPassword); !ok || acct.PasswordChangeRequired {
+// Every BMC's sessions last as long as it advertises and half an hour at least, counted from their
+// last use. It advertises what was captured: 30 s on an HPE, which nothing shows it enforces.
+func TestSessionsExpireUnused(t *testing.T) {
+	tw, a := upVirtual(t, "oracle-libredfish")
+	advertised := map[float64]bool{} // in seconds
+	for _, d := range tw.Engine.M.Devices {
+		b := a.bmcs[d.Path]
+		if b == nil {
+			continue
+		}
+		if acct, ok := a.eng.Authenticate(d, d.Identity.BMCUser, d.Identity.BMCPassword); !ok || acct.PasswordChangeRequired {
 			continue
 		}
 		tok, uri := b.login(t)
 		_, _, doc := b.call("GET", engine.SessionServicePath, tok, "")
 		s, ok := doc["SessionTimeout"].(float64)
 		if !ok {
-			t.Fatalf("%s advertises %v", b.dev.Path, doc["SessionTimeout"])
+			t.Fatalf("%s advertises %v", d.Path, doc["SessionTimeout"])
 		}
-		timeout := time.Duration(s) * time.Second
-		if advertised[timeout] {
+		if advertised[s] {
 			continue // another BMC of this kind has shown it
 		}
-		advertised[timeout] = true
-		advance := func(d time.Duration) {
+		advertised[s] = true
+		idle := func(d time.Duration) {
 			t.Helper()
 			if err := tw.Engine.Advance(d); err != nil {
 				t.Fatal(err)
 			}
 		}
-		// used just in time, over and over, it lasts well past its timeout
-		for range 5 {
-			advance(timeout)
+		lasts := max(time.Duration(s)*time.Second, 30*time.Minute)
+		// each request is a use, so it outlasts them all
+		for _, unused := range []time.Duration{40 * time.Second, lasts - time.Minute, lasts, lasts} {
+			idle(unused)
 			if code, _, _ := b.call("GET", uri, tok, ""); code != 200 {
-				t.Fatalf("%s: %d after %s unused, which is what it advertises", b.dev.Path, code, timeout)
+				t.Fatalf("%s advertises %v s: %d after %s unused", d.Path, s, code, unused)
 			}
 		}
 		other, _ := b.login(t)
-		advance(timeout / 2)
+		idle(lasts / 2)
 		if code, _, _ := b.call("GET", uri, other, ""); code != 200 { // reading a session is no use of it
-			t.Fatalf("%s: its session is gone at half its timeout: %d", b.dev.Path, code)
+			t.Fatalf("%s: its session is gone at half its time: %d", d.Path, code)
 		}
-		advance(timeout/2 + time.Second)
+		idle(lasts/2 + time.Second)
 		if code, _, _ := b.call("GET", "/redfish/v1/Systems", tok, ""); code != http.StatusUnauthorized {
-			t.Errorf("%s: %d with a session unused for over %s, want 401", b.dev.Path, code, timeout)
+			t.Errorf("%s advertises %v s: %d with a session unused for over %s, want 401", d.Path, s, code, lasts)
 		}
 		if code, _, _ := b.call("GET", uri, other, ""); code != http.StatusNotFound {
-			t.Errorf("%s: %d for the expired session, want 404", b.dev.Path, code)
+			t.Errorf("%s: %d for the expired session, want 404", d.Path, code)
 		}
 		if code, _, _ := b.call("DELETE", uri, other, ""); code != http.StatusNotFound {
-			t.Errorf("%s: %d logging out of the expired session, want 404", b.dev.Path, code)
+			t.Errorf("%s: %d logging out of the expired session, want 404", d.Path, code)
 		}
 		if _, _, doc := b.call("GET", sessionsPath, other, ""); doc["Members@odata.count"] != 1.0 {
-			t.Errorf("%s lists %v sessions, want the live one", b.dev.Path, doc["Members@odata.count"])
+			t.Errorf("%s lists %v sessions, want the live one", d.Path, doc["Members@odata.count"])
 		}
 	}
-	if len(advertised) == 0 {
-		t.Fatal("no BMC to log in to")
+	for _, s := range []float64{30, 1800, 3600} { // an HPE, a generated tree, a Delta shelf
+		if !advertised[s] {
+			t.Errorf("no BMC advertises %v s: this test no longer looks at what it should", s)
+		}
 	}
-	t.Logf("timeouts advertised: %v", advertised)
+	t.Logf("advertised, in seconds: %v", advertised)
 }
 
 // anyBMC is a BMC that takes its factory password, with an event stream if asked for.
@@ -135,32 +142,33 @@ func anyBMC(t *testing.T, a *Adapter, stream bool) *bmc {
 	return nil
 }
 
-// A client that logs in again and again and never out leaves no more sessions than a timeout and a
-// minute hold.
+// A client that logs in every second and never out leaves no more sessions than half an hour and the
+// minute between two clean-ups hold, however long it goes on, and a GET costs no more for them.
 func TestLeakedSessionsAreForgotten(t *testing.T) {
-	tw, a := upVirtual(t)
+	tw, a := upVirtual(t, "lab-model")
 	b := anyBMC(t, a, false)
-	if code, _, _ := b.call("GET", engine.SessionServicePath, "", ""); code != http.StatusUnauthorized {
-		t.Fatalf("%d without a session", code)
-	}
 	tok, _ := b.login(t)
-	if code, _, _ := b.call("PATCH", engine.SessionServicePath, tok, `{"SessionTimeout": 60}`); code >= 300 {
-		t.Fatalf("PATCH SessionTimeout: %d", code)
+	most := 0
+	for range 2 * 3600 {
+		if _, err := a.eng.CreateSession(engine.Request{Path: b.dev.Path, Canonical: "session.create", Source: testSrc},
+			b.dev.Identity.BMCUser, b.dev.Identity.BMCPassword); err != nil {
+			t.Fatal(err)
+		}
+		_ = tw.Engine.Advance(time.Second)
+		if _, ok := a.eng.SessionByToken(b.dev, tok); !ok {
+			t.Fatal("the session in use was dropped")
+		}
+		a.eng.Read(func(*model.Model) { most = max(most, len(b.dev.State.Sessions)) })
 	}
-	for range 100 {
-		b.login(t)
-		_ = tw.Engine.Advance(10 * time.Second)
+	if most > 1+31*60+1 {
+		t.Errorf("up to %d sessions kept, with a login a second for two hours", most)
 	}
-	held := 0
-	a.eng.Read(func(*model.Model) { held = len(b.dev.State.Sessions) })
-	if held > 13 {
-		t.Errorf("%d sessions kept of 101, with a login every 10 s and a timeout of 60 s", held)
-	}
+	t.Logf("up to %d sessions kept", most)
 }
 
 // The timeout is the client's to set, within what the schema allows, and holds at once.
 func TestASetSessionTimeoutHolds(t *testing.T) {
-	tw, a := upVirtual(t)
+	tw, a := upVirtual(t, "lab-model")
 	b := anyBMC(t, a, false)
 	tok, _ := b.login(t)
 	for _, bad := range []string{"0", "29", "86401", "60.5", `"60"`} {
@@ -177,7 +185,18 @@ func TestASetSessionTimeoutHolds(t *testing.T) {
 			t.Fatalf("advertises %v, want %d", doc["SessionTimeout"], s)
 		}
 	}
-	set(60)
+	set(60) // shorter than what a captured number is held to: this one the client asked for
+	brief, _ := b.login(t)
+	for _, tc := range []struct {
+		idle time.Duration
+		want int
+	}{{time.Minute, 200}, {61 * time.Second, http.StatusUnauthorized}} {
+		_ = tw.Engine.Advance(tc.idle)
+		if code, _, _ := b.call("GET", "/redfish/v1/Systems", brief, ""); code != tc.want {
+			t.Errorf("SessionTimeout 60: %d after %s unused, want %d", code, tc.idle, tc.want)
+		}
+	}
+	tok, _ = b.login(t)
 	old, _ := b.login(t)
 	for range 3 {
 		_ = tw.Engine.Advance(40 * time.Second)
@@ -197,13 +216,13 @@ func TestASetSessionTimeoutHolds(t *testing.T) {
 
 // A session holds as long as its event stream is open, and its timeout counts from the stream's end.
 func TestAnOpenEventStreamKeepsItsSession(t *testing.T) {
-	tw, a := upVirtual(t)
+	tw, a := upVirtual(t, "lab-model")
 	b := anyBMC(t, a, true)
 	srv := httptest.NewServer(b)
 	defer srv.Close()
 	tok, uri := b.login(t)
 	_, _, doc := b.call("GET", engine.SessionServicePath, tok, "")
-	timeout := time.Duration(doc["SessionTimeout"].(float64)) * time.Second
+	timeout := max(time.Duration(doc["SessionTimeout"].(float64))*time.Second, 30*time.Minute)
 	ctx, hangUp := context.WithCancel(context.Background())
 	defer hangUp()
 	req, _ := http.NewRequestWithContext(ctx, "GET", srv.URL+b.sseURI(), nil)
@@ -254,7 +273,7 @@ func TestAnOpenEventStreamKeepsItsSession(t *testing.T) {
 // Work, not time: a GET copies the BMC's sessions only to show them, and then once. Before, every
 // GET copied and sorted them all.
 func TestAGetCopiesTheSessionsOnlyToShowThem(t *testing.T) {
-	_, a := upVirtual(t)
+	_, a := upVirtual(t, "lab-model")
 	b := anyBMC(t, a, false)
 	copies := 0
 	a.sessions = func(d *model.Device) []model.Session { copies++; return a.eng.Sessions(d) }

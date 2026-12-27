@@ -418,8 +418,9 @@ type DeviceState struct {
 	// PATCH: IPMI, SSH, HTTP), by name; a protocol absent is as the profile has it (D88)
 	Protocols map[string]bool
 	Accounts  []Account
-	Sessions  map[string]Session
-	// SessionTimeout is how long a session lasts unused, as the BMC advertises it before any PATCH.
+	Sessions  map[string]Session // by token, which every request looks up
+	// SessionTimeout is how long an unused session lasts by what the BMC advertises before any PATCH;
+	// the engine keeps one for 30 minutes at least.
 	SessionTimeout time.Duration
 	SessionsSwept  time.Time // when the expired ones were last dropped
 	Firmware       map[string]*FirmwareState
