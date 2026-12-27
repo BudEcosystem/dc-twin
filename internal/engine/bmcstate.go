@@ -259,25 +259,92 @@ func (e *Engine) CreateSession(r Request, user, pass string) (model.Session, err
 		e.logRequest(r, 401)
 		return model.Session{}, fmt.Errorf("authentication failed")
 	}
-	s := model.Session{ID: fmt.Sprintf("%d", len(d.State.Sessions)+1) + token()[:6], Token: token(), User: user, Created: e.now}
+	// so a client that never logs out leaves no more than a timeout's worth and a minute's; looking
+	// through them all at every login would make each dearer than the last
+	if e.now.Sub(d.State.SessionsSwept) >= time.Minute {
+		e.dropExpired(d)
+	}
+	s := model.Session{ID: fmt.Sprintf("%d", len(d.State.Sessions)+1) + token()[:6], Token: token(), User: user, Created: e.now, Use: &model.SessionUse{}}
+	e.use(s)
 	if d.State.Sessions == nil {
 		d.State.Sessions = map[string]model.Session{}
 	}
-	d.State.Sessions[s.ID] = s
+	d.State.Sessions[s.Token] = s
 	e.logRequest(r, httpStatus(r, 201))
 	return s, nil
 }
 
-// SessionByToken resolves an X-Auth-Token.
+// SessionByToken resolves an X-Auth-Token, which is a use of its session.
 func (e *Engine) SessionByToken(d *model.Device, tok string) (model.Session, bool) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	for _, s := range d.State.Sessions {
-		if s.Token == tok {
-			return s, true
+	s, ok := d.State.Sessions[tok]
+	if !ok || e.expired(d, s) {
+		return model.Session{}, false
+	}
+	e.use(s)
+	return s, true
+}
+
+// HoldSession keeps the token's session from expiring until release: an open event stream is a use
+// of it that lasts. With no such session (a client on basic authentication) it does nothing.
+func (e *Engine) HoldSession(d *model.Device, tok string) (release func()) {
+	s, ok := e.SessionByToken(d, tok)
+	if !ok {
+		return func() {}
+	}
+	s.Use.Streams.Add(1)
+	return func() {
+		e.mu.RLock()
+		defer e.mu.RUnlock()
+		e.use(s)
+		s.Use.Streams.Add(-1)
+	}
+}
+
+// SessionServicePath is the resource whose SessionTimeout a client may PATCH.
+const SessionServicePath = "/redfish/v1/SessionService"
+
+// minSessionTimeout is how long a session lasts unused at least, unless a client set a shorter time
+// itself. Some captured BMCs advertise 30 s, and nothing shows that such a BMC ends a session then:
+// the twin advertises what was captured, but logs no client out early on that number alone.
+const minSessionTimeout = 30 * time.Minute
+
+// SetSessionTimeout records the timeout a BMC advertises (twin set-up).
+func (e *Engine) SetSessionTimeout(path string, t time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if d := e.M.DeviceBy[path]; d != nil {
+		d.State.SessionTimeout = t
+	}
+}
+
+// sessionTimeout is how long a session of d lasts unused. It is the estate's clock's time, and not
+// scaled with the behaviours: the client that was told it counts it on that clock.
+func (e *Engine) sessionTimeout(d *model.Device) time.Duration {
+	// an older dctwin kept any value a client sent; under 30 is not one the schema allows
+	if s, ok := toFloat(d.State.Patches[SessionServicePath]["SessionTimeout"]); ok && s >= 30 {
+		return time.Duration(s * float64(time.Second))
+	}
+	return max(d.State.SessionTimeout, minSessionTimeout)
+}
+
+func (e *Engine) use(s model.Session) { s.Use.Last.Store(int64(e.now.Sub(e.started))) }
+
+// expired reports whether a session has gone unused for longer than sessionTimeout.
+func (e *Engine) expired(d *model.Device, s model.Session) bool {
+	return s.Use.Streams.Load() == 0 && e.now.Sub(e.started)-time.Duration(s.Use.Last.Load()) > e.sessionTimeout(d)
+}
+
+// dropExpired forgets d's expired sessions. Nothing is logged: the stack did nothing, and one it
+// did not log out of still counts as leaked (sessions.leaked).
+func (e *Engine) dropExpired(d *model.Device) {
+	d.State.SessionsSwept = e.now
+	for tok, s := range d.State.Sessions {
+		if e.expired(d, s) {
+			delete(d.State.Sessions, tok)
 		}
 	}
-	return model.Session{}, false
 }
 
 // DeleteSession logs out (session.delete).
@@ -288,12 +355,14 @@ func (e *Engine) DeleteSession(r Request, id string) error {
 	if err != nil {
 		return err
 	}
-	if _, ok := d.State.Sessions[id]; !ok {
-		return fmt.Errorf("no session %s", id)
+	for tok, s := range d.State.Sessions {
+		if s.ID == id && !e.expired(d, s) {
+			delete(d.State.Sessions, tok)
+			e.logRequest(r, httpStatus(r, 204))
+			return nil
+		}
 	}
-	delete(d.State.Sessions, id)
-	e.logRequest(r, httpStatus(r, 204))
-	return nil
+	return fmt.Errorf("no session %s", id)
 }
 
 // Sessions lists a BMC's sessions in a stable order.
@@ -302,7 +371,9 @@ func (e *Engine) Sessions(d *model.Device) []model.Session {
 	defer e.mu.RUnlock()
 	var out []model.Session
 	for _, s := range d.State.Sessions {
-		out = append(out, s)
+		if !e.expired(d, s) {
+			out = append(out, s)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Created.Before(out[j].Created) || (out[i].Created.Equal(out[j].Created) && out[i].ID < out[j].ID)
@@ -478,6 +549,9 @@ func (e *Engine) Patch(r Request, resource string, props map[string]any) error {
 	}
 	c := e.logRequest(r, httpStatus(r, 200))
 	if kept := withoutPasswords(props); len(kept) > 0 {
+		if resource == SessionServicePath {
+			e.dropExpired(d) // by the timeout they expired under
+		}
 		cur := d.State.Patches[resource]
 		if cur == nil {
 			cur = map[string]any{}

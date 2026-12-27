@@ -14,6 +14,7 @@ import (
 	"iter"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +48,7 @@ type Adapter struct {
 	sites         map[string]*bmc // the BMC each site address is routed to (route)
 	isNot         []string
 	pushClient    *http.Client
+	sessions      func(*model.Device) []model.Session // the engine's; a test counts the copies
 }
 
 type backend interface {
@@ -113,6 +115,7 @@ func Hostname(d *model.Device) string {
 
 func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 	a.rt, a.eng, a.stopping = rt, rt.Engine, ctx
+	a.sessions = rt.Engine.Sessions
 	a.id = identity.New(rt.Engine.M.Seed)
 	a.authOptional = rt.Engine.M.Estate.Spec.Adapters.Redfish.Auth == "optional"
 	a.captureDPUs = rt.Engine.M.Estate.Spec.Adapters.Redfish.DPUs == "capture"
@@ -173,6 +176,12 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 			a.seed(b)
 		} else {
 			b.backend = generatedBackend{}
+		}
+		// the timeout it advertises, as rendered: the capture's, or the generated tree's
+		if doc, ok := b.backend.render(&renderer{b: b, snap: b.snapshot()}, engine.SessionServicePath); ok && doc != nil {
+			if s, err := strconv.ParseFloat(fmt.Sprint(doc["SessionTimeout"]), 64); err == nil {
+				rt.Engine.SetSessionTimeout(d.Path, time.Duration(s*float64(time.Second)))
+			}
 		}
 		l, err := rt.Net.Listen(d.Path, "redfish")
 		if err != nil {
@@ -494,6 +503,7 @@ func (b *bmc) serveSSE(w http.ResponseWriter, r *http.Request) {
 	var last uint64
 	ping := time.NewTicker(15 * time.Second)
 	defer ping.Stop()
+	defer b.a.eng.HoldSession(b.dev, r.Header.Get("X-Auth-Token"))()
 	for {
 		select {
 		case <-r.Context().Done():
