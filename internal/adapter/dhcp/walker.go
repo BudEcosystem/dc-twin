@@ -509,10 +509,12 @@ func (a *Adapter) fetchURL(ctx context.Context, u *url.URL, next string, keep bo
 	return nil, n, err
 }
 
+// httpClient is the client of one fetch: it keeps no connection open after the answer.
 func (a *Adapter) httpClient() *http.Client {
 	d := &net.Dialer{Timeout: 5 * time.Second}
 	return &http.Client{Timeout: 5 * time.Minute, Transport: &http.Transport{
-		Proxy: nil,
+		Proxy:             nil,
+		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return d.DialContext(ctx, network, a.resolve(addr))
 		},

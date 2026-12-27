@@ -427,3 +427,46 @@ exit
 		t.Error("vendor classes")
 	}
 }
+
+// A host's boot leaves no HTTP connection open on the boot server, whatever became of the answer.
+func TestBootFetchesCloseTheirConnections(t *testing.T) {
+	var mu sync.Mutex
+	opened, open := 0, map[net.Conn]bool{}
+	hs := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/missing" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(bytes.Repeat([]byte("K"), 100_000))
+	}))
+	hs.Config.ConnState = func(c net.Conn, s http.ConnState) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch s {
+		case http.StateNew:
+			opened++
+			open[c] = true
+		case http.StateClosed:
+			delete(open, c)
+		}
+	}
+	hs.Start()
+	defer hs.Close()
+	_, a := up(t, loadLab(t), func(a *Adapter) { a.stagger = 1000 * time.Hour })
+	for _, f := range []struct {
+		path string
+		keep bool
+	}{{"/boot.ipxe", true}, {"/vmlinuz", false}, {"/missing", false}} {
+		u, _ := url.Parse(hs.URL + f.path)
+		if _, n, err := a.fetchURL(context.Background(), u, "", f.keep); (err != nil) != (f.path == "/missing") || (err == nil && n != 100_000) {
+			t.Fatalf("GET %s: %d bytes, %v", f.path, n, err)
+		}
+	}
+	left := func() int { mu.Lock(); defer mu.Unlock(); return len(open) }
+	for end := time.Now().Add(3 * time.Second); left() > 0 && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := left(); n > 0 || opened == 0 {
+		t.Errorf("%d of %d connections still open after the fetches", n, opened)
+	}
+}
