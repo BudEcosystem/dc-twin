@@ -185,30 +185,33 @@ func RunCampaign(ctx context.Context, c *schema.Campaign, opt CampaignOptions) (
 			if ctx.Err() != nil {
 				break
 			}
-			env, err := upCell(c, estPath, seed, opt.Out, fmt.Sprintf("%s-%d", base(estPath), seed))
-			if err != nil {
-				res.Cells = append(res.Cells, Cell{Estate: base(estPath), Seed: seed, Error: err.Error(), Verdict: "not-run"})
-				logf("cell %s seed %d: %v", base(estPath), seed, err)
-				continue
-			}
-			p := pol
-			if p == nil {
-				if p, err = DefaultPolicy(env.tw); err != nil {
-					env.stop()
-					return nil, err
-				}
-			}
 			for _, sc := range scens {
 				if ctx.Err() != nil {
 					break
 				}
 				s, err := loadScenario(sc.path)
 				if err != nil {
-					env.stop()
 					return nil, err
 				}
 				cell := Cell{Estate: base(estPath), Scenario: s.Metadata.Name, Seed: seed, Holdout: sc.holdout}
+				name := safeName(fmt.Sprintf("%s-%d-%s", base(estPath), seed, s.Metadata.Name))
+				// an estate of its own, so no cell starts from what the one before it left (17)
+				env, err := upCell(c, estPath, seed, opt.Out, name)
+				if err != nil {
+					cell.Error, cell.Verdict = err.Error(), "not-run"
+					res.Cells = append(res.Cells, cell)
+					logf("cell %s seed %d %s: %v", cell.Estate, seed, cell.Scenario, err)
+					continue
+				}
+				p := pol
+				if p == nil {
+					if p, err = DefaultPolicy(env.tw); err != nil {
+						env.stop()
+						return nil, err
+					}
+				}
 				result, j, err := RunScenario(ctx, env.tw, s, RunOptions{Policy: p, Subject: c.Spec.Subject, Kind: "campaign-cell", Holdout: sc.holdout})
+				env.stop()
 				if err != nil {
 					cell.Error, cell.Verdict = err.Error(), "not-run"
 					if result != nil {
@@ -216,13 +219,12 @@ func RunCampaign(ctx context.Context, c *schema.Campaign, opt CampaignOptions) (
 					}
 				} else {
 					fillCell(&cell, j)
-					cell.File = filepath.Join("cells", safeName(fmt.Sprintf("%s-%d-%s", base(estPath), seed, s.Metadata.Name))+".json")
+					cell.File = filepath.Join("cells", name+".json")
 					writeJSONFile(filepath.Join(opt.Out, cell.File), j)
 				}
 				logf("cell %-24s seed %-3d %-28s %-10s score %s %s", cell.Estate, seed, cell.Scenario, strings.ToUpper(cell.Verdict), fmtPtr(cell.Score), strings.Join(cell.Violations, " "))
 				res.Cells = append(res.Cells, cell)
 			}
-			env.stop()
 		}
 		if g := c.Spec.Generate; g != nil && g.Runs > 0 {
 			for i := 0; i < g.Runs && ctx.Err() == nil; i++ {
@@ -496,6 +498,7 @@ func upCell(c *schema.Campaign, estPath string, seed int64, out, name string) (*
 		cmd = exec.Command("sh", "-c", "exec "+command)
 		cmd.Stdout, cmd.Stderr = lf, lf
 		if err := cmd.Start(); err != nil {
+			os.RemoveAll(state)
 			return nil, fmt.Errorf("stack command: %w", err)
 		}
 		if st.Ready != "" {
@@ -510,6 +513,7 @@ func upCell(c *schema.Campaign, estPath string, seed int64, out, name string) (*
 			cmd.Process.Kill()
 			cmd.Wait()
 		}
+		os.RemoveAll(state)
 		return nil, err
 	}
 	env.tw = tw
