@@ -53,8 +53,8 @@ type Engine struct {
 	chaosRate  float64
 	chaosFault []string
 	incidents  []schema.Event
-	// nvramPath is where BMCs' kept state is saved once KeepNVRAM has run (nvram.go, D96)
-	nvramPath  string
+	// nvram is where BMCs' kept state is saved once KeepNVRAM has run (nvram.go, D96)
+	nvram      *nvramStore
 	hooks      Hooks
 	stop       chan struct{}
 	started    time.Time
@@ -125,6 +125,7 @@ func New(m *model.Model, reg *pack.Registry, logPath string) (*Engine, error) {
 
 // Start runs the wall clock loop. Virtual estates advance only by Advance.
 func (e *Engine) Start() {
+	go e.nvramLoop()
 	if e.virtual {
 		return
 	}
@@ -164,6 +165,7 @@ func (e *Engine) Stop() {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.foldNVRAM() // the one file then holds everything, for an older dctwin too (D96)
 	if e.log != nil {
 		e.log.close()
 		e.log = nil

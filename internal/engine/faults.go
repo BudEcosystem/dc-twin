@@ -278,6 +278,7 @@ func (e *Engine) applyEffects(f *ActiveFault) {
 								}
 							}
 							e.stateEvent(f.Device.Path, "account.passwordChangeRequired", false, true, schema.EventSource{Class: "twin", Principal: "fault"}, f.Seq, "Warning")
+							e.nvramChanged(f.Device)
 							continue
 						}
 						if k2 == "account.rotate" {
@@ -287,6 +288,7 @@ func (e *Engine) applyEffects(f *ActiveFault) {
 								}
 							}
 							e.stateEvent(f.Device.Path, "account.password", nil, "[rotated out of band]", schema.EventSource{Class: "twin", Principal: "fault"}, f.Seq, "Warning")
+							e.nvramChanged(f.Device)
 							continue
 						}
 						if strings.HasPrefix(k2, "loop.") {
