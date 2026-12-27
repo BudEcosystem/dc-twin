@@ -165,7 +165,9 @@ the faults' effects, never the scenario.
 ### Results
 
 A scenario ends `passed`, `failed`, `not-run` or `impersonated`, always with its fidelity report.
-`not-run` covers an unmet requirement and a **twin incident** during the run ([16](16-testing.md#twin-incidents)).
+`not-run` covers an unmet requirement, a caller that left before the end, and a **twin incident**
+during the run ([16](16-testing.md#twin-incidents)). A step still under way when `timeout` passes, an
+`act: {seconds}` too, ends there and fails.
 `impersonated` is a run in which an impersonator was enabled: useful at scale, never a conformance
 pass ([D24](11-decisions.md#d24--kwok-and-vendor-agent-mocks-are-impersonation)). A stack's
 conformance suite is its set of scenarios ([06](06-packs-and-stacks.md#stacks)); a suite result

@@ -65,6 +65,8 @@ type Server struct {
 	closing    <-chan struct{} // closed when the server shuts down: event streams end
 	restarting bool
 	lastApply  *ApplyResult
+	scenarios  int    // scenario runs under way: an apply waits for them, and meanwhile the API answers
+	waiting    func() // begins the restart of the apply that waits, called with genMu held
 
 	streamsMu sync.Mutex
 	streams   map[string]*clientStreams // event streams open, by the client that named itself
@@ -196,6 +198,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	s.genMu.Lock()
 	restarting, gen, last := s.restarting, s.gen, s.lastApply
+	isRun, waiting := r.URL.Path == "/v1/scenarios/run" && r.Method == http.MethodPost, s.waiting != nil
+	if isRun && !restarting && !waiting {
+		s.scenarios++
+		defer s.scenarioEnded() // after mu is released
+	}
 	s.genMu.Unlock()
 	if restarting {
 		if r.URL.Path == "/v1/status" {
@@ -203,6 +210,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		jsonErr(w, http.StatusServiceUnavailable, "the estate is restarting to apply a change")
+		return
+	}
+	if isRun && waiting { // or one scenario after another could keep the apply waiting
+		jsonErr(w, http.StatusConflict, "an apply is waiting for a running scenario to end and then restarts the estate: run this one after it")
 		return
 	}
 	if r.URL.Path == "/v1/events/stream" && r.Method == http.MethodGet {

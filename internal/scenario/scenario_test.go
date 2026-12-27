@@ -50,3 +50,41 @@ func TestStepsSayHowLongTheyTook(t *testing.T) {
 		}
 	}
 }
+
+// An act that lets time pass ends with the scenario: failed at its timeout, not run to its end when
+// the caller leaves.
+func TestAnActEndsWithTheScenario(t *testing.T) {
+	reg, err := compile.Registry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	est, _, err := compile.LoadEstate("../../examples/estates/lab-model.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	est.Spec.Clock = "wall"
+	tw, err := twin.UpEstate(est, "", reg, twin.Options{StateDir: t.TempDir(), Adapters: []string{"redfish"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tw.Down()
+	left, leave := context.WithCancel(context.Background())
+	time.AfterFunc(100*time.Millisecond, leave)
+	for _, tc := range []struct {
+		ctx                      context.Context
+		timeout, verdict, detail string
+	}{
+		{context.Background(), "100ms", "failed", "scenario timeout"},
+		{left, "10m", "not-run", "the scenario was cancelled"},
+	} {
+		sc := &schema.Scenario{Metadata: schema.Metadata{Name: "long"}, Spec: schema.ScenarioSpec{Timeout: tc.timeout, Steps: []schema.Step{{Act: &schema.ActStep{Seconds: 60}}}}}
+		t0 := time.Now()
+		res := Run(tc.ctx, tw, sc, Options{})
+		if res.Verdict != tc.verdict || len(res.Steps) != 1 || len(res.Steps[0].Detail) != 1 || res.Steps[0].Detail[0] != tc.detail {
+			t.Errorf("%s: %s %q %+v", tc.detail, res.Verdict, res.Reason, res.Steps)
+		}
+		if d := time.Since(t0); d > 30*time.Second {
+			t.Errorf("%s: took %s", tc.detail, d)
+		}
+	}
+}
