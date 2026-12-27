@@ -204,6 +204,8 @@ type HostPort struct {
 	udp     map[udpKey]*udpFlow
 	closed  chan struct{}
 	once    sync.Once
+	// routedOut is what a routed site network sent the guest and its cable has not taken yet
+	routedOut egress
 
 	// counters for the report
 	DHCPRequests, DHCPReplies, TCPFlows, TCPRefused, UDPFlows, UDPRefused, Dropped atomic.Int64
@@ -419,7 +421,8 @@ func (hp *HostPort) routed(frame []byte) bool {
 	return true
 }
 
-// deliverIPv4 sends a routed packet out of the port to the guest.
+// deliverIPv4 sends a routed packet out of the port to the guest. It never waits for the guest: a
+// port whose queue is full drops (routedqueue.go).
 func (hp *HostPort) deliverIPv4(ip []byte) {
 	hp.mu.Lock()
 	gwMAC := hp.gwMAC
@@ -429,7 +432,9 @@ func (hp *HostPort) deliverIPv4(ip []byte) {
 	copy(f[6:12], gwMAC)
 	binary.BigEndian.PutUint16(f[12:14], 0x0800)
 	copy(f[ethHeader:], ip)
-	_ = hp.cab.WriteFrame(f)
+	if !hp.routedOut.put(f, func(f []byte) { _ = hp.cab.WriteFrame(f) }, hp.closed) {
+		hp.Dropped.Add(1)
+	}
 }
 
 // dhcpACK returns yiaddr when a BOOTREPLY is a DHCPACK (option 53 = 5).
