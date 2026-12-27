@@ -61,7 +61,8 @@ type Server struct {
 
 	crit       criticState
 	genMu      sync.Mutex
-	gen        chan struct{} // closed when a restart begins: event streams end
+	gen        chan struct{}   // closed when a restart begins: event streams end
+	closing    <-chan struct{} // closed when the server shuts down: event streams end
 	restarting bool
 	lastApply  *ApplyResult
 
@@ -125,6 +126,10 @@ func ServeWith(t *twin.Twin, addr string, static http.Handler, o ServeOptions) (
 		return nil, err
 	}
 	s.srv = &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second}
+	// an event stream never ends by itself, and Shutdown waits for every response
+	closing, end := context.WithCancel(context.Background())
+	s.closing = closing.Done()
+	s.srv.RegisterOnShutdown(end)
 	go s.srv.Serve(l)
 	return s, nil
 }
@@ -676,7 +681,7 @@ func (s *Server) leaveStream(client string, st *clientStream) {
 }
 
 // stream sends the twin's events as server-sent events until the client goes, or until an apply
-// restarts the estate (the client reconnects to the new one).
+// restarts the estate (the client reconnects to the new one) or the server shuts down.
 func (s *Server) stream(w http.ResponseWriter, r *http.Request, t *twin.Twin, gen chan struct{}, filter func(schema.Event) bool) {
 	fl, ok := w.(http.Flusher)
 	if !ok {
@@ -702,9 +707,23 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, t *twin.Twin, ge
 	// a comment line now and then keeps a quiet stream open through a proxy's idle timeout
 	keep := time.NewTicker(streamKeepAlive)
 	defer keep.Stop()
+	send := func(ev schema.Event) {
+		if !filter(ev) {
+			return
+		}
+		b, _ := json.Marshal(ev)
+		fmt.Fprintf(w, "id: %d\ndata: %s\n\n", ev.Seq, b)
+		fl.Flush()
+	}
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-s.closing:
+			// what is already queued still goes out: the last events are why someone follows
+			for n := len(ch); n > 0; n-- {
+				send(<-ch)
+			}
 			return
 		case <-gen:
 			return
@@ -720,12 +739,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, t *twin.Twin, ge
 			if !ok {
 				return
 			}
-			if !filter(ev) {
-				continue
-			}
-			b, _ := json.Marshal(ev)
-			fmt.Fprintf(w, "id: %d\ndata: %s\n\n", ev.Seq, b)
-			fl.Flush()
+			send(ev)
 		}
 	}
 }
