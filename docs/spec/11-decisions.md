@@ -1188,7 +1188,9 @@ the host is a `vm` host, the stand-in connects to the volume's NVMe/TCP target a
 userspace NVMe/TCP host, `internal/substrate/nvmetcp`) and serves that namespace over NBD
 (`internal/substrate/nbd`) to a QEMU NVMe controller hot-plugged into one of the host's spare root
 ports, with the function's serial: the host's guest reads and writes the storage system's volume
-through an NVMe drive, as SNAP presents a remote volume. Each NVMe/TCP command is bounded, and a
+through an NVMe drive, as SNAP presents a remote volume. A write that fits the command capsule the
+target reports (IOCCSZ; 16 KiB of data at Linux's) carries its data in it, a larger one's data goes
+when the target asks for it. Each NVMe/TCP command is bounded, and a
 session whose connection breaks (the node restarted) is dialled again on the next I/O; a volume a
 function presents cannot be deleted until it is detached. **Why:** DOCA SNAP is NVIDIA's binary on
 the BlueField's emulation hardware, which a QEMU Arm cannot run (the deep dive's 5.3). **Not

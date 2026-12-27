@@ -128,6 +128,27 @@ func TestVMDPUEmulatedVolume(t *testing.T) {
 	if err != nil || strings.Fields(back)[0] != strings.Fields(sum)[0] {
 		t.Fatalf("read back in the host: %q %v", back, err)
 	}
+	// direct writes, which reach the target at their own size (the write above is merged into one):
+	// each alone, then 16 at once; every one reads back, and the volume on its node holds the same
+	for i, n := range []int{512, 4096, 8192, 16384, 20480, 131072} {
+		start := time.Now()
+		at := 32 << 20 * (i + 1) / n // each size in its own 32 MiB, counted in its own blocks
+		sum, err := run(host, fmt.Sprintf(`set -e; D=/dev/%s N=%d A=%d
+dd if=/dev/urandom of=/tmp/w bs=$N count=17 2>/dev/null
+dd if=/tmp/w of=$D bs=$N count=1 seek=$A oflag=direct 2>/dev/null
+p=; for k in $(seq 16); do dd if=/tmp/w of=$D bs=$N count=1 skip=$k seek=$((A+k)) oflag=direct 2>/dev/null & p="$p $!"; done
+for k in $p; do wait $k; done
+dd if=$D of=/tmp/r bs=$N count=17 skip=$A iflag=direct 2>/dev/null
+cmp /tmp/w /tmp/r; md5sum < /tmp/w`, dev, n, at))
+		if err != nil {
+			t.Fatalf("direct writes of %d bytes in the host, after %s: %q %v", n, time.Since(start), sum, err)
+		}
+		there, err := run(vol.Home, fmt.Sprintf("sync; dd if=/pool/vol/vol1.img bs=%d skip=%d count=17 2>/dev/null | md5sum", n, at))
+		if err != nil || strings.Fields(there)[0] != strings.Fields(sum)[0] {
+			t.Fatalf("direct writes of %d bytes: the volume on %s holds %q, the host wrote %q (%v)", n, vol.Home, there, sum, err)
+		}
+		t.Logf("17 direct writes of %d bytes and their check: %s", n, time.Since(start))
+	}
 	// what a node restart leaves: the volume's image in the pool, its nvmet subsystem gone and
 	// the DPU's connection to it dropped; the node serves it again and the stand-in reconnects
 	c := "/sys/kernel/config/nvmet"
