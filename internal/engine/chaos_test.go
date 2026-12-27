@@ -83,3 +83,33 @@ func TestALongStepHoldsSeveralFaultsOfADevice(t *testing.T) {
 		}
 	}
 }
+
+// However high a rate is asked for, a tick of the wall clock draws about one fault per device, the
+// most it did before the rate held at every step: a tick ends, and the twin goes on.
+func TestAnAbsurdChaosRateDoesNotStopTheTwin(t *testing.T) {
+	const fault = "generic/bmc/reset"
+	e := virtualNVL(t)
+	on, err := e.FaultTargets("**", fault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := e.SetChaos(1e300, []string{fault}); got != maxChaosRate {
+		t.Errorf("rate %g in force, want %d", got, maxChaosRate)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.chaos(500 * time.Millisecond)
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("a tick has not ended after 30 s")
+	}
+	got := len(e.Events(0, func(ev schema.Event) bool { return ev.Kind == "fault" && ev.Source.Principal == "chaos" }))
+	if want := float64(len(on)); math.Abs(float64(got)-want) > 5*math.Sqrt(want) {
+		t.Errorf("%d faults in a tick on %d devices, want about one each", got, len(on))
+	}
+}
