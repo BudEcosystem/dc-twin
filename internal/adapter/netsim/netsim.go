@@ -529,8 +529,27 @@ func (n *Net) serveConnect(w http.ResponseWriter, r *http.Request) {
 		b, _ := buf.Peek(buf.Reader.Buffered())
 		up.Write(b)
 	}
-	go func() { io.Copy(up, conn); up.Close() }()
-	go func() { io.Copy(conn, up); conn.Close() }()
+	go func() {
+		sent := make(chan struct{})
+		go func() { defer close(sent); relayOneWay(up, conn) }()
+		relayOneWay(conn, up)
+		<-sent
+		up.Close()
+		conn.Close()
+	}()
+}
+
+// relayOneWay copies src to dst until src ends. An end of stream is passed on as one, and dst can
+// still answer: a client may finish sending before it reads (nc -N, a TLS close_notify and FIN),
+// and closing dst then would lose the answer. After an error the connection is of no more use,
+// and closing dst ends the other direction too.
+func relayOneWay(dst, src net.Conn) {
+	if _, err := io.Copy(dst, src); err == nil {
+		if c, ok := dst.(interface{ CloseWrite() error }); ok && c.CloseWrite() == nil {
+			return
+		}
+	}
+	dst.Close()
 }
 
 // Write saves the endpoint directory, routes and CA for clients (compat harnesses, the CLI).
