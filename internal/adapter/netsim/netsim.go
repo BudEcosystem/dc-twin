@@ -59,7 +59,7 @@ type Net struct {
 	// L2 is the TAP substrate when spec.adapters.network.substrate is tap (nil otherwise).
 	L2 L2
 
-	halfClosedIdle time.Duration
+	halfClosedIdle time.Duration // 0: the constant (a test sets less)
 }
 
 // New creates the substrate. basePort is the first port allocated.
@@ -67,7 +67,7 @@ func New(stateDir string, basePort int) (*Net, error) {
 	if basePort == 0 {
 		basePort = 24000
 	}
-	n := &Net{BindIP: "127.0.0.1", next: basePort, Endpoints: map[string]map[string]string{}, routes: map[string]string{}, stateDir: stateDir, halfClosedIdle: halfClosedIdle}
+	n := &Net{BindIP: "127.0.0.1", next: basePort, Endpoints: map[string]map[string]string{}, routes: map[string]string{}, stateDir: stateDir}
 	if err := n.loadOrCreateCA(); err != nil {
 		return nil, err
 	}
@@ -532,7 +532,11 @@ func (n *Net) serveConnect(w http.ResponseWriter, r *http.Request) {
 		b, _ := buf.Peek(buf.Reader.Buffered())
 		up.Write(b)
 	}
-	go relayBothWays(conn, up, n.halfClosedIdle)
+	idle := n.halfClosedIdle
+	if idle == 0 {
+		idle = halfClosedIdle
+	}
+	go relayBothWays(conn, up, idle)
 }
 
 // halfClosedIdle is how long the site gateway keeps a tunnel one side of which has finished
