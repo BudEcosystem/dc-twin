@@ -54,12 +54,12 @@ func (s *subscribers) remove(id int) {
 	}
 }
 
-// way is the paths whose subscribers get an event at a path.
-func (s *subscribers) way(path string) iter.Seq[string] {
+// from is where the way up an event's path starts.
+func (s *subscribers) from(path string) string {
 	if len(s.under) == 1 && s.under[""] != nil {
-		return upward("") // nobody asked for less than everything: nothing to look up on the way
+		return "" // nobody asked for less than everything: nothing to look up on the way
 	}
-	return upward(path)
+	return path
 }
 
 // send hands an event to the subscribers of its path and of each path that is under.
@@ -71,7 +71,7 @@ func (s *subscribers) send(ev *schema.Event) {
 			select {}
 		}
 	}
-	for path := range s.way(ev.Path) {
+	for path := range upward(s.from(ev.Path)) {
 		for id, ch := range s.under[path] {
 			select {
 			case ch <- *ev:
@@ -89,7 +89,7 @@ func (s *subscribers) send(ev *schema.Event) {
 // also looks for a subscriber that is missed.
 func (s *subscribers) check(ev *schema.Event) string {
 	var found, want []int
-	for path := range s.way(ev.Path) {
+	for path := range upward(s.from(ev.Path)) {
 		for id := range s.under[path] {
 			found = append(found, id)
 		}
