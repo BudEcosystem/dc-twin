@@ -189,6 +189,14 @@ type HostPortConfig struct {
 	Log    *slog.Logger
 }
 
+// gatewayQueue is how many packets a gateway's stack may have waiting for its link (a guest's
+// cable, or the site network's). A full queue drops, as a switch's does; it never makes the
+// sender wait. Netstack takes a drop here badly: it often repairs one segment per 200 ms timeout,
+// so the queue has to hold what a guest's parallel downloads have in flight (512 did not hold
+// eight). A queue takes memory for the packets in it: about none idle, tens of MB when a guest
+// stops reading in the middle of large downloads.
+const gatewayQueue = 16384
+
 // HostPort is a host NIC's switch port, segment gateway and router.
 type HostPort struct {
 	cfg  HostPortConfig
@@ -253,7 +261,7 @@ func NewHostPort(cab Cable, cfg HostPortConfig) (*HostPort, error) {
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, icmp.NewProtocol4},
 	})
-	hp.link = channel.New(512, 1500, "")
+	hp.link = channel.New(gatewayQueue, 1500, "")
 	if terr := hp.st.CreateNIC(hostNIC, ethernet.New(hp.link)); terr != nil {
 		return nil, fmt.Errorf("%s: gateway NIC: %s", cfg.Ref, terr)
 	}
