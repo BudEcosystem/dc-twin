@@ -10,16 +10,20 @@ FROM --platform=$BUILDPLATFORM golang:1.26 AS build
 ARG TARGETOS TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
+# the modules and Go's build cache stay on the builder between builds, outside the image, so a build
+# after a change compiles what changed; each step mounts what it needs, a step without finds neither
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY cmd cmd
 COPY internal internal
 COPY packs packs
 COPY stacks stacks
 COPY policies policies
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /out/dctwin ./cmd/dctwin
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /out/dctwin ./cmd/dctwin
 # the day-0 programs a factory switch runs (18), which the chart's tap substrate copies out to the
 # Docker host beside the twin; not beside dctwin, whose directory is not the Docker host's
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /out/day0/dctwin-day0 ./cmd/dctwin-day0
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /out/day0/dctwin-day0 ./cmd/dctwin-day0
 # the state and assets directories, owned by the nonroot user the image runs as
 RUN mkdir -p /out/var/lib/dctwin/state /out/var/lib/dctwin/assets
 
