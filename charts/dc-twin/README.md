@@ -221,6 +221,23 @@ sysctls and the hostname are `options`. A named volume (`options: [-v, <name>:<p
 the engine's store across pods; containers are not: each pod starts the tooling again, and the
 twin cables it again at `up`. values.yaml has NVIDIA Config Manager's edge as an example.
 
+## The event log's size
+
+The event log shares the state volume (`state.sizeLimit`) with the twin's other files. The chart
+runs `dctwin up` with `--log-max` at half of the volume, at most 2 GiB, and `--log-segment` at an
+eighth of that. The log goes over `--log-max` by up to one segment before it drops its oldest one,
+so with the defaults (2Gi) it stays under about 1.13 GiB and leaves the rest free.
+
+A larger `sizeLimit` gives the log more, up to its 2 GiB; estates with `vm` guests want one for the
+guests' disks. For another split, name it: your `extraArgs` come last and win.
+
+```yaml
+state: { sizeLimit: 10Gi }
+extraArgs: [--log-max=8G, --log-segment=256M]   # keep --log-max plus one segment below sizeLimit
+```
+
+With `sizeLimit: null` or `0` the volume has no limit, and the log keeps dctwin's own default, 2 GiB.
+
 ## Values
 
 | Value | Default | |
@@ -236,7 +253,7 @@ twin cables it again at `up`. values.yaml has NVIDIA Config Manager's edge as an
 | `gateway.port`, `gateway.service.type`, `gateway.service.port` | `3128`, `ClusterIP`, `3128` | `NodePort` or `LoadBalancer` reach it from outside the cluster |
 | `assets.fetch` | `true` | Run `dctwin assets fetch` in an init container |
 | `assets.persistence.enabled`, `.size`, `.storageClass`, `.existingClaim` | `true`, `1Gi`, default class | Where the assets are kept; disabled, they are fetched on every start |
-| `state.sizeLimit` | `2Gi` | The state directory's emptyDir: the event log and an apply's file |
+| `state.sizeLimit` | `2Gi` | The state directory's emptyDir: the event log, BMC settings, judgements, an apply's file, `vm` guests' disks. Kubernetes evicts the pod if it goes over, and the twin starts anew. The event log keeps to half of it, at most 2 GiB; [another split](#the-event-logs-size) |
 | `allowTCG`, `extraArgs`, `extraEnv` | | More for `dctwin up` |
 | `resources` | requests 100m, 256Mi | `mixed-hall` (354 devices) idles at about 140 MiB |
 | `startupProbe`, `readinessProbe`, `livenessProbe` | | Each runs `dctwin status` in the container |

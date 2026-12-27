@@ -200,6 +200,9 @@ spec:
             {{- if .Values.allowTCG }}
             - --allow-tcg
             {{- end }}
+            {{- with include "dc-twin.logArgs" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- range .Values.extraArgs }}
             - {{ . | quote }}
             {{- end }}

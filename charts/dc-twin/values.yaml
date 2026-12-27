@@ -179,7 +179,10 @@ assets:
 
 # The state directory (the event log, control.json, an apply's <estate>.applied.yaml) is an
 # emptyDir: a new pod is a new twin, started from the chart's estate. Export a design you want to
-# keep and put it in estate.file.
+# keep and put it in estate.file. Kubernetes evicts a pod whose emptyDir goes over its sizeLimit,
+# so the event log gets half of it, at most 2 GiB (--log-max, in segments of an eighth of that),
+# and the rest is for the other files: BMC settings, judgements, the disks of vm guests. For another
+# split, put your own --log-max in extraArgs, and leave room above it for one --log-segment.
 state:
   sizeLimit: 2Gi
 
