@@ -189,6 +189,14 @@ type HostPortConfig struct {
 	Log    *slog.Logger
 }
 
+// gatewayQueue is how many packets a gateway's stack may have waiting for its link (a guest's
+// cable, or the site network's). A full queue drops, as a switch's does; it never makes the
+// sender wait. Netstack takes a drop here badly: it often repairs one segment per 200 ms timeout,
+// so the queue has to hold what a guest's parallel downloads have in flight (512 did not hold
+// eight). A queue takes memory for the packets in it: about none idle, tens of MB when a guest
+// stops reading in the middle of large downloads.
+const gatewayQueue = 16384
+
 // HostPort is a host NIC's switch port, segment gateway and router.
 type HostPort struct {
 	cfg  HostPortConfig
@@ -225,14 +233,6 @@ type udpFlow struct {
 }
 
 const hostNIC tcpip.NICID = 1
-
-// gatewayQueue is how many packets a gateway's stack may have waiting for its link (a guest's
-// cable, or the site network's). A full queue drops, as a switch's does; it never makes the
-// sender wait. Netstack takes a drop here badly: it often repairs one segment per 200 ms timeout,
-// so the queue has to hold what a guest's parallel downloads have in flight (512 did not hold
-// eight). A queue takes memory for the packets in it: about none idle, tens of MB when a guest
-// stops reading in the middle of large downloads.
-const gatewayQueue = 16384
 
 // NewHostPort starts a host port on a cable (the NIC's frames). The gateway goes live when the
 // port is plugged into its segment's relay, which names it.
