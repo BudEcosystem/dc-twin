@@ -95,6 +95,115 @@ func (l *lockstep) sameMachinery(t *testing.T) {
 	}
 }
 
+// wallClock is the loop of Start for a test: the clock moves by its 100 ms, with a tick at every
+// fifth step. Between steps a stack polls, on both engines alike, which must hide no change.
+type wallClock struct {
+	at    time.Time
+	steps int
+	step  func(e *Engine, now time.Time, tick time.Duration) []func()
+}
+
+func (w *wallClock) run(e *Engine, d time.Duration) error {
+	if w.at.IsZero() {
+		w.at = e.now
+	}
+	for end := w.at.Add(d); w.at.Before(end); {
+		w.at = w.at.Add(100 * time.Millisecond)
+		w.steps++
+		tick := time.Duration(0)
+		if w.steps%5 == 0 {
+			tick = 500 * time.Millisecond
+		}
+		for _, h := range w.step(e, w.at, tick) {
+			h()
+		}
+		if w.steps%7 == 0 {
+			d := e.M.Devices[w.steps%len(e.M.Devices)]
+			e.LogRead(Request{Path: d.Path, Canonical: "health.read", Protocol: "redfish", Method: "GET"}, 200)
+		}
+	}
+	return nil
+}
+
+// deriveEveryTick is clockStep as it was when every tick derived: what clockStep must equal.
+func deriveEveryTick(e *Engine, now time.Time, tick time.Duration) []func() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.now = now.UTC()
+	e.runDue()
+	if tick > 0 {
+		e.tick(tick)
+	}
+	hooks := e.pendingHooks
+	e.pendingHooks = nil
+	return hooks
+}
+
+// The wall clock's ticks commit exactly what deriving at every one commits, at the same tick, and
+// leave the same state: on every example estate, with each fault of the catalogues left active
+// until everything has settled and then cleared, and with random acts, faults piling up, chaos on
+// (seed 0) and off (seed 1), and reads logged all the while.
+func TestTheWallClockEqualsDerivingAtEveryTick(t *testing.T) {
+	estates, _ := filepath.Glob("../../examples/estates/*.yaml")
+	if len(estates) == 0 {
+		t.Fatal("no example estates")
+	}
+	for _, estate := range estates {
+		t.Run(strings.TrimSuffix(filepath.Base(estate), ".yaml"), func(t *testing.T) {
+			t.Parallel()
+			l, marked, full := newAdvanceLockstep(t, estate, 0.02)
+			l.advanceMarked = (&wallClock{step: (*Engine).clockStep}).run
+			l.advanceFull = (&wallClock{step: deriveEveryTick}).run
+			rng := rand.New(rand.NewSource(1))
+			l.settle = func() time.Duration { return 6 * time.Second }
+			l.everyFault(t)
+			l.sameMachinery(t)
+			l.settle = func() time.Duration { return time.Duration(rng.Intn(20000)) * time.Millisecond }
+			for seed := range int64(2) {
+				l.randomActs(t, seed, 40)
+				l.sameMachinery(t)
+			}
+			// a drawn fault that moves sensors, which nothing but the next tick follows
+			l.do(t, "chaos of every fault", func(e *Engine) error { e.SetChaos(1, slices.Sorted(maps.Keys(e.Reg.Faults))); return nil })
+			for range 10 {
+				l.advance(t, time.Minute)
+				l.sameMachinery(t)
+			}
+			if *marked >= *full {
+				t.Errorf("%d roll-ups, and %d deriving at every tick: nothing was skipped, so nothing was tested", *marked, *full)
+			}
+			t.Logf("%d acts, %d roll-ups, %d deriving at every tick", l.acts, *marked, *full)
+		})
+	}
+}
+
+// Work, not time: a quiet hour on the wall clock derives nothing, whoever reads, and anything that
+// takes the lock for writing derives at the next tick. Before, each of an hour's 7,200 ticks did.
+func TestAQuietWallClockDerivesNothing(t *testing.T) {
+	e := mixedHall(t)
+	derived := 0
+	e.rolling = func() { derived++ }
+	clock := &wallClock{step: (*Engine).clockStep}
+	hour := func() int {
+		derived = 0
+		_ = clock.run(e, time.Hour)
+		return derived / 2 // a derive rolls up the devices, then the domains
+	}
+	hour() // the estate settles
+	if n := hour(); n != 0 {
+		t.Errorf("a quiet hour derived %d times", n)
+	}
+	e.SetChaos(1e-9, []string{"generic/bmc/reset"})
+	if n := hour(); n != 1 {
+		t.Errorf("an hour of chaos that hit nothing derived %d times, want once for asking for it", n)
+	}
+	e.Seed(e.M.Devices[0].Path, "test", func(*model.Device) {})
+	derived = 0
+	if _ = clock.run(e, 500*time.Millisecond); derived != 2 {
+		t.Errorf("the first tick after a write rolled up %d times, want a derive's 2", derived)
+	}
+}
+
 // Advance commits exactly what ticking at every step commits, and leaves the same state, on every
 // example estate: with each fault of the catalogues left active until everything has settled and
 // then cleared, and with random acts between advances from a millisecond to half an hour, faults piling

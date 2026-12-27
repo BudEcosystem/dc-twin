@@ -29,11 +29,10 @@ type lockstep struct {
 	marked, full *Engine
 	seen         uint64
 	acts         int
-	// advanceFull is how the full engine's clock moves, and settle how much longer than usual each
-	// advance is; by default as the marked one's, and no longer
-	advanceFull func(*Engine, time.Duration) error
-	settle      func() time.Duration
-	fields      map[string]int // the state events seen, by field
+	// how each engine's clock moves, by default Advance, and how much longer than usual each advance is
+	advanceMarked, advanceFull func(*Engine, time.Duration) error
+	settle                     func() time.Duration
+	fields                     map[string]int // the state events seen, by field
 }
 
 // newLockstep brings up both engines; a timeScale of 0 is the estate's own.
@@ -81,7 +80,7 @@ func newLockstep(t *testing.T, estate string, timeScale float64) *lockstep {
 		e.stale.everything()
 		return e
 	}
-	l := &lockstep{marked: up(), full: up(), fields: map[string]int{}, advanceFull: (*Engine).Advance}
+	l := &lockstep{marked: up(), full: up(), fields: map[string]int{}, advanceMarked: (*Engine).Advance, advanceFull: (*Engine).Advance}
 	l.full.rolling = l.full.stale.everything
 	return l
 }
@@ -129,7 +128,7 @@ func (l *lockstep) advance(t *testing.T, d time.Duration) {
 		if e == l.full {
 			return l.advanceFull(e, d)
 		}
-		return e.Advance(d)
+		return l.advanceMarked(e, d)
 	})
 }
 

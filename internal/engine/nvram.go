@@ -361,15 +361,14 @@ func (e *Engine) nvramLoop() {
 		if time.Now().Before(next) {
 			continue
 		}
+		if !e.nvramToFold() {
+			continue
+		}
 		e.mu.Lock()
 		s, start := e.nvram, time.Now()
-		todo := s != nil && (s.size > 0 || s.behind)
 		folded := e.foldNVRAM()
 		took := time.Since(start)
 		e.mu.Unlock()
-		if !todo {
-			continue
-		}
 		if folded {
 			if err := syncNVRAM(s.dir); err != nil && !unsynced {
 				unsynced = true
@@ -378,6 +377,14 @@ func (e *Engine) nvramLoop() {
 		}
 		next = time.Now().Add(min(max(nvramEvery, 50*took), 5*nvramEvery))
 	}
+}
+
+// nvramToFold reports whether the journal has changes bmc-nvram.json does not. It only reads: this
+// is asked ten times a second, and taking the lock for writing would have every tick derive.
+func (e *Engine) nvramToFold() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.nvram != nil && (e.nvram.size > 0 || e.nvram.behind)
 }
 
 // syncNVRAM makes bmc-nvram.json, and its name in dir, outlive a power loss.
