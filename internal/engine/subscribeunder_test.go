@@ -45,7 +45,7 @@ func TestASubscriberIsHandedOnlyItsPathsEvents(t *testing.T) {
 // None is left behind.
 func TestSubscribersOfOnePathThroughAStorm(t *testing.T) {
 	e := mixedHall(t)
-	before := subscribers(e)
+	before := countSubscribers(e)
 	const buf, each, writers = 4, 3000, 4
 	paths := []string{"p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"}
 	stuck, unread := e.SubscribeUnder("p0", buf)
@@ -138,7 +138,7 @@ func TestSubscribersOfOnePathThroughAStorm(t *testing.T) {
 		t.Errorf("the subscriber that did not read holds %d events, want %d", n, buf)
 	}
 	e.Unsubscribe(stuck)
-	if n := subscribers(e); n != before {
+	if n := countSubscribers(e); n != before {
 		t.Errorf("%d subscribers are left, want %d", n, before)
 	}
 }
@@ -170,10 +170,10 @@ func TestResubscribeUnderSaysWhatMayBeLost(t *testing.T) {
 	}
 }
 
-func subscribers(e *Engine) (n int) {
+func countSubscribers(e *Engine) (n int) {
 	e.subMu.Lock()
 	defer e.subMu.Unlock()
-	for _, subs := range e.subs {
+	for _, subs := range e.subs.under {
 		n += len(subs)
 	}
 	return n
@@ -203,5 +203,71 @@ func TestUpwardIsUnder(t *testing.T) {
 				t.Fatalf("going up %q comes by %q %d times; is it under it: %v", p, top, by[top], want)
 			}
 		}
+	}
+}
+
+// Those who subscribe to everything get every event, whatever its path, in the log's order, and one
+// that does not read holds the first that fitted and is dropped at the next.
+func TestSubscribersOfEverythingGetEverything(t *testing.T) {
+	e := mixedHall(t)
+	since := e.Seq()
+	const buf = 1000
+	var all []<-chan schema.Event
+	for range 5 {
+		_, ch := e.Subscribe(20000)
+		all = append(all, ch)
+	}
+	_, slow := e.Subscribe(buf)
+	for i, d := range e.M.Devices {
+		for _, p := range []string{d.Path, d.Path + "/part", d.Path + ":port", d.Path + "/", "", "/", "elsewhere"} {
+			e.Commit(schema.Event{Kind: "observe", Path: p})
+			if i%50 == 0 {
+				e.LogRead(Request{Path: p, Canonical: "inventory.read", Source: user}, 200)
+			}
+		}
+	}
+	if err := e.SetFeed("A", false, user); err != nil {
+		t.Fatal(err)
+	}
+	log := e.Events(since, nil)
+	for n, ch := range all {
+		if len(ch) != len(log) {
+			t.Fatalf("subscriber %d was handed %d events of %d", n, len(ch), len(log))
+		}
+		for _, want := range log {
+			if ev := <-ch; ev.Seq != want.Seq || ev.Path != want.Path {
+				t.Fatalf("subscriber %d got event %d at %s, want %d at %s", n, ev.Seq, ev.Path, want.Seq, want.Path)
+			}
+		}
+	}
+	n := 0
+	for i := range len(log) {
+		ev, open := <-slow
+		if !open {
+			break
+		}
+		if ev.Seq != log[i].Seq {
+			t.Fatalf("the slow subscriber got event %d, want %d", ev.Seq, log[i].Seq)
+		}
+		n++
+	}
+	if len(log) <= buf || n != buf {
+		t.Errorf("the slow subscriber holds %d of %d events, want the first %d", n, len(log), buf)
+	}
+}
+
+// The check that runs in every test (subscribers.check) sees a subscriber that is missed, and one
+// that is handed another's event.
+func TestTheCheckSeesAMissedSubscriber(t *testing.T) {
+	s := newSubscribers()
+	s.add("a/b", 1, make(chan schema.Event, 1))
+	at, other := schema.Event{Path: "a/b:c"}, schema.Event{Path: "a/bc"}
+	if w := s.check(at) + s.check(other); w != "" {
+		t.Fatalf("nothing is wrong yet, and it says %s", w)
+	}
+	s.under["a/bc"] = s.under["a/b"]
+	delete(s.under, "a/b")
+	if s.check(at) == "" || s.check(other) == "" {
+		t.Error("the subscriber is where it does not belong, and the check does not say so")
 	}
 }
