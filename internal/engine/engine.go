@@ -39,7 +39,7 @@ type Engine struct {
 	events []schema.Event // retained window
 	retain int
 	log    *eventLog // the committed log on disk, within its retention (eventlog.go)
-	subs   map[int]chan schema.Event
+	subs   subscribers
 	subSeq int
 	subMu  sync.Mutex
 
@@ -96,7 +96,7 @@ type anchor struct {
 // New creates an engine over a compiled model. logPath may be empty.
 func New(m *model.Model, reg *pack.Registry, logPath string) (*Engine, error) {
 	e := &Engine{M: m, Reg: reg, virtual: m.Clock == "virtual", scale: m.Estate.Spec.TimeScale,
-		cancelled: map[uint64]bool{}, retain: 200000, subs: map[int]chan schema.Event{},
+		cancelled: map[uint64]bool{}, retain: 200000, subs: newSubscribers(),
 		health: map[string]string{}, sensorSt: map[string]string{}, anchors: map[string]anchor{},
 		domains: map[string]string{}, flowLost: map[string]time.Time{}, rng: rand.New(rand.NewSource(m.Seed)),
 		stop: make(chan struct{}), transition: map[string]uint64{}, fwTasks: map[string][]fwTask{},
@@ -399,15 +399,7 @@ func (e *Engine) commit(ev schema.Event) uint64 {
 		e.incidents = append(e.incidents, ev)
 	}
 	e.subMu.Lock()
-	for id, ch := range e.subs {
-		select {
-		case ch <- ev:
-		default:
-			// a subscriber that cannot keep up is dropped rather than slowing the engine
-			close(ch)
-			delete(e.subs, id)
-		}
-	}
+	e.subs.send(&e.events[len(e.events)-1])
 	e.subMu.Unlock()
 	return ev.Seq
 }
@@ -449,21 +441,30 @@ func (e *Engine) Commit(ev schema.Event) uint64 {
 
 // Subscribe returns a channel of committed events from now on.
 func (e *Engine) Subscribe(buf int) (int, <-chan schema.Event) {
+	return e.SubscribeUnder("", buf)
+}
+
+// SubscribeUnder is Subscribe for the events at a path and under it: a device's, its components',
+// its ports' and those of a device in it. It is for subscribers there are many of: a commit wakes
+// everyone it hands an event to while it holds the engine's lock, and does not look at the others.
+func (e *Engine) SubscribeUnder(path string, buf int) (int, <-chan schema.Event) {
 	e.subMu.Lock()
 	defer e.subMu.Unlock()
-	e.subSeq++
 	ch := make(chan schema.Event, buf)
-	e.subs[e.subSeq] = ch
-	return e.subSeq, ch
+	return e.subscribe(path, ch), ch
+}
+
+// subscribe adds a subscriber; the caller holds subMu.
+func (e *Engine) subscribe(path string, ch chan schema.Event) int {
+	e.subSeq++
+	e.subs.add(path, e.subSeq, ch)
+	return e.subSeq
 }
 
 func (e *Engine) Unsubscribe(id int) {
 	e.subMu.Lock()
 	defer e.subMu.Unlock()
-	if ch, ok := e.subs[id]; ok {
-		close(ch)
-		delete(e.subs, id)
-	}
+	e.subs.remove(id)
 }
 
 // Resubscribe is Subscribe for a subscriber the engine dropped for falling behind (its channel
@@ -473,21 +474,32 @@ func (e *Engine) Unsubscribe(id int) {
 // The events come from the retained window; if some have left it already, that is an incident in
 // source's name and lost is true: the subscriber must look at the state as it is instead.
 func (e *Engine) Resubscribe(source string, last uint64, buf int) (id int, events <-chan schema.Event, lost bool) {
+	return e.ResubscribeUnder("", source, last, buf)
+}
+
+// ResubscribeUnder is Resubscribe for a subscriber of SubscribeUnder. It cannot tell whether an
+// event that has left the window was under the path, and says that it was.
+func (e *Engine) ResubscribeUnder(path, source string, last uint64, buf int) (id int, events <-chan schema.Event, lost bool) {
 	e.mu.RLock() // no commit falls between the window and the subscription
 	missed := e.events[sort.Search(len(e.events), func(i int) bool { return e.events[i].Seq > last }):]
 	ch := make(chan schema.Event, 2*buf)
-	for _, ev := range missed[:min(len(missed), buf)] {
-		ch <- ev
+	more := false // whether it is further behind than buf
+	for i := range missed {
+		if !under(missed[i].Path, path) {
+			continue
+		}
+		if more = len(ch) == buf; more {
+			break
+		}
+		ch <- missed[i]
 	}
-	e.subMu.Lock()
-	e.subSeq++
-	id = e.subSeq
-	if len(missed) > buf {
+	if more {
 		close(ch)
 	} else {
-		e.subs[id] = ch
+		e.subMu.Lock()
+		id = e.subscribe(path, ch)
+		e.subMu.Unlock()
 	}
-	e.subMu.Unlock()
 	e.mu.RUnlock()
 	if len(missed) > 0 && missed[0].Seq > last+1 {
 		lost = true

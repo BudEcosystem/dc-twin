@@ -498,7 +498,8 @@ func (b *bmc) serveSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(200)
 	fl.Flush()
-	id, ch := b.a.eng.Subscribe(1024)
+	// a stack may hold a stream open on every BMC: each gets only its own BMC's events
+	id, ch := b.a.eng.SubscribeUnder(b.dev.Path, 1024)
 	defer func() { b.a.eng.Unsubscribe(id) }()
 	var last uint64
 	ping := time.NewTicker(15 * time.Second)
@@ -516,13 +517,13 @@ func (b *bmc) serveSSE(w http.ResponseWriter, r *http.Request) {
 		case ev, ok := <-ch:
 			if !ok { // dropped for falling behind the log
 				var lost bool
-				if id, ch, lost = b.a.eng.Resubscribe("redfish", last, 1024); lost {
+				if id, ch, lost = b.a.eng.ResubscribeUnder(b.dev.Path, "redfish", last, 1024); lost {
 					return // the client connects again, and knows it must read the state again
 				}
 				continue
 			}
 			last = ev.Seq
-			if ev.Kind == "request" || !b.touches(ev) {
+			if ev.Kind == "request" {
 				continue
 			}
 			data, _ := jsonMarshal(b.eventPayload(ev))
