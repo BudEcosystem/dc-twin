@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/BudEcosystem/dc-twin/internal/adapter"
@@ -50,9 +51,11 @@ type Server struct {
 	// Down is closed when a client asks the estate to come down.
 	Down chan struct{}
 	// Restart, when set, lets POST /v1/estate/apply bring the estate down and up again on a
-	// changed file. T is swapped under mu; requests hold mu for reading.
+	// changed file. T is swapped under mu; requests hold mu for reading, but never while their
+	// client sends or takes anything (held.go).
 	Restart Restarter
 	mu      sync.RWMutex
+	plain   atomic.Int64 // bytes of large responses held uncompressed
 
 	crit       criticState
 	genMu      sync.Mutex
@@ -127,7 +130,21 @@ func (s *Server) Close() {
 	_ = s.srv.Shutdown(ctx)
 }
 
+// ServeHTTP answers a request of the control API or for the console's files. An API response is sent
+// once serve has returned, and so with no lock held; the event stream and the files are written as
+// they come, under none.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !strings.HasPrefix(r.URL.Path, "/v1/") || r.URL.Path == "/v1/events/stream" && r.Method == http.MethodGet {
+		s.serve(w, r)
+		return
+	}
+	h := &held{ResponseWriter: w, plain: &s.plain}
+	defer h.release()
+	s.serve(h, r)
+	h.send()
+}
+
+func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	// compressed for a client that accepts it, but the event stream, which flushes event by event
 	if r.URL.Path != "/v1/events/stream" && r.Header.Get("Range") == "" && acceptsGzip(r) {
 		gw := &gzipResponse{ResponseWriter: w}
@@ -153,6 +170,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusUnauthorized, "a valid estate token is required")
 		return
 	}
+	// the body is read before the lock, and before asking whether the estate is restarting, which it
+	// may have begun to while the body came
+	var body map[string]any
+	if r.Method == http.MethodPost || r.Method == http.MethodPut {
+		data, _ := io.ReadAll(io.LimitReader(r.Body, 16<<20))
+		if strings.Contains(r.Header.Get("Content-Type"), "yaml") {
+			body = map[string]any{"_raw": string(data)}
+		} else {
+			_ = json.Unmarshal(data, &body)
+		}
+		if body == nil {
+			body = map[string]any{}
+		}
+	}
 	s.genMu.Lock()
 	restarting, gen, last := s.restarting, s.gen, s.lastApply
 	s.genMu.Unlock()
@@ -174,18 +205,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	user := schema.EventSource{Class: "user", Principal: "control-api"}
 	p := strings.TrimPrefix(r.URL.Path, "/v1")
 	q := r.URL.Query()
-	var body map[string]any
-	if r.Method == http.MethodPost || r.Method == http.MethodPut {
-		data, _ := io.ReadAll(io.LimitReader(r.Body, 16<<20))
-		if strings.Contains(r.Header.Get("Content-Type"), "yaml") {
-			body = map[string]any{"_raw": string(data)}
-		} else {
-			_ = json.Unmarshal(data, &body)
-		}
-		if body == nil {
-			body = map[string]any{}
-		}
-	}
 	str := func(k string) string { v, _ := body[k].(string); return v }
 	switch {
 	case p == "/down" && r.Method == http.MethodPost:

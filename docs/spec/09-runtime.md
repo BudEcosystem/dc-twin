@@ -132,6 +132,9 @@ dctwin down                                          # M0
   beyond loopback only when the operator says so, for a twin behind a Kubernetes Ingress
   ([D54](11-decisions.md)); OIDC for shared twins; three roles ([15](15-security.md#users-and-the-control-api)).
 - The same operations as the CLI, plus model queries by selector and snapshot export.
+- A client slow to send its request or to take its response, or one that stops, holds up no other,
+  nor an apply: the twin is in use only while a response is computed, not while the client's side
+  of it is under way.
 - **The web console** ([12](12-ui.md)) is served by the engine on the same address and is a client
   of this API and nothing else. What it needs, the API publishes first ([D16](11-decisions.md)):
 
