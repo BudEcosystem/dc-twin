@@ -108,6 +108,7 @@ type Adapter struct {
 	wg      sync.WaitGroup
 	dirty   map[*domain]bool
 	kickC   chan struct{}
+	moved   bool // a tray's site address is not in the endpoints file yet; watch's alone
 }
 
 func init() {
@@ -222,11 +223,12 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 			return err
 		}
 	}
-	a.wg.Add(1)
-	go func() { defer a.wg.Done(); a.watch(ctx) }()
+	// before watch starts, which writes the file from then on
 	if err := a.writeEndpoints(); err != nil {
 		rt.Log.Warn("nmxc: endpoints file not written", "err", err)
 	}
+	a.wg.Add(1)
+	go func() { defer a.wg.Done(); a.watch(ctx) }()
 	return nil
 }
 
@@ -411,6 +413,8 @@ func (s *trayServer) route(old, ip string) {
 	}
 }
 
+// setSite routes the BMC's address to this tray's NMX-C; the next flush writes it to the endpoints
+// file, with those of the other trays that were leased meanwhile. Only watch calls it.
 func (s *trayServer) setSite(ip string) {
 	s.mu.Lock()
 	old := s.siteIP
@@ -418,7 +422,8 @@ func (s *trayServer) setSite(ip string) {
 	s.mu.Unlock()
 	if old != ip {
 		s.route(old, ip)
-		_ = s.a.writeEndpoints()
+		s.a.moved = true
+		s.a.kick(s.d)
 	}
 }
 
@@ -514,12 +519,18 @@ func (a *Adapter) Endpoints() []Endpoint {
 	return out
 }
 
+// writeEndpoints writes the endpoints file whole or not at all: a reader sees the previous one or
+// this one, never a part.
 func (a *Adapter) writeEndpoints() error {
 	if a.rt == nil || a.rt.StateDir == "" {
 		return nil
 	}
 	b, _ := json.MarshalIndent(a.Endpoints(), "", "  ")
-	return os.WriteFile(filepath.Join(a.rt.StateDir, EndpointsFile), b, 0o644)
+	path := filepath.Join(a.rt.StateDir, EndpointsFile)
+	if err := os.WriteFile(path+".tmp", b, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(path+".tmp", path)
 }
 
 // ReadEndpoints reads the endpoints a running twin's NMX-C adapter wrote to its state directory.
@@ -721,8 +732,12 @@ func (a *Adapter) watch(ctx context.Context) {
 	}
 }
 
-// flush observes every dirty domain and notifies its subscribers of what changed.
+// flush writes the endpoints file if an address moved, observes every dirty domain and notifies
+// its subscribers of what changed.
 func (a *Adapter) flush(trays map[string]*trayServer) {
+	if a.moved {
+		a.moved = a.writeEndpoints() != nil // again at the next flush if it could not
+	}
 	a.mu.Lock()
 	dirty := a.dirty
 	a.dirty = map[*domain]bool{}
