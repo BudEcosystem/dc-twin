@@ -72,6 +72,7 @@ func newEndpointRouter(u *Uplink) *endpointRouter {
 	r.st.SetPromiscuousMode(endpointNIC, true)
 	r.st.SetSpoofing(endpointNIC, true)
 	r.st.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: endpointNIC}})
+	shortTimeWait(r.st)
 	fwd := tcp.NewForwarder(r.st, 0, 256, r.forwardTCP)
 	r.st.SetTransportProtocolHandler(tcp.ProtocolNumber, fwd.HandlePacket)
 	ctx, cancel := context.WithCancel(context.Background())

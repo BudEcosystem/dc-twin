@@ -226,6 +226,22 @@ type udpFlow struct {
 
 const hostNIC tcpip.NICID = 1
 
+// gatewayTimeWait is how long a gateway's TCP keeps a connection it closed first (TIME-WAIT).
+const gatewayTimeWait = time.Second
+
+// shortTimeWait sets it on a stack whose TCP a forwarder answers. While a connection is in
+// TIME-WAIT, netstack gives a new SYN from the same address and port only to a listening
+// endpoint. A forwarder is none, so the SYN is dropped, and a peer that reuses a source port
+// would wait out netstack's 60 s. TIME-WAIT is there for segments the network delays past the
+// connection's end. A gateway's link is a queue in memory or a stream on this host and keeps
+// frames in order, so whatever the peer sent before its new SYN arrives before it. A FIN sent
+// again after the second (our last ACK was lost) is answered with a reset; by then each side has
+// acknowledged all the other's data.
+func shortTimeWait(st *stack.Stack) {
+	tw := tcpip.TCPTimeWaitTimeoutOption(gatewayTimeWait)
+	st.SetTransportProtocolOption(tcp.ProtocolNumber, &tw)
+}
+
 // NewHostPort starts a host port on a cable (the NIC's frames). The gateway goes live when the
 // port is plugged into its segment's relay, which names it.
 func NewHostPort(cab Cable, cfg HostPortConfig) (*HostPort, error) {
@@ -248,6 +264,7 @@ func NewHostPort(cab Cable, cfg HostPortConfig) (*HostPort, error) {
 	hp.st.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: hostNIC}})
 	sack := tcpip.TCPSACKEnabled(true)
 	hp.st.SetTransportProtocolOption(tcp.ProtocolNumber, &sack)
+	shortTimeWait(hp.st)
 	fwd := tcp.NewForwarder(hp.st, 0, 256, hp.forwardTCP)
 	hp.st.SetTransportProtocolHandler(tcp.ProtocolNumber, fwd.HandlePacket)
 	if cfg.Plug != nil {
