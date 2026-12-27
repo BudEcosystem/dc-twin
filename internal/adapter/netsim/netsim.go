@@ -61,6 +61,8 @@ type Net struct {
 
 	// L2 is the TAP substrate when spec.adapters.network.substrate is tap (nil otherwise).
 	L2 L2
+
+	halfClosedIdle time.Duration // 0: the constant (a test sets less)
 }
 
 // New creates the substrate. basePort is the first port allocated.
@@ -568,8 +570,11 @@ func (n *Net) serveConnect(w http.ResponseWriter, r *http.Request) {
 		b, _ := buf.Peek(buf.Reader.Buffered())
 		up.Write(b)
 	}
-	go func() { io.Copy(up, conn); up.Close() }()
-	go func() { io.Copy(conn, up); conn.Close() }()
+	idle := n.halfClosedIdle
+	if idle == 0 {
+		idle = halfClosedIdle
+	}
+	go relayBothWays(conn, up, idle)
 }
 
 // Write saves the endpoint directory, routes and CA for clients (compat harnesses, the CLI).
