@@ -11,6 +11,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"github.com/BudEcosystem/dc-twin/internal/mokka"
+	"iter"
 	"net/http"
 	"sort"
 	"strings"
@@ -521,13 +522,28 @@ func (b *bmc) serveSSE(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// upward is a path and then each path it is under: a component's its device's and its rack's, a
+// port's its device's. The BMCs an event touches are at these, so finding them takes as many
+// lookups as the path is deep. Asking every BMC of the estate about every event held up the
+// pushes and the routes behind a feed's loss for seconds on a large one.
+func upward(path string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for i := len(path); i >= 0; i-- {
+			if (i == len(path) || path[i] == '/' || path[i] == ':') && !yield(path[:i]) {
+				return
+			}
+		}
+	}
+}
+
 // push delivers events to EventService subscriptions (best effort, as BMCs do).
 func (a *Adapter) push(ev schema.Event) {
 	if ev.Kind == "request" {
 		return
 	}
-	for _, b := range a.bmcs {
-		if !b.touches(ev) {
+	for path := range upward(ev.Path) {
+		b := a.bmcs[path]
+		if b == nil {
 			continue
 		}
 		var subs []model.Subscription
