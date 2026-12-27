@@ -337,11 +337,20 @@ func TestOEMWritesAndFactoryReset(t *testing.T) {
 	if s, _ := e.do(t, "POST", "/redfish/v1/Managers/Bluefield_BMC/Truststore/Certificates", user, pw, map[string]any{"CertificateString": pemOf(e.ca)}, nil); s != 200 {
 		t.Fatal("truststore install")
 	}
+	seq := e.tw.Engine.Seq()
 	if s, _ := e.do(t, "POST", "/redfish/v1/Managers/Bluefield_BMC/Actions/Manager.ResetToDefaults", user, pw, map[string]any{"ResetToDefaultsType": "ResetAll"}, nil); s != 200 {
 		t.Fatalf("ResetToDefaults: %d", s)
 	}
-	// the BMC reboots and comes back on its factory password, which must be changed first
-	waitFor(t, "the BMC to reboot and return", 10*time.Second, func() bool {
+	// the BMC goes down a moment after it answers, and until then it already asks for a new
+	// password, so the 403 below says it has returned only once it is known to have gone; the
+	// event log keeps that, however late this looks
+	waitFor(t, "the BMC to go down", 10*time.Second, func() bool {
+		return len(e.tw.Engine.Events(seq, func(ev schema.Event) bool {
+			return ev.Path == dpuPath && ev.State != nil && ev.State.Field == "bmc" && ev.State.To == "Unavailable"
+		})) > 0
+	})
+	// it comes back on its factory password, which must be changed first
+	waitFor(t, "the BMC to return", 10*time.Second, func() bool {
 		return e.try("GET", "/redfish/v1/Managers", user, factory) == 403
 	})
 	_, coll := e.do(t, "PATCH", "/redfish/v1/AccountService/Accounts/"+user, user, factory, map[string]any{"Password": pw}, nil)
