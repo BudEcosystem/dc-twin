@@ -59,6 +59,7 @@ type endpoint struct {
 	cancel  context.CancelFunc // the running client's; nil when none runs
 	gen     int                // bumped by every start and halt, so a client that ends knows it is current
 	lastIP  net.IP             // the address to ask for again after a BMC reboot (INIT-REBOOT)
+	ends    time.Time          // when the lease on lastIP ends
 	rng     *rand.Rand
 }
 
@@ -368,9 +369,10 @@ func leaseTimes(ack *dhcpv4.DHCPv4) (t1, t2, lease time.Duration) {
 }
 
 // run is a BMC's DHCP client from INIT to BOUND and on through its renewals. When its
-// controller goes down it falls silent and waits for the engine's OnBMCUp, which restarts it;
-// when only its link is down it waits for carrier, as a NIC's link-up restarts a client, and
-// then asks for its previous address again (INIT-REBOOT). NVOS's client runs the same way, with
+// controller loses power or is reset it falls silent and ends: the engine's OnBMCUp restarts it.
+// When only its link is down, or a fault makes the controller unavailable (which no OnBMCUp
+// ends), it waits for that to pass, as a NIC's link-up restarts a client, and then asks for its
+// previous address again (INIT-REBOOT), or for any once that lease has ended (INIT). NVOS's client runs the same way, with
 // NVOS as its controller: its tray leaving On halts it, reaching On restarts it (nvos.go).
 //
 // Every way round this loop waits: an exchange for its timers, keep for T1, a link that is down
@@ -392,8 +394,13 @@ func (ep *endpoint) run(ctx context.Context, stagger time.Duration) {
 		}
 		if errors.Is(err, errDown) {
 			if !ep.waitCarrier(ctx) {
-				return // the controller is down: OnBMCUp restarts the client
+				return // the controller has no power or is being reset: OnBMCUp restarts the client
 			}
+			ep.mu.Lock()
+			if !time.Now().Before(ep.ends) {
+				ep.lastIP = nil
+			}
+			ep.mu.Unlock()
 		} else if err != nil {
 			ep.pause(ctx)
 		}
@@ -450,23 +457,26 @@ func (ep *endpoint) keep(ctx context.Context, ack *dhcpv4.DHCPv4) (*dhcpv4.DHCPv
 	return next, nil
 }
 
-// waitCarrier waits while the controller is up but the port's link is down; false means the
-// controller itself is down (or the adapter stopped). NVOS is an NVOS endpoint's controller:
-// the tray's power-on restarts it (watchNVOS), as OnBMCUp restarts a BMC's.
+// waitCarrier waits until the endpoint may transmit again, while its port's link is down or a
+// fault holds its BMC unavailable; false means the controller itself is down (or the adapter
+// stopped). NVOS is an NVOS endpoint's controller: the tray's power-on restarts it (watchNVOS),
+// as OnBMCUp restarts a BMC's.
 func (ep *endpoint) waitCarrier(ctx context.Context) bool {
 	for {
 		if ep.a.stopped.Load() || ctx.Err() != nil {
 			return false
 		}
 		if ep.bmc {
-			if up, _, _ := ep.a.rt.Engine.BMCBehaviour(ep.dev); !up {
+			on := false
+			ep.a.rt.Engine.Read(func(*model.Model) { on = ep.dev.State.AC && ep.dev.State.BMCUp })
+			if !on {
 				return false
 			}
 		}
 		if ep.nvos && !ep.a.nvosUp(ep.dev) {
 			return false
 		}
-		if ep.a.rt.Engine.PortUp(ep.port) {
+		if ep.up() {
 			return true
 		}
 		select {
@@ -481,10 +491,10 @@ func (ep *endpoint) waitCarrier(ctx context.Context) bool {
 // the address through the site gateway); an NVOS endpoint's as a state event on its port, which
 // the NVUE adapter routes (nvosBound).
 func (ep *endpoint) bound(ack *dhcpv4.DHCPv4) {
+	t1, _, lease := leaseTimes(ack)
 	ep.mu.Lock()
-	ep.lastIP = ack.YourIPAddr
+	ep.lastIP, ep.ends = ack.YourIPAddr, time.Now().Add(lease)
 	ep.mu.Unlock()
-	t1, _, _ := leaseTimes(ack)
 	server := ""
 	if sid := ack.ServerIdentifier(); sid != nil {
 		server = sid.String()

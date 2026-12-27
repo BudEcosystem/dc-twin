@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/BudEcosystem/dc-twin/internal/adapter/netsim"
+	"github.com/BudEcosystem/dc-twin/internal/schema"
 	"github.com/insomniacslk/dhcp/dhcpv4"
 )
 
@@ -229,6 +230,46 @@ func TestWaitsEndWithTheClient(t *testing.T) {
 			if m, _, _ := p.counts(); m != n {
 				t.Errorf("%d messages after the client ended", m-n)
 			}
+		})
+	}
+}
+
+// A BMC that a fault holds unavailable while its renewal falls due leases again once the fault
+// is cleared, though its controller never lost power (no OnBMCUp comes): it asks for its address
+// while the lease still runs, and starts over once it has ended. While down it says nothing.
+func TestClientResumesAfterAnUnavailableBMC(t *testing.T) {
+	src := schema.EventSource{Class: "scenario", Principal: "test"}
+	for name, c := range map[string]struct {
+		lease     time.Duration
+		discovers int // in all, the first lease's included
+	}{
+		"within the lease":  {time.Hour, 1},
+		"the lease expired": {3 * time.Second, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ep, p := onFakePort(t, time.Second)
+			p.set(false, serve(c.lease, time.Second))
+			ep.a.startEndpoint(ep, 0)
+			waitFor(t, 5*time.Second, "a lease", func() bool { return ep.acks.Load() > 0 })
+			if _, err := ep.a.rt.Engine.Inject(ep.device, "generic/bmc/unreachable", nil, "hang", src); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(200 * time.Millisecond) // an exchange under way ends
+			acks := ep.acks.Load()
+			before, _, _ := p.counts()
+			time.Sleep(4 * time.Second) // past T1, and past the end of the short lease
+			if n, _, _ := p.counts(); n != before {
+				t.Errorf("%d messages from an unavailable BMC", n-before)
+			}
+			if _, err := ep.a.rt.Engine.Clear("hang", "", src); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, 5*time.Second, "an ACK once the BMC is back", func() bool { return ep.acks.Load() > acks })
+			if _, d, _ := p.counts(); d != c.discovers {
+				t.Errorf("%d DISCOVERs, want %d", d, c.discovers)
+			}
+			acks = ep.acks.Load()
+			waitFor(t, 5*time.Second, "the renewal after it", func() bool { return ep.acks.Load() > acks })
 		})
 	}
 }
