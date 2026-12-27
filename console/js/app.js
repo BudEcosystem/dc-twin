@@ -91,7 +91,7 @@ window.TC = window.TC || {};
     // coasting after an orbit release: the goal keeps turning, slowing down
     if (S.dragging !== 'orbit' && (Math.abs(cam.vz) > 0.002 || Math.abs(cam.vx) > 0.002)) {
       g.rz += cam.vz * dt; g.rx = clampRx(g.rx + cam.vx * dt);
-      const f = Math.exp(-dt / 150); // a flick coasts at most about 30° cam.vz *= f; cam.vx *= f;
+      const f = Math.exp(-dt / 150); cam.vz *= f; cam.vx *= f; // a flick coasts at most about 30°
     } else if (S.dragging !== 'orbit') { cam.vz = cam.vx = 0; }
     const ease = (tau) => 1 - Math.exp(-dt / tau);
     const ao = ease(55), az = ease(85), at = ease(120);
