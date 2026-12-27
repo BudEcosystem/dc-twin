@@ -497,12 +497,12 @@ func (b *bmc) serveSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(200)
 	fl.Flush()
-	defer b.a.eng.HoldSession(b.dev, r.Header.Get("X-Auth-Token"))()
 	id, ch := b.a.eng.Subscribe(1024)
 	defer func() { b.a.eng.Unsubscribe(id) }()
 	var last uint64
 	ping := time.NewTicker(15 * time.Second)
 	defer ping.Stop()
+	defer b.a.eng.HoldSession(b.dev, r.Header.Get("X-Auth-Token"))()
 	for {
 		select {
 		case <-r.Context().Done():
