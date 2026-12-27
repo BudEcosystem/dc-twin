@@ -53,7 +53,7 @@ func tunnel(t *testing.T, idle time.Duration) (*net.TCPConn, *bufio.Reader, *net
 
 // A client that has finished sending still gets the answer, all of it.
 func TestGatewayAnswersAClientThatFinishedSending(t *testing.T) {
-	c, br, up := tunnel(t, halfClosedIdle)
+	c, br, up := tunnel(t, 0)
 	io.WriteString(c, "request")
 	c.CloseWrite()
 	if b, err := io.ReadAll(up); err != nil || string(b) != "request" {
@@ -68,7 +68,7 @@ func TestGatewayAnswersAClientThatFinishedSending(t *testing.T) {
 
 // And the other way: an endpoint that has finished sending still reads what the client sends.
 func TestGatewayRelaysToAnEndpointThatFinishedSending(t *testing.T) {
-	c, br, up := tunnel(t, halfClosedIdle)
+	c, br, up := tunnel(t, 0)
 	io.WriteString(up, "banner")
 	up.CloseWrite()
 	if b, err := io.ReadAll(br); err != nil || string(b) != "banner" {
@@ -85,7 +85,7 @@ func TestGatewayRelaysToAnEndpointThatFinishedSending(t *testing.T) {
 func TestGatewayEndsATunnelThatWasReset(t *testing.T) {
 	for _, side := range []string{"client", "endpoint"} {
 		t.Run(side, func(t *testing.T) {
-			c, _, up := tunnel(t, halfClosedIdle)
+			c, _, up := tunnel(t, 0)
 			reset, idle := c, up
 			if side == "endpoint" {
 				reset, idle = up, c
