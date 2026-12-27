@@ -466,10 +466,7 @@ func (s *stack) checkMachine(m *Machine) {
 				s.mu.Unlock()
 			}
 			if s.mut.on("wrong-tray") {
-				if n := s.neighbour(m); n != nil {
-					s.log.Printf("mutant wrong-tray: shutting down %s as well", n.Serial)
-					_ = s.resetSystem(n, redfish.GracefulShutdownResetType)
-				}
+				s.wrongTray(m)
 			}
 		}
 		if s.mut.on("slow") || s.mut.on("reset-storm") {
