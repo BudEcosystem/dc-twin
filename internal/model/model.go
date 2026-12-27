@@ -6,6 +6,7 @@ package model
 import (
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/BudEcosystem/dc-twin/internal/schema"
@@ -415,15 +416,18 @@ type DeviceState struct {
 	Lockdown    bool
 	// Protocols are the BMC's network protocols a stack turned on or off (a ManagerNetworkProtocol
 	// PATCH: IPMI, SSH, HTTP), by name; a protocol absent is as the profile has it (D88)
-	Protocols   map[string]bool
-	Accounts    []Account
-	Sessions    map[string]Session
-	Firmware    map[string]*FirmwareState
-	Log         []LogEntry
-	LogSeq      int // the last log entry id given; ids never repeat, across a clear too
-	LogKept     int // the id the BMC's NVRAM record reserves up to, which LogSeq may reach before it is saved again
-	Tasks       []Task
-	Subscribers []Subscription
+	Protocols map[string]bool
+	Accounts  []Account
+	Sessions  map[string]Session
+	// SessionTimeout is how long a session lasts unused, as the BMC advertises it before any PATCH.
+	SessionTimeout time.Duration
+	SessionsSwept  time.Time // when the expired ones were last dropped
+	Firmware       map[string]*FirmwareState
+	Log            []LogEntry
+	LogSeq         int // the last log entry id given; ids never repeat, across a clear too
+	LogKept        int // the id the BMC's NVRAM record reserves up to, which LogSeq may reach before it is saved again
+	Tasks          []Task
+	Subscribers    []Subscription
 	// Patches is the PATCH store of a protocol projection, kept in the model so it is owned
 	// state and survives an adapter restart (resource path -> merged properties).
 	Patches     map[string]map[string]any
@@ -462,6 +466,14 @@ type Session struct {
 	Token   string
 	User    string
 	Created time.Time
+	Use     *SessionUse
+}
+
+// SessionUse is when a session was last used, for its timeout. Requests, which only read the model,
+// write it.
+type SessionUse struct {
+	Last    atomic.Int64 // engine time since the engine came up, in ns
+	Streams atomic.Int32 // the event streams it holds open
 }
 
 type FirmwareState struct {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"net/http"
 	"strings"
@@ -720,6 +721,14 @@ func (b *bmc) patchSemantics(r *http.Request, path string, body map[string]any, 
 		if len(body) > 0 {
 			_ = eng.Patch(b.request(r, path, "other", src), path, body)
 		}
+	case path == engine.SessionServicePath && body["SessionTimeout"] != nil:
+		// seconds, in the range the SessionService schema gives
+		if s, ok := body["SessionTimeout"].(float64); !ok || s != math.Trunc(s) {
+			return 400, "Base.1.8.PropertyValueTypeError", "SessionTimeout must be an integer", false
+		} else if s < 30 || s > 86400 {
+			return 400, "Base.1.8.PropertyValueOutOfRange", "SessionTimeout must be from 30 to 86400 seconds", false
+		}
+		_ = eng.Patch(b.request(r, path, b.canonical(r.Method, path), src), path, body)
 	case strings.HasPrefix(path, "/redfish/v1/AccountService/Accounts/"):
 		id := strings.TrimPrefix(path, "/redfish/v1/AccountService/Accounts/")
 		canonical := "account.update"

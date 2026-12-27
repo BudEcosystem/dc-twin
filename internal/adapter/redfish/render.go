@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/BudEcosystem/dc-twin/internal/engine"
@@ -33,7 +34,7 @@ type snapshot struct {
 	boot                            model.BootState
 	bios, biosPending               map[string]any
 	accounts                        []model.Account
-	sessions                        []model.Session
+	sessions                        func() []model.Session // copied when a resource first shows them
 	logs                            []model.LogEntry
 	tasks                           []model.Task
 	subs                            []model.Subscription
@@ -92,7 +93,7 @@ func (b *bmc) snapshot() snapshot {
 	for _, name := range managerProtocols {
 		s.protocols[name] = e.ProtocolEnabled(b.dev, name)
 	}
-	s.sessions = e.Sessions(b.dev)
+	s.sessions = sync.OnceValue(func() []model.Session { return b.a.sessions(b.dev) })
 	s.health = e.Health(b.dev)
 	up, _, _ := e.BMCBehaviour(b.dev)
 	s.bmcUp = up
@@ -568,13 +569,13 @@ func (r *renderer) dynamic(path string) (map[string]any, bool) {
 		return nil, true
 	case path == "/redfish/v1/SessionService/Sessions":
 		var ids []string
-		for _, x := range s.sessions {
+		for _, x := range s.sessions() {
 			ids = append(ids, x.ID)
 		}
 		return coll("#SessionCollection.SessionCollection", "Session Collection", ids, path), true
 	case strings.HasPrefix(path, "/redfish/v1/SessionService/Sessions/"):
 		id := strings.TrimPrefix(path, "/redfish/v1/SessionService/Sessions/")
-		for _, x := range s.sessions {
+		for _, x := range s.sessions() {
 			if x.ID == id {
 				return map[string]any{"@odata.id": path, "@odata.type": "#Session.v1_7_0.Session", "Id": x.ID, "Name": "User Session", "UserName": x.User, "Password": nil}, true
 			}
