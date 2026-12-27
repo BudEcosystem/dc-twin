@@ -76,10 +76,8 @@ func (jd *judge) measures() {
 	sessions := map[string]int{}
 	perDev := map[string][]time.Time{}
 	peak, peakSeq := 0, uint64(0)
-	for _, e := range h.Events {
-		if !fromStack(e) {
-			continue
-		}
+	for _, i := range h.stackRequests("*") {
+		e := h.Events[i]
 		total++
 		switch class(e) {
 		case "write":
@@ -105,8 +103,7 @@ func (jd *judge) measures() {
 				sessions[h.Principal(e)]--
 			}
 		}
-		dev := h.DevicePath(e.Path)
-		t := h.time(e)
+		dev, t := h.deviceAt(i), h.times[i]
 		ts := append(perDev[dev], t)
 		k := 0
 		for k < len(ts) && t.Sub(ts[k]) > time.Minute {
@@ -243,10 +240,15 @@ func (jd *judge) day0Measures() {
 func (jd *judge) capacityLost() float64 {
 	h := jd.h
 	lost := 0.0
+	var paths []string // in order: fractions summed in another order round differently
 	for p, d := range h.Devices {
-		if d.Accelerators == 0 {
-			continue
+		if d.Accelerators != 0 {
+			paths = append(paths, p)
 		}
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		d := h.Devices[p]
 		var seqs []uint64
 		for _, f := range []string{"power", "ac", "health"} {
 			for _, pt := range h.timeline[p][f] {

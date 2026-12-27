@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/BudEcosystem/dc-twin/internal/schema"
 )
 
 func post(t *testing.T, url, token string, body any) (int, []byte) {
@@ -100,7 +102,21 @@ spec:
 	if code != 200 || len(j.Faults) != 1 || j.Faults[0].Fault != "nvidia/xid/xid-79" {
 		t.Fatalf("the session judges the fault injected during it: %d %s", code, b)
 	}
-	if code, _ := post(t, base+"/critic/judge", tok, map[string]any{}); code != 200 {
+	code, inMemory := post(t, base+"/critic/judge", tok, map[string]any{})
+	if code != 200 {
 		t.Fatalf("re-judge the last run: %d", code)
+	}
+	// once the run has left the engine's memory it is judged from the log on disk, the same
+	for i := 0; i < 200_000; i++ {
+		tw.Engine.Commit(schema.Event{Kind: "request", Path: "site-1", Request: &schema.EventRequest{Protocol: "redfish", Canonical: "health.read"}})
+	}
+	if n := len(tw.Engine.Events(0, func(e schema.Event) bool { return e.Kind == "run" })); n != 0 {
+		t.Fatalf("%d run markers still in memory", n)
+	}
+	for _, run := range []string{"", h.Run} {
+		code, b = post(t, base+"/critic/judge", tok, map[string]any{"run": run})
+		if code != 200 || !bytes.Equal(b, inMemory) {
+			t.Fatalf("re-judge run %q from disk: %d\n%s\nin memory:\n%s", run, code, b, inMemory)
+		}
 	}
 }

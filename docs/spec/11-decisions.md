@@ -1733,6 +1733,24 @@ Sessions and lockouts don't survive, as after a BMC reboot. A fresh state direct
 reset, and so is a BlueField BMC's `ResetToDefaults` (D51), which goes through the same account
 update and is saved like any other change.
 
+Two files hold the records, both mode 0600. Each change appends the changed BMC's record, one JSON
+line, to `bmc-nvram.journal` before the request is answered, so a change to one BMC doesn't cost a
+rewrite of the site's. `bmc-nvram.json` has every BMC's. While the twin runs it is rewritten with
+the changes so far and fsynced, 0.1 s after a first change and about once a second during a run of
+them. It is also rewritten at the start and at the stop. Each rewrite ends the journal, whose first line names the
+`bmc-nvram.json` it goes on from by its SHA-256. A start ignores a journal that names another file,
+which is older than the file beside it: one left by a crash during a rewrite, or by a dctwin from
+before the journal. A damaged line is skipped with an incident, and its BMC keeps what was saved
+before it. A last line cut short is a change that was never answered.
+
+- **The process is killed:** nothing that was answered is lost.
+- **The machine loses power, or an older dctwin (which reads `bmc-nvram.json` alone) is started after a
+  kill:** about the last second of changes can be missing, up to 5 s where one rewrite takes 0.1 s or more.
+- **A write fails:** it is an incident, not the request's failure. The missed change is written as soon
+  as the files can be, without waiting for another change.
+- **Something else changed the files** (a second dctwin on the state directory, or a deleted file): the
+  next change rewrites `bmc-nvram.json`, as every change did before the journal.
+
 **Reversed if:** the twin keeps its whole model across restarts (then this is part of it).
 
 ### D97 — Each management segment's gateway is on one real switch

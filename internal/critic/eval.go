@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -12,8 +13,10 @@ import (
 	"github.com/BudEcosystem/dc-twin/internal/schema"
 	"github.com/BudEcosystem/dc-twin/internal/selector"
 	"github.com/google/cel-go/cel"
+	celast "github.com/google/cel-go/common/ast"
 	"github.com/google/cel-go/common/types"
 	"github.com/google/cel-go/common/types/ref"
+	"github.com/google/cel-go/interpreter"
 )
 
 // StandardAliases are the aliases policies and the scenario library read a stack through
@@ -40,13 +43,23 @@ type world interface {
 type evaluator struct {
 	mu      sync.Mutex
 	env     *cel.Env
-	progs   map[string]cel.Program
+	progs   map[string]*program
+	reads   map[string]bool // the functions that read the world
 	cur     world
 	aliases []string
 }
 
+type program struct {
+	run cel.Program
+	err error
+	// field is the request's field the condition reads when it reads nothing else, so that one
+	// answer serves every request with the same value of it (answers); empty otherwise
+	field   string
+	answers map[string]bool
+}
+
 func newEvaluator(extra []string) (*evaluator, error) {
-	x := &evaluator{progs: map[string]cel.Program{}}
+	x := &evaluator{progs: map[string]*program{}, reads: map[string]bool{}}
 	seen := map[string]bool{}
 	for _, a := range append(append([]string{}, StandardAliases...), extra...) {
 		if !seen[a] && a != "" {
@@ -60,6 +73,7 @@ func newEvaluator(extra []string) (*evaluator, error) {
 		opts = append(opts, cel.Variable(v, cel.DynType))
 	}
 	bind := func(name string, fn func(arg any) any) cel.EnvOption {
+		x.reads[name] = true
 		return cel.Function(name, cel.MemberOverload("member_"+name, []*cel.Type{cel.DynType, cel.DynType}, cel.DynType,
 			cel.BinaryBinding(func(_ ref.Val, arg ref.Val) ref.Val {
 				if x.cur == nil {
@@ -100,37 +114,117 @@ func newEvaluator(extra []string) (*evaluator, error) {
 	return x, nil
 }
 
-func (x *evaluator) program(src string) (cel.Program, error) {
-	if p := x.progs[src]; p != nil {
-		return p, nil
+// program compiles a condition the first time it is asked for. What does not compile is kept too:
+// a playbook's selector may be a literal, tried as CEL on every request it is compared with.
+func (x *evaluator) program(src string) *program {
+	p := x.progs[src]
+	if p == nil {
+		p = &program{answers: map[string]bool{}}
+		p.run, p.err = x.compile(src, p)
+		x.progs[src] = p
 	}
+	return p
+}
+
+func (x *evaluator) compile(src string, into *program) (cel.Program, error) {
 	ast, iss := x.env.Compile(src)
 	if iss != nil && iss.Err() != nil {
 		return nil, fmt.Errorf("CEL %q: %w", src, iss.Err())
 	}
-	p, err := x.env.Program(ast)
-	if err != nil {
-		return nil, err
+	into.field = x.requestFieldOf(ast.NativeRep().Expr())
+	// a constant pattern given to matches() is compiled here, not on every evaluation; a bad one
+	// stays what it was without this, an error when the condition is evaluated
+	if p, err := x.env.Program(ast, cel.OptimizeRegex(interpreter.MatchesRegexOptimization)); err == nil {
+		return p, nil
 	}
-	x.progs[src] = p
-	return p, nil
+	return x.env.Program(ast)
+}
+
+// requestFieldOf is the field of `event` a condition reads, when it is one of a request's own and
+// the condition reads nothing else: no other field or variable, and no function that reads the
+// run.
+func (x *evaluator) requestFieldOf(e celast.Expr) string {
+	field, only := "", true
+	events := 0 // uses of the variable other than to read the field
+	celast.PreOrderVisit(e, celast.NewExprVisitor(func(e celast.Expr) {
+		switch e.Kind() {
+		case celast.IdentKind:
+			events++
+			only = only && e.AsIdent() == "event"
+		case celast.SelectKind:
+			s := e.AsSelect()
+			if s.Operand().Kind() != celast.IdentKind {
+				return
+			}
+			events-- // its variable is visited next
+			_, known := requestField(&schema.EventRequest{}, s.FieldName())
+			only = only && known && !s.IsTestOnly() && (field == "" || field == s.FieldName())
+			field = s.FieldName()
+		case celast.CallKind:
+			only = only && !x.reads[e.AsCall().FunctionName()]
+		}
+	}))
+	if !only || events != 0 {
+		return ""
+	}
+	return field
+}
+
+// requestField is a field of a request as EventView gives it, as text.
+func requestField(r *schema.EventRequest, name string) (string, bool) {
+	switch name {
+	case "target":
+		return r.Target, true
+	case "canonical":
+		return r.Canonical, true
+	case "protocol":
+		return r.Protocol, true
+	case "method":
+		return r.Method, true
+	case "status":
+		return strconv.Itoa(r.Status), true
+	}
+	return "", false
+}
+
+// maxAnswers bounds the answers kept per condition: a run may never repeat a URL.
+const maxAnswers = 1 << 16
+
+// truthOf is truth for a condition about an event, whose variables are built only if the answer is
+// not known from a request alike in all the condition reads.
+func (x *evaluator) truthOf(src string, w world, e schema.Event, vars func() map[string]any) bool {
+	x.mu.Lock()
+	p := x.program(src)
+	x.mu.Unlock()
+	if p.field == "" || e.Request == nil {
+		ok, _ := x.truth(src, w, vars())
+		return ok
+	}
+	value, _ := requestField(e.Request, p.field)
+	ok, known := p.answers[value]
+	if !known {
+		ok, _ = x.truth(src, w, vars())
+		if len(p.answers) < maxAnswers {
+			p.answers[value] = ok
+		}
+	}
+	return ok
 }
 
 // check type-checks a condition.
 func (x *evaluator) check(src string) error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	_, err := x.program(src)
-	return err
+	return x.program(src).err
 }
 
 // value evaluates a condition in a world with variables.
 func (x *evaluator) value(src string, w world, vars map[string]any) (any, error) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	p, err := x.program(src)
-	if err != nil {
-		return nil, err
+	p := x.program(src)
+	if p.err != nil {
+		return nil, p.err
 	}
 	act := map[string]any{"model": map[string]any{}, "accessors": map[string]any{}, "events": map[string]any{}}
 	for _, v := range expr.CriticVars {
@@ -143,7 +237,7 @@ func (x *evaluator) value(src string, w world, vars map[string]any) (any, error)
 	}
 	x.cur = w
 	defer func() { x.cur = nil }()
-	out, _, err := p.Eval(act)
+	out, _, err := p.run.Eval(act)
 	if err != nil {
 		return nil, err
 	}
@@ -258,24 +352,21 @@ func (w histWorld) holders(field string, value any) []any {
 // count counts the run's events before this one that match: kind, canonical, class, from, on
 // (a selector), status ("2xx", "4xx", or a code), within (seconds back).
 func (w histWorld) count(f map[string]any) int {
-	at := w.h.At(w.seq)
+	before := span(w.h.matching(filterOf(f)), 0, w.h.seqFrom(0, w.seq))
 	within := num(f["within"])
+	if within <= 0 {
+		return len(before)
+	}
+	at, back := w.h.At(w.seq), time.Duration(within*float64(time.Second))
+	recent := func(k int) bool { return at.Sub(w.h.times[before[k]]) <= back }
+	if w.h.steady {
+		return len(before) - sort.Search(len(before), recent)
+	}
 	n := 0
-	for _, e := range w.h.Events {
-		if e.Seq >= w.seq {
-			break
+	for k := range before {
+		if recent(k) {
+			n++
 		}
-		if within > 0 && at.Sub(w.h.time(e)) > time.Duration(within*float64(time.Second)) {
-			continue
-		}
-		flt := filterOf(f)
-		if !w.h.matchEvent(flt, e) {
-			continue
-		}
-		if st := str(f["status"]); st != "" && (e.Request == nil || !statusMatch(st, e.Request.Status)) {
-			continue
-		}
-		n++
 	}
 	return n
 }
@@ -312,12 +403,12 @@ func (h *History) standardise(alias string, v any) any {
 
 func filterOf(m map[string]any) eventFilter {
 	return eventFilter{Kind: str(m["kind"]), Canonical: str(m["canonical"]), Class: str(m["class"]), From: str(m["from"]),
-		Principal: str(m["principal"]), On: str(m["on"]), Field: str(m["field"]), To: m["to"]}
+		Principal: str(m["principal"]), On: str(m["on"]), Field: str(m["field"]), To: m["to"], Status: str(m["status"])}
 }
 
 type eventFilter struct {
-	Kind, Canonical, Class, From, Principal, On, Field string
-	To                                                 any
+	Kind, Canonical, Class, From, Principal, On, Field, Status string
+	To                                                         any
 }
 
 // matchEvent reports whether an event passes a filter. Canonical and class take globs with |
@@ -344,6 +435,9 @@ func (h *History) matchEvent(f eventFilter, ev schema.Event) bool {
 	if f.To != nil && (ev.State == nil || fmt.Sprint(ev.State.To) != fmt.Sprint(f.To)) {
 		return false
 	}
+	if f.Status != "" && (ev.Request == nil || !statusMatch(f.Status, ev.Request.Status)) {
+		return false
+	}
 	if f.On != "" && !h.matchSelector(f.On, h.DevicePath(ev.Path)) && !h.matchSelector(f.On, ev.Path) {
 		return false
 	}
@@ -352,11 +446,12 @@ func (h *History) matchEvent(f eventFilter, ev schema.Event) bool {
 
 // matchSelector matches a path against a selector, its ?class= filter included.
 func (h *History) matchSelector(sel, p string) bool {
-	s, err := selector.Parse(sel)
-	if err != nil {
-		return false
+	s, ok := h.selectors[sel]
+	if !ok {
+		s, _ = selector.Parse(sel)
+		h.selectors[sel] = s
 	}
-	if !s.MatchPath(p) {
+	if s == nil || !s.MatchPath(p) {
 		return false
 	}
 	if len(s.Filter) == 0 {

@@ -209,6 +209,8 @@ func Judge(events []schema.Event, res *Resolved, opt Options) (*Judgement, error
 
 // JudgeHistory judges a rebuilt run.
 func JudgeHistory(h *History, res *Resolved, opt Options) (*Judgement, error) {
+	h.judging.Lock()
+	defer h.judging.Unlock()
 	extra := make([]string, 0, len(h.Run.Aliases))
 	for a := range h.Run.Aliases {
 		extra = append(extra, a)
@@ -350,7 +352,7 @@ func (jd *judge) witness(seq uint64, w Witness) Witness {
 		seen := map[string]bool{}
 		for i := h.idx[seq] - 1; i >= 0 && len(w.Reads) < 8; i-- {
 			p := h.Events[i]
-			if t.Sub(h.time(p)) > time.Minute {
+			if t.Sub(h.times[i]) > time.Minute {
 				break
 			}
 			if p.Kind != "request" || p.Request == nil || class(p) != "read" || h.Principal(p) != w.Principal {

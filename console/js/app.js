@@ -221,6 +221,12 @@ window.TC = window.TC || {};
 
   // the designer edits a draft of the estate file, so it needs a live twin started from one
   if (src.kind === 'live' && src.estateTree && TC.dz) A.draft = new TC.dz.Draft(src, () => A.render());
+  // the estate file changed under the page: an empty draft moves to it; one with changes stays on the
+  // file it was made on, which the twin refuses (409) rather than plan it against another
+  src.onRestart = (was) => {
+    if (!A.draft || src.etag === was.etag) return;
+    if (A.draft.ops.length) Object.assign(src, was); else A.draft.rebase();
+  };
 
   function draw() {
     queued = false;

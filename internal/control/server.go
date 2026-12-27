@@ -15,11 +15,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/BudEcosystem/dc-twin/internal/adapter"
@@ -50,15 +53,20 @@ type Server struct {
 	// Down is closed when a client asks the estate to come down.
 	Down chan struct{}
 	// Restart, when set, lets POST /v1/estate/apply bring the estate down and up again on a
-	// changed file. T is swapped under mu; requests hold mu for reading.
+	// changed file. T is swapped under mu; requests hold mu for reading, but never while their
+	// client sends or takes anything (held.go).
 	Restart Restarter
 	mu      sync.RWMutex
+	plain   atomic.Int64 // bytes of large responses held uncompressed
 
 	crit       criticState
 	genMu      sync.Mutex
 	gen        chan struct{} // closed when a restart begins: event streams end
 	restarting bool
 	lastApply  *ApplyResult
+
+	streamsMu sync.Mutex
+	streams   map[string]*clientStreams // event streams open, by the client that named itself
 }
 
 // Twin is the running twin (it changes when an apply restarts the estate).
@@ -127,7 +135,21 @@ func (s *Server) Close() {
 	_ = s.srv.Shutdown(ctx)
 }
 
+// ServeHTTP answers a request of the control API or for the console's files. An API response is sent
+// once serve has returned, and so with no lock held; the event stream and the files are written as
+// they come, under none.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !strings.HasPrefix(r.URL.Path, "/v1/") || r.URL.Path == "/v1/events/stream" && r.Method == http.MethodGet {
+		s.serve(w, r)
+		return
+	}
+	h := &held{ResponseWriter: w, plain: &s.plain}
+	defer h.release()
+	s.serve(h, r)
+	h.send()
+}
+
+func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	// compressed for a client that accepts it, but the event stream, which flushes event by event
 	if r.URL.Path != "/v1/events/stream" && r.Header.Get("Range") == "" && acceptsGzip(r) {
 		gw := &gzipResponse{ResponseWriter: w}
@@ -153,6 +175,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusUnauthorized, "a valid estate token is required")
 		return
 	}
+	// the body is read before the lock, and before asking whether the estate is restarting, which it
+	// may have begun to while the body came
+	var body map[string]any
+	if r.Method == http.MethodPost || r.Method == http.MethodPut {
+		data, _ := io.ReadAll(io.LimitReader(r.Body, 16<<20))
+		if strings.Contains(r.Header.Get("Content-Type"), "yaml") {
+			body = map[string]any{"_raw": string(data)}
+		} else {
+			_ = json.Unmarshal(data, &body)
+		}
+		if body == nil {
+			body = map[string]any{}
+		}
+	}
 	s.genMu.Lock()
 	restarting, gen, last := s.restarting, s.gen, s.lastApply
 	s.genMu.Unlock()
@@ -174,18 +210,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	user := schema.EventSource{Class: "user", Principal: "control-api"}
 	p := strings.TrimPrefix(r.URL.Path, "/v1")
 	q := r.URL.Query()
-	var body map[string]any
-	if r.Method == http.MethodPost || r.Method == http.MethodPut {
-		data, _ := io.ReadAll(io.LimitReader(r.Body, 16<<20))
-		if strings.Contains(r.Header.Get("Content-Type"), "yaml") {
-			body = map[string]any{"_raw": string(data)}
-		} else {
-			_ = json.Unmarshal(data, &body)
-		}
-		if body == nil {
-			body = map[string]any{}
-		}
-	}
 	str := func(k string) string { v, _ := body[k].(string); return v }
 	switch {
 	case p == "/down" && r.Method == http.MethodPost:
@@ -211,6 +235,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			st["apply"] = last
 		}
 		writeJSON(w, st)
+	case (p == "/devices" || p == "/links") && r.Method == http.MethodGet && q.Get("view") == "console":
+		// what the console draws, and with since only what changed after that version (09)
+		if sel := q.Get("select"); sel != "" && sel != "**" {
+			jsonErr(w, 400, "view=console is of the whole estate: select ** or nothing")
+			return
+		}
+		if p == "/links" {
+			writeCompact(w, eng.ConsoleLinks(q.Get("since")))
+		} else {
+			writeCompact(w, eng.ConsoleDevices(q.Get("since")))
+		}
 	case p == "/devices" && r.Method == http.MethodGet:
 		views, err := eng.Select(q.Get("select"))
 		if err != nil {
@@ -227,9 +262,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, eng.DeviceView(ds[0]))
 	case p == "/events" && r.Method == http.MethodGet:
-		since, _ := strconv.ParseUint(q.Get("since"), 10, 64)
-		limit, _ := strconv.Atoi(q.Get("limit")) // missing, 0 or negative: no limit
-		writeJSON(w, eng.LastEvents(since, limit, eventFilter(q)))
+		writeJSON(w, eventsSince(eng, q))
 	case p == "/estate" && r.Method == http.MethodGet:
 		// the file the running estate came from: as text, or with ?format=json as a tree
 		b, err := os.ReadFile(s.T.File)
@@ -571,8 +604,89 @@ func eventFilter(q map[string][]string) func(schema.Event) bool {
 	}
 }
 
+// eventsSince are the events after ?since= that pass the filter, the newest ?limit= of them.
+func eventsSince(eng *engine.Engine, q url.Values) []schema.Event {
+	since, _ := strconv.ParseUint(q.Get("since"), 10, 64)
+	limit, _ := strconv.Atoi(q.Get("limit")) // missing, 0 or negative: no limit
+	return eng.LastEvents(since, limit, eventFilter(q))
+}
+
 // streamKeepAlive is how often a quiet event stream sends a comment line.
 var streamKeepAlive = 20 * time.Second
+
+// streamsPerClient is how many event streams a client that names itself (?client=) may hold. The
+// console names its browser, which opens six HTTP/1.1 connections to a host for all its windows
+// together: a stream keeps one, and a sixth would leave none for anything else.
+const streamsPerClient = 5
+
+// clientStreams are the streams of a client that names itself. Once it has asked for one too many
+// it is crowded, until it has none: each of its streams is told, so a window that can do without
+// one (it is hidden) gives it up.
+type clientStreams struct {
+	open    []*clientStream
+	crowded bool
+}
+
+type clientStream struct {
+	page string
+	told chan struct{} // the client is crowded
+	end  chan struct{} // the same page has another
+}
+
+func (c *clientStreams) remove(st *clientStream) {
+	c.open = slices.DeleteFunc(c.open, func(o *clientStream) bool { return o == st })
+}
+
+// takeStream is a place for a stream of client, or nil when all are taken. A page has one: its
+// next takes the place of the one before, whose connection may have been cut off without a word.
+func (s *Server) takeStream(client, page string) *clientStream {
+	s.streamsMu.Lock()
+	defer s.streamsMu.Unlock()
+	c := s.streams[client]
+	if c == nil {
+		c = &clientStreams{}
+		if s.streams == nil {
+			s.streams = map[string]*clientStreams{}
+		}
+		s.streams[client] = c
+	}
+	for _, o := range slices.Clone(c.open) {
+		if page != "" && o.page == page {
+			close(o.end)
+			c.remove(o)
+		}
+	}
+	if len(c.open) >= streamsPerClient {
+		c.crowded = true
+		for _, o := range c.open {
+			o.tell()
+		}
+		return nil
+	}
+	st := &clientStream{page: page, told: make(chan struct{}, 1), end: make(chan struct{})}
+	if c.crowded {
+		st.tell()
+	}
+	c.open = append(c.open, st)
+	return st
+}
+
+func (st *clientStream) tell() {
+	select {
+	case st.told <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Server) leaveStream(client string, st *clientStream) {
+	s.streamsMu.Lock()
+	defer s.streamsMu.Unlock()
+	if c := s.streams[client]; c != nil {
+		if c.remove(st); len(c.open) == 0 {
+			delete(s.streams, client)
+		}
+	}
+}
 
 // stream sends the twin's events as server-sent events until the client goes, or until an apply
 // restarts the estate (the client reconnects to the new one).
@@ -581,6 +695,16 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, t *twin.Twin, ge
 	if !ok {
 		jsonErr(w, 500, "streaming unsupported")
 		return
+	}
+	mine := &clientStream{} // of a client that does not name itself: never told, never ended
+	if q := r.URL.Query(); q.Get("client") != "" {
+		if mine = s.takeStream(q.Get("client"), q.Get("page")); mine == nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "this client has its share of event streams: its events since ?since= come with this", "events": eventsSince(t.Engine, q)})
+			return
+		}
+		defer s.leaveStream(q.Get("client"), mine)
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -597,6 +721,11 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, t *twin.Twin, ge
 			return
 		case <-gen:
 			return
+		case <-mine.end:
+			return
+		case <-mine.told:
+			fmt.Fprint(w, ": crowded\n\n")
+			fl.Flush()
 		case <-keep.C:
 			fmt.Fprint(w, ": keep-alive\n\n")
 			fl.Flush()
@@ -674,6 +803,12 @@ func writeJSON(w http.ResponseWriter, v any) {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(v)
+}
+
+// writeCompact is writeJSON for what only a program reads.
+func writeCompact(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
 }
 
 func jsonErr(w http.ResponseWriter, status int, msg string) {
