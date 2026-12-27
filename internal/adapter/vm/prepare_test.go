@@ -300,7 +300,7 @@ func TestStartReadsTheGuestImageAgain(t *testing.T) {
 	if err := a.Start(t.Context(), p.rt); err == nil || !strings.HasSuffix(err.Error(), want.Error()) || !strings.HasPrefix(err.Error(), p.hosts[0].Path) {
 		t.Errorf("Start: %v, want %s: %v", err, p.hosts[0].Path, want)
 	}
-	if _, err := os.Stat(filepath.Join(p.image, "initrd-twin")); err == nil {
+	if built, _ := filepath.Glob(filepath.Join(p.image, "initrd-twin*")); built != nil {
 		t.Error("an initrd was built from the wrong module image")
 	}
 }
@@ -369,5 +369,59 @@ func TestAnUpToDateInitrdReadsNoImage(t *testing.T) {
 	runtime.ReadMemStats(&after)
 	if n := after.TotalAlloc - before.TotalAlloc; n > size/4 {
 		t.Fatalf("finding an up-to-date initrd allocated %d bytes", n)
+	}
+}
+
+// Twins of two versions share the image's directory: neither takes the other's initrd away, for a
+// running twin boots its hosts again from the file it found at its start, and neither has the
+// other build again. Twins of one version that build at once each get the whole file.
+func TestTwinsOfTwoVersionsKeepTheirOwnInitrd(t *testing.T) {
+	dir := t.TempDir()
+	const arch = "x86_64"
+	write(t, filepath.Join(dir, "initramfs-virt"), "alpine's", 0o644)
+	write(t, filepath.Join(dir, "modloop-virt"), strings.Repeat("x", 8<<20), 0o644)
+	init, pkgs := guestInit, StoragePackages[arch]
+	defer func() { guestInit, StoragePackages[arch] = init, pkgs }()
+	StoragePackages[arch] = nil
+	for name, build := range map[string]func(GuestImage, string) (string, error){"host": BuildInitrd, "storage node": BuildStorageInitrd} {
+		up := func(version string) (path, content string) {
+			t.Helper()
+			guestInit = "#!/bin/sh\n# " + version + "\n"
+			paths, contents := make([]string, 8), make([]string, 8)
+			var wg sync.WaitGroup
+			for i := range paths {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					p, err := build(Guests[arch], dir)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					b, _ := os.ReadFile(p)
+					paths[i], contents[i] = p, string(b)
+				}()
+			}
+			wg.Wait()
+			for i := range paths {
+				if paths[i] != paths[0] || contents[i] != contents[0] || !strings.Contains(contents[i], guestInit) {
+					t.Fatalf("%s, %s: built at once, twin %d got %s with %d bytes, and twin 0 %s with %d", name, version, i, paths[i], len(contents[i]), paths[0], len(contents[0]))
+				}
+			}
+			return paths[0], contents[0]
+		}
+		one, was := up("one " + name)
+		st, _ := os.Stat(one)
+		up("two " + name)
+		if b, _ := os.ReadFile(one); string(b) != was {
+			t.Errorf("%s: another version's twin replaced the initrd a running twin boots its hosts from", name)
+		}
+		again, _ := up("one " + name)
+		if now, err := os.Stat(one); again != one || err != nil || !now.ModTime().Equal(st.ModTime()) {
+			t.Errorf("%s: built again because another version's twin had started", name)
+		}
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*.partial*")); left != nil {
+		t.Errorf("left behind: %v", left)
 	}
 }

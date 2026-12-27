@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -288,22 +289,20 @@ const GuestCmdline = "printk.devkmsg=on"
 // GuestReady is the console line the twin's guest prints when it is up.
 const GuestReady = "dc-twin guest: up"
 
-// BuildInitrd writes <dir>/initrd-twin: Alpine's initramfs, then (4-byte aligned) an
+// BuildInitrd writes <dir>/initrd-twin-<digest of its inputs>: Alpine's initramfs, then (4-byte aligned) an
 // uncompressed newc archive with the twin's /init, the module image and, when one was built for
 // the image (<dir>/dctwin-kmsg.ko, internal/inhost/kmod), the in-host agent's kernel module. Linux
-// unpacks the archives in order, so the twin's /init replaces Alpine's. It is rebuilt when its
-// inputs change.
+// unpacks the archives in order, so the twin's /init replaces Alpine's. It is built once for its
+// inputs. Twins of different versions share dir, and each has its own file: a guest always boots
+// the agent of the twin that starts it.
 func BuildInitrd(g GuestImage, dir string) (string, error) {
 	// the in-host agent's kernel module, when one was built for this image (internal/inhost/kmod)
 	kmod, _ := os.ReadFile(filepath.Join(dir, inhost.KernelModule))
 	kmodSum := sha256.Sum256(kmod)
 	stamp := sha256.Sum256([]byte(guestInit + g.Files[1].SHA256 + g.Files[2].SHA256 + hex.EncodeToString(kmodSum[:])))
-	out := filepath.Join(dir, "initrd-twin")
-	stampFile := out + ".sha256"
-	if b, err := os.ReadFile(stampFile); err == nil && strings.TrimSpace(string(b)) == hex.EncodeToString(stamp[:]) {
-		if _, err := os.Stat(out); err == nil {
-			return out, nil
-		}
+	out := filepath.Join(dir, "initrd-twin-"+hex.EncodeToString(stamp[:8]))
+	if _, err := os.Stat(out); err == nil {
+		return out, nil
 	}
 	base, err := os.ReadFile(filepath.Join(dir, "initramfs-virt"))
 	if err != nil {
@@ -325,15 +324,21 @@ func BuildInitrd(g GuestImage, dir string) (string, error) {
 		cw.file(inhost.KernelModule, 0o100644, kmod)
 	}
 	cw.trailer()
-	tmp := out + ".partial"
-	if err := os.WriteFile(tmp, buf.Bytes(), 0o644); err != nil {
-		return "", err
+	return out, writeWhole(out, buf.Bytes())
+}
+
+// writeWhole writes a file that is there whole or not at all, whoever else writes it meanwhile.
+func writeWhole(path string, b []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".partial-")
+	if err != nil {
+		return err
 	}
-	if err := os.Rename(tmp, out); err != nil {
-		return "", err
+	defer os.Remove(f.Name()) // not there once renamed
+	_, err = f.Write(b)
+	if err = errors.Join(err, f.Chmod(0o644), f.Close()); err != nil {
+		return err
 	}
-	_ = os.WriteFile(stampFile, []byte(hex.EncodeToString(stamp[:])+"\n"), 0o644)
-	return out, nil
+	return os.Rename(f.Name(), path)
 }
 
 // cpioWriter writes the "newc" (SVR4, no CRC) format the kernel's initramfs unpacker reads.
