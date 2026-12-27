@@ -1038,8 +1038,10 @@ every port on the loopback substrate, keeps the twin's switch port and gateway (
 NIC, spliced or not, has the carrier its cable has: the vm adapter sets each NIC's link through
 QMP `set_link` from `engine.LinkUp` (cabled, the cable in, no port fault) and the far end's port,
 so a pulled cable is link-down in the guest as it is on the switch. The in-host
-agent gains `exec` (a script, base64 on one console line of at most 2 KiB; answered with its exit
-code and first 4 KiB of output), the twin's own hand in an `os: twin` guest, which the twin's guest
+agent gains `exec` (a script, base64 on console lines of at most 2 KiB of it each, run once it is
+whole; answered with its exit code and all of its output, in pieces that each carry an MD5, because
+the kernel writes to the same console: the twin asks again for a piece that did not arrive as it was
+sent, and output over 1 MiB is an error rather than cut), the twin's own hand in an `os: twin` guest, which the twin's guest
 needs to configure its NICs; no stack is given it (D10). **Why:** a tenant's traffic across a VRF
 or a VNI could not be sent from a server: the guest's NICs reached only the twin's userspace
 gateway. The TAP is what D45 already makes a switch port of; splicing the existing cable onto it

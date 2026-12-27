@@ -17,38 +17,81 @@ import (
 	"github.com/BudEcosystem/dc-twin/internal/engine"
 )
 
-// The twin asks the agent to run a script with an exec line, the script base64 on one line short
-// enough for the tty's line buffer; the agent answers with its exit code and output.
+// The twin asks the agent to run a script in lines short enough for the tty's line buffer, and
+// takes of its answer only what arrived as it was sent.
 func TestExecLines(t *testing.T) {
-	l, err := ExecLine(7, "ip -br addr")
-	if err != nil || l != "@@dc-twin exec 7 "+base64.StdEncoding.EncodeToString([]byte("ip -br addr"))+"\n" {
-		t.Fatalf("ExecLine = %q, %v", l, err)
+	enc := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+	l := ExecLines(7, "ip -br addr")
+	if len(l) != 1 || l[0] != "@@dc-twin exec 7 "+md5Hex("ip -br addr")+" "+enc("ip -br addr")+"\n" {
+		t.Fatalf("ExecLines = %q", l)
 	}
-	if _, err := ExecLine(8, strings.Repeat("x", MaxExecScript+1)); err == nil {
-		t.Fatal("a script longer than the console's line takes was accepted")
+	long := strings.Repeat("x", 5000)
+	if l = ExecLines(8, long); len(l) != 3 || l[0] != "@@dc-twin exec-part 8 "+enc(long[:2048])+"\n" || l[2] != "@@dc-twin exec 8 "+md5Hex(long)+" "+enc(long[4096:])+"\n" {
+		t.Fatalf("a long script's lines: %q", l)
 	}
-	out := "eth0 UP 10.50.0.10/24\n"
-	f, ok := ParseFrame("@@dc-twin exec-done 7 rc=0 " + base64.StdEncoding.EncodeToString([]byte(out)))
-	if !ok || f.Kind != "exec-done" || f.Fields["id"] != "7" || f.Fields["rc"] != "0" || f.Record != out {
-		t.Fatalf("exec-done frame %+v, %v", f, ok)
-	}
-	if f, ok := ParseFrame("@@dc-twin exec-done 9 rc=1 "); !ok || f.Record != "" || f.Fields["rc"] != "1" {
-		t.Fatalf("an exec-done with no output: %+v, %v", f, ok)
-	}
-	if _, ok := ParseFrame("@@dc-twin exec 7 aXA="); ok {
-		t.Fatal("the twin's own exec line read as the agent's")
-	}
-	s := GuestAgent()
-	for _, want := range []string{"\"@@dc-twin exec \"*)", "exec-done", "base64 -d", "head -c"} {
-		if !strings.Contains(s, want) {
-			t.Errorf("the guest agent has no %q", want)
+	for _, x := range l {
+		if len(x) > 4095 {
+			t.Fatalf("a line of %d bytes", len(x))
 		}
 	}
+	f, ok := ParseFrame("[    5.1] a message@@dc-twin exec-out " + sealed("7 1 aGk="))
+	if !ok || f.Kind != "exec-out" || f.Fields["id"] != "7" || f.Fields["piece"] != "1" || f.Record != "aGk=" {
+		t.Fatalf("exec-out frame %+v, %v", f, ok)
+	}
+	f, ok = ParseFrame("@@dc-twin exec-done " + sealed("7 3 1"))
+	if !ok || f.Kind != "exec-done" || f.Fields["id"] != "7" || f.Fields["rc"] != "3" || f.Fields["pieces"] != "1" {
+		t.Fatalf("exec-done frame %+v, %v", f, ok)
+	}
+	for _, x := range []string{
+		"@@dc-twin exec-out " + sealed("7 1 aGk=")[:40],          // cut
+		"@@dc-twin exec-done " + sealed("7 3 1") + "[    5.1] x", // another's text after it
+		"@@dc-twin exec-done " + sealed("7 3"),
+		strings.TrimSpace(ExecLines(7, "ip")[0]), // the twin's own line, echoed
+	} {
+		if f, ok := ParseFrame(x); ok {
+			t.Errorf("%q read as %+v", x, f)
+		}
+	}
+	if l := execAgainLine(9, make([]int, 5000)); len(l) > 4095 {
+		t.Errorf("a request of %d bytes", len(l))
+	}
 }
+
+func sealed(body string) string { return md5Hex(body) + " " + body }
 
 // agentOn is an attached agent at the far end of a console: it answers each exec with what run
 // returns.
 func agentOn(t *testing.T, run func(script string) (string, int)) (*Adapter, *guest) {
+	t.Helper()
+	twinEnd, guestEnd := net.Pipe()
+	t.Cleanup(func() { twinEnd.Close(); guestEnd.Close() })
+	a, g := guestOn(t, twinEnd)
+	g.attached = true
+	go g.read(twinEnd)
+	go func() {
+		rd := bufio.NewReader(guestEnd)
+		for {
+			s, err := rd.ReadString('\n')
+			if err != nil {
+				return
+			}
+			rest, ok := strings.CutPrefix(strings.TrimSpace(s), Marker+"exec ")
+			if !ok {
+				continue
+			}
+			id, rest, _ := strings.Cut(rest, " ")
+			_, enc, _ := strings.Cut(rest, " ")
+			script, _ := base64.StdEncoding.DecodeString(enc)
+			out, rc := run(string(script))
+			_, _ = guestEnd.Write([]byte(Marker + "exec-out " + sealed(id+" 1 "+base64.StdEncoding.EncodeToString([]byte(out))) + "\n" +
+				Marker + "exec-done " + sealed(id+" "+strconv.Itoa(rc)+" 1") + "\n"))
+		}
+	}()
+	return a, g
+}
+
+// guestOn is an adapter following one guest, whose console is c.
+func guestOn(t *testing.T, c net.Conn) (*Adapter, *guest) {
 	t.Helper()
 	reg, err := compile.Registry()
 	if err != nil {
@@ -66,30 +109,10 @@ func agentOn(t *testing.T, run func(script string) (string, int)) (*Adapter, *gu
 	if err != nil {
 		t.Fatal(err)
 	}
-	twinEnd, guestEnd := net.Pipe()
 	a := New()
 	a.rt = &adapter.Runtime{Engine: eng, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	g := &guest{a: a, d: res.Model.DeviceBy["site-1/hall-a/r01/server-01"], conn: twinEnd, attached: true}
+	g := &guest{a: a, d: res.Model.DeviceBy["site-1/hall-a/r01/server-01"], conn: c}
 	a.guests, a.byPath[g.d.Path] = []*guest{g}, g
-	go g.read(twinEnd)
-	go func() {
-		rd := bufio.NewReader(guestEnd)
-		for {
-			s, err := rd.ReadString('\n')
-			if err != nil {
-				return
-			}
-			rest, ok := strings.CutPrefix(strings.TrimSpace(s), Marker+"exec ")
-			if !ok {
-				continue
-			}
-			id, enc, _ := strings.Cut(rest, " ")
-			script, _ := base64.StdEncoding.DecodeString(enc)
-			out, rc := run(string(script))
-			_, _ = guestEnd.Write([]byte(Marker + "exec-done " + id + " rc=" + strconv.Itoa(rc) + " " + base64.StdEncoding.EncodeToString([]byte(out)) + "\n"))
-		}
-	}()
-	t.Cleanup(func() { twinEnd.Close(); guestEnd.Close() })
 	return a, g
 }
 

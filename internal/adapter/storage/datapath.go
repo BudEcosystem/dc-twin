@@ -142,19 +142,47 @@ func (d *datapath) run(ctx context.Context) {
 			}
 		}
 	}
-	t := time.NewTicker(reconcileEvery)
-	defer t.Stop()
-	for {
-		for _, n := range d.nodes {
-			if ctx.Err() != nil {
-				return
+	// each node on its own, so that one slow to answer holds up no other: when an object of the
+	// system changes, and every reconcileEvery for what changes in the guest
+	eng := d.s.a.rt.Engine
+	id, events := eng.Subscribe(1024)
+	defer func() { eng.Unsubscribe(id) }()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	kicks := make([]chan struct{}, len(d.nodes))
+	for i, n := range d.nodes {
+		kicks[i] = make(chan struct{}, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			t := time.NewTicker(reconcileEvery)
+			defer t.Stop()
+			for ctx.Err() == nil {
+				d.reconcile(ctx, n)
+				select {
+				case <-ctx.Done():
+				case <-t.C:
+				case <-kicks[i]:
+				}
 			}
-			d.reconcile(ctx, n)
-		}
+		}()
+	}
+	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case ev, ok := <-events:
+			if !ok { // dropped for falling behind: what it missed may be this system's
+				id, events = eng.Subscribe(1024)
+			} else if ev.Source.Class == observer.Class || (ev.Path != d.sys.Path && !strings.HasPrefix(ev.Path, d.sys.Path+"/")) {
+				continue
+			}
+			for _, k := range kicks {
+				select {
+				case k <- struct{}{}:
+				default: // it looks again already
+				}
+			}
 		}
 	}
 }
@@ -448,7 +476,7 @@ func (d *datapath) reconcile(ctx context.Context, n *dpNode) {
 	}
 }
 
-// apply runs commands, as few execs as the agent's 2 KiB lines allow.
+// apply runs commands, several to an exec.
 func (d *datapath) apply(ctx context.Context, n *dpNode, cmds []string) error {
 	var batch []string
 	size := 0

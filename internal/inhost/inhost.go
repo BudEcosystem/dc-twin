@@ -21,6 +21,7 @@ package inhost
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -93,15 +94,53 @@ type guest struct {
 	journal   *os.File
 	lastErr   string
 	nextExec  uint64
-	execs     map[uint64]chan execResult // waiting for exec-done, by id
+	execs     map[uint64]*execAnswer // waiting for their answers, by id
 }
 
-// execResult is an exec's answer, or why there is none.
-type execResult struct {
-	out string
-	rc  int
-	err error
+// execAnswer is what has arrived of an exec's answer, or why there is none.
+type execAnswer struct {
+	pieces map[int]string // of the output, in base64, by number
+	done   bool           // its end has arrived: rc and count are known
+	rc     int
+	count  int
+	ask    bool // the end arrived since the twin last looked: what is missing now was lost
+	err    error
+	more   chan struct{} // something arrived
 }
+
+// missing are the pieces still to come: none known, before the answer's end has said how many
+// there are, is piece 0, which asks for the end.
+func (x *execAnswer) missing() []int {
+	if !x.done {
+		return []int{0}
+	}
+	var out []int
+	for n := 1; n <= x.count; n++ {
+		if _, ok := x.pieces[n]; !ok {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func (x *execAnswer) output() (string, error) {
+	var b strings.Builder
+	for n := 1; n <= x.count; n++ {
+		b.WriteString(x.pieces[n])
+	}
+	out, err := base64.StdEncoding.DecodeString(b.String())
+	if err == nil && len(out) > MaxExecOutput {
+		err = fmt.Errorf("more than %d bytes of output", MaxExecOutput)
+	}
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+// execRetry is how long an exec whose answer is incomplete hears nothing before the twin asks
+// for the rest; while its script runs, the agent has nothing to say to that.
+const execRetry = time.Second
 
 // Hello is what the agent says of the guest when the twin attaches.
 type Hello struct {
@@ -336,16 +375,32 @@ func (g *guest) line(s string) {
 		g.mu.Unlock()
 	case "kmsg":
 		g.record(f.Record)
-	case "exec-done":
+	case "exec-out", "exec-done":
 		id, _ := strconv.ParseUint(f.Fields["id"], 10, 64)
-		rc, _ := strconv.Atoi(f.Fields["rc"])
 		g.mu.Lock()
-		ch := g.execs[id]
-		delete(g.execs, id)
-		g.mu.Unlock()
-		if ch != nil {
-			ch <- execResult{out: f.Record, rc: rc}
+		defer g.mu.Unlock()
+		x := g.execs[id]
+		if x == nil {
+			return
 		}
+		if f.Kind == "exec-out" {
+			n, _ := strconv.Atoi(f.Fields["piece"])
+			x.pieces[n] = f.Record
+		} else if f.Fields["rc"] == "lost" {
+			x.err = errors.New("the script did not reach the in-host agent")
+		} else {
+			x.done, x.ask = true, true
+			x.rc, _ = strconv.Atoi(f.Fields["rc"])
+			x.count, _ = strconv.Atoi(f.Fields["pieces"])
+		}
+		x.wake()
+	}
+}
+
+func (x *execAnswer) wake() {
+	select {
+	case x.more <- struct{}{}:
+	default:
 	}
 }
 
@@ -382,12 +437,12 @@ func (g *guest) detach(why string) {
 	was := g.attached
 	g.attached, g.listening = false, false
 	g.pending = nil
-	execs := g.execs
+	for _, x := range g.execs {
+		x.err = errors.New("the in-host agent detached: " + why)
+		x.wake()
+	}
 	g.execs = nil
 	g.mu.Unlock()
-	for _, ch := range execs {
-		ch <- execResult{err: errors.New("the in-host agent detached: " + why)}
-	}
 	if was {
 		g.observe("inhost.agent", "detached", "in-host agent detached: "+why, 0, nil)
 		if g.a.nodes != nil {
@@ -397,41 +452,73 @@ func (g *guest) detach(why string) {
 }
 
 // Exec runs a shell script in an os: twin guest through its in-host agent, and returns its
-// output (stdout and stderr, the first MaxExecOutput bytes) and exit code. It is the twin's own
-// hand in its own guest (a test or scenario configures the guest's network with it), over the
-// console the agent already speaks on; no stack is given it (D10).
+// output (stdout and stderr: all of it, or an error past MaxExecOutput) and exit code. It is the
+// twin's own hand in its own guest (a test or scenario configures the guest's network with it),
+// over the console the agent already speaks on; no stack is given it (D10). The script runs once;
+// what the console loses of its answer is asked for again.
 func (a *Adapter) Exec(ctx context.Context, path, script string) (string, int, error) {
 	g := a.byPath[path]
 	if g == nil {
 		return "", 0, fmt.Errorf("%s has no in-host agent (not an os: twin vm host)", path)
 	}
+	x := &execAnswer{pieces: map[int]string{}, more: make(chan struct{}, 1)}
 	g.mu.Lock()
 	if !g.attached {
 		g.mu.Unlock()
 		return "", 0, fmt.Errorf("%s: the in-host agent is not attached", path)
 	}
+	if g.nextExec == 0 { // ids no earlier twin gave this guest
+		g.nextExec = uint64(time.Now().UnixMilli())
+	}
 	g.nextExec++
 	id := g.nextExec
-	l, err := ExecLine(id, script)
-	if err != nil {
-		g.mu.Unlock()
-		return "", 0, err
-	}
-	ch := make(chan execResult, 1)
 	if g.execs == nil {
-		g.execs = map[uint64]chan execResult{}
+		g.execs = map[uint64]*execAnswer{}
 	}
-	g.execs[id] = ch
+	g.execs[id] = x
 	g.mu.Unlock()
-	g.send(l)
-	select {
-	case r := <-ch:
-		return r.out, r.rc, r.err
-	case <-ctx.Done():
+	defer func() {
 		g.mu.Lock()
+		_, there := g.execs[id] // not once the agent detached
 		delete(g.execs, id)
 		g.mu.Unlock()
-		return "", 0, fmt.Errorf("%s: exec: %w", path, ctx.Err())
+		if there {
+			g.send(execEndLine(id))
+		}
+	}()
+	for _, l := range ExecLines(id, script) {
+		g.send(l)
+	}
+	quiet := time.NewTimer(execRetry)
+	defer quiet.Stop()
+	for {
+		silent := false
+		select {
+		case <-x.more:
+		case <-quiet.C:
+			silent = true
+		case <-ctx.Done():
+			return "", 0, fmt.Errorf("%s: exec: %w", path, ctx.Err())
+		}
+		g.mu.Lock()
+		err, missing, rc := x.err, x.missing(), x.rc
+		ask := x.ask || silent
+		x.ask = false
+		var out string
+		if err == nil && len(missing) == 0 {
+			out, err = x.output()
+		}
+		g.mu.Unlock()
+		if err != nil {
+			return "", 0, fmt.Errorf("%s: exec: %w", path, err)
+		}
+		if len(missing) == 0 {
+			return out, rc, nil
+		}
+		if ask {
+			g.send(execAgainLine(id, missing))
+		}
+		quiet.Reset(execRetry)
 	}
 }
 
