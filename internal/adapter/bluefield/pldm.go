@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"regexp"
+	"slices"
 )
 
 // A BlueField BMC takes its own firmware as a PLDM firmware update package (DMTF DSP0267): a
@@ -32,9 +34,49 @@ type pldmPackage struct {
 
 var bfBMCVersion = regexp.MustCompile(`BF-\d{2}\.\d{2}-\d+`)
 
-// parsePLDM reads a DSP0267 package header and the version its BMC image carries.
-func parsePLDM(b []byte) (*pldmPackage, error) {
-	if len(b) < 36 {
+// pushedImage is an image as it arrives: how much of it has, and the error that cut it off.
+type pushedImage struct {
+	r    io.Reader
+	size int64
+	err  error
+}
+
+func (im *pushedImage) Read(p []byte) (int, error) {
+	if im.err != nil {
+		return 0, im.err
+	}
+	n, err := im.r.Read(p)
+	im.size += int64(n)
+	if err != nil && err != io.EOF {
+		im.err = err
+	}
+	return n, err
+}
+
+// pldmWindow is how much of a package is read at a time, and all that is held of one whose
+// header fits in it. An image is up to 200 MB, and many DPUs' BMCs are updated at once.
+const pldmWindow = 64 << 10
+
+// parsePLDM reads a DSP0267 package header and the version its BMC image carries, holding the
+// header and a window of the images, not the package. It reads an accepted package to its end; one
+// it refuses may be left part read.
+func parsePLDM(im *pushedImage) (*pldmPackage, error) {
+	b := make([]byte, 0, pldmWindow)
+	// has reads on until b holds the package's first n bytes; false if the package is shorter
+	has := func(n int) bool {
+		for len(b) < n {
+			if len(b) == cap(b) {
+				b = slices.Grow(b, pldmWindow)
+			}
+			k, err := im.Read(b[len(b):cap(b)])
+			b = b[:len(b)+k]
+			if err != nil {
+				return len(b) >= n
+			}
+		}
+		return true
+	}
+	if !has(36) {
 		return nil, fmt.Errorf("too short for a PLDM firmware package")
 	}
 	known := false
@@ -56,43 +98,43 @@ func parsePLDM(b []byte) (*pldmPackage, error) {
 	o++ // PackageVersionStringType
 	vl := int(b[o])
 	o++
-	if o+vl > len(b) || hsize > len(b) {
+	if !has(o+vl) || !has(hsize) {
 		return nil, fmt.Errorf("PLDM package header overruns the package")
 	}
 	p := &pldmPackage{version: string(b[o : o+vl])}
 	o += vl
 	// FirmwareDeviceIdentificationArea: records of RecordLength bytes
-	if o >= len(b) {
+	if !has(o + 1) {
 		return nil, fmt.Errorf("PLDM package header truncated")
 	}
 	records := int(b[o])
 	o++
 	for i := 0; i < records; i++ {
-		if o+2 > len(b) {
+		if !has(o + 2) {
 			return nil, fmt.Errorf("PLDM device record %d truncated", i)
 		}
 		rl := int(binary.LittleEndian.Uint16(b[o:]))
-		if rl < 11 || o+rl > len(b) {
+		if rl < 11 || !has(o+rl) {
 			return nil, fmt.Errorf("PLDM device record %d has length %d", i, rl)
 		}
 		o += rl
 	}
 	// ComponentImageInformationArea
-	if o+2 > len(b) {
+	if !has(o + 2) {
 		return nil, fmt.Errorf("PLDM component area truncated")
 	}
 	count := int(binary.LittleEndian.Uint16(b[o:]))
 	o += 2
 	var images [][2]int
 	for i := 0; i < count; i++ {
-		if o+22 > len(b) {
+		if !has(o + 22) {
 			return nil, fmt.Errorf("PLDM component %d truncated", i)
 		}
 		loc := int(binary.LittleEndian.Uint32(b[o+12:]))
 		size := int(binary.LittleEndian.Uint32(b[o+16:]))
 		cvl := int(b[o+21])
 		o += 22
-		if o+cvl > len(b) {
+		if !has(o + cvl) {
 			return nil, fmt.Errorf("PLDM component %d version string truncated", i)
 		}
 		p.components = append(p.components, string(b[o:o+cvl]))
@@ -100,14 +142,59 @@ func parsePLDM(b []byte) (*pldmPackage, error) {
 		images = append(images, [2]int{loc, size})
 	}
 	_ = bitmapBits
-	for _, im := range images {
-		end := im[0] + im[1]
-		if im[0] < 0 || end > len(b) || im[0] >= end {
-			return nil, fmt.Errorf("PLDM component image at %d (%d bytes) lies outside the package (%d bytes)", im[0], im[1], len(b))
-		}
-		if v := bfBMCVersion.Find(b[im[0]:end]); v != nil && p.bmcVersion == "" {
-			p.bmcVersion = string(v)
+	p.findBMCVersion(b, im, images)
+	// where the images end is checked once the package's size is known
+	if _, err := io.Copy(io.Discard, im); err != nil {
+		return nil, err
+	}
+	for _, image := range images {
+		end := image[0] + image[1]
+		if image[0] < 0 || int64(end) > im.size || image[0] >= end {
+			return nil, fmt.Errorf("PLDM component image at %d (%d bytes) lies outside the package (%d bytes)", image[0], image[1], im.size)
 		}
 	}
 	return p, nil
+}
+
+// findBMCVersion sets bmcVersion to the first version in the first of images that carries one. b is
+// what has been read of the package and r is the rest, which it reads only as far as it needs. The
+// images may overlap and come in any order, so each version found is tried against all of them.
+func (p *pldmPackage) findBMCVersion(b []byte, r io.Reader, images [][2]int) {
+	const shortest = len("BF-24.10-1")
+	at := 0 // b's offset in the package
+	for ended := false; ; {
+		done := 0 // how much of b is finished with
+		for len(images) > 0 {
+			m := bfBMCVersion.FindIndex(b[done:])
+			if m == nil {
+				done = max(done, len(b)-(shortest-1)) // a version may have begun in what is kept
+				break
+			}
+			start, end := done+m[0], done+m[1]
+			if end == len(b) && !ended {
+				done = start // its last number may go on
+				break
+			}
+			for i, image := range images {
+				lo, hi := image[0]-at, image[0]+image[1]-at
+				if start >= lo && start+shortest <= hi {
+					p.bmcVersion = string(b[start:min(end, hi)])
+					images = images[:i] // only an earlier image's would replace it
+					break
+				}
+			}
+			done = end
+		}
+		if ended || len(images) == 0 {
+			return
+		}
+		at += done
+		b = b[:copy(b, b[done:])]
+		if len(b) > cap(b)/2 {
+			b = slices.Grow(b, cap(b))
+		}
+		n, err := io.ReadFull(r, b[len(b):cap(b)]) // full, so that a long number is not gone over at each read
+		b = b[:len(b)+n]
+		ended = err != nil
+	}
 }

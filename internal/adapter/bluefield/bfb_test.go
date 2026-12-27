@@ -50,7 +50,7 @@ func TestReadBFB(t *testing.T) {
 }
 
 func TestParsePLDMRefusesOtherFiles(t *testing.T) {
-	if _, err := parsePLDM(bytes.Repeat([]byte{1}, 64)); err == nil {
+	if _, err := parsePLDM(&pushedImage{r: bytes.NewReader(bytes.Repeat([]byte{1}, 64))}); err == nil {
 		t.Fatal("a file that is not a PLDM package was accepted")
 	}
 }
@@ -67,11 +67,12 @@ func TestParsePLDMRealPackage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := parsePLDM(b)
+	p, err := parsePLDM(&pushedImage{r: bytes.NewReader(b)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if p.version != "cec1736ApFwPkg-02410017" || p.bmcVersion != "BF-24.10-17" || len(p.components) != 1 {
 		t.Fatalf("%+v", p)
 	}
+	sameAsWhole(t, "NVIDIA's package", b)
 }
