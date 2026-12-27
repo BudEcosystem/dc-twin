@@ -84,3 +84,21 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- define "dc-twin.shq" -}}
 '{{ replace "'" "'\\''" (toString .) }}'
 {{- end }}
+
+{{/* The event log's size, from the volume it shares with the rest of the state directory: half of
+state.sizeLimit, at most dctwin's own 2 GiB, in 8 segments. The log goes over its size by up to
+one segment before the oldest is removed. Empty where the volume has no limit (unset, or 0). */}}
+{{- define "dc-twin.logArgs" -}}
+{{- $q := toString (default "0" .Values.state.sizeLimit) }}
+{{- $n := regexFind "^([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?" $q }}
+{{- $units := dict "" 1.0 "m" 0.001 "k" 1e3 "M" 1e6 "G" 1e9 "T" 1e12 "P" 1e15 "E" 1e18 "Ki" 1024.0 "Mi" 1048576.0 "Gi" 1073741824.0 "Ti" 1099511627776.0 "Pi" 1125899906842624.0 "Ei" 1152921504606846976.0 }}
+{{- $unit := trimPrefix $n $q }}
+{{- if or (not $n) (not (hasKey $units $unit)) }}{{ fail (printf "state.sizeLimit %q: not a size (e.g. 2Gi, 500Mi)" $q) }}{{ end }}
+{{- $volume := mulf (float64 $n) (get $units $unit) }}
+{{- if gt $volume 0.0 }}
+{{- $log := int64 (minf (divf $volume 2.0) 2147483648.0) }}
+{{- if lt $log 1048576 }}{{ fail (printf "state.sizeLimit %q: too small for the twin's state (e.g. 2Gi, 500Mi)" $q) }}{{ end -}}
+- --log-max={{ $log }}
+- --log-segment={{ div $log 8 }}
+{{- end }}
+{{- end }}

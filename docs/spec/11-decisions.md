@@ -220,7 +220,8 @@ at a segment size, and closed segments, an estate restart's `events.<time>.jsonl
 removed oldest first while the log is over its total or past its age (`dctwin up --log-max 2G
 --log-age 168h --log-segment 256M`, the defaults); each removal is committed as a twin event
 naming what went. Snapshot-based compaction is not built: a removed segment's events are gone, and
-a cause chain into them ends at the retention event.
+a cause chain into them ends at the retention event. The Helm chart gives the log half of the
+state volume's `sizeLimit`, at most the 2 GiB, so a full log does not get the pod evicted.
 
 ### D28 — One expression language and a trigger registry
 Every condition, predicate and input mapping in profiles, formats, stacks and scenarios is **CEL**
