@@ -652,3 +652,86 @@ func TestBMCNVRAMKeepsPasswordsToItsFiles(t *testing.T) {
 		}
 	}
 }
+
+// No password a stack PATCHes on a BMC's resources is kept among its patches, in the journal or
+// in bmc-nvram.json, whatever the vendor calls it; the settings beside it are. One an older
+// dctwin left in either file is dropped at the start, off the disk too, and changes no account.
+func TestBMCNVRAMKeepsNoPasswordAmongThePatches(t *testing.T) {
+	const secret, res = "s3cret-Pw", "/redfish/v1/Managers/1"
+	body := func() map[string]any {
+		return map[string]any{
+			"Password": secret,
+			"Attributes": map[string]any{"Users.2.Password": secret, "Users.2.SNMPv3PrivacyPassphrase": secret, "Users.2.Enable": "Enabled",
+				"Users.2.EnableSNMPv3Passphrase": "Disabled"},
+			"Oem":               map[string]any{"Vendor": []any{map[string]any{"UserName": "u", "NewPassword": secret, "BackupPasswd2": secret}}},
+			"MinPasswordLength": 12, "PasswordChangeRequired": true, "PasswordExpiration": "2027-01-01T00:00:00Z",
+		}
+	}
+	want := `{"Attributes":{"Users.2.Enable":"Enabled","Users.2.EnableSNMPv3Passphrase":"Disabled"},"MinPasswordLength":12,` +
+		`"Oem":{"Vendor":[{"UserName":"u"}]},"PasswordChangeRequired":true,"PasswordExpiration":"2027-01-01T00:00:00Z"}`
+	kept := func(e *Engine, path string) string {
+		b, _ := json.Marshal(e.M.DeviceBy[path].State.Patches[res])
+		return string(b)
+	}
+	onDisk := func(dir string) (where []string) {
+		for _, name := range []string{nvramFile, nvramJournal} {
+			if b, err := os.ReadFile(filepath.Join(dir, name)); err == nil && strings.Contains(string(b), secret) {
+				where = append(where, name)
+			}
+		}
+		return where
+	}
+
+	dir := t.TempDir()
+	e := keep(t, virtualNVL(t), dir)
+	bmcs := bmcsWithAccounts(e)
+	a, b := bmcs[0].Path, bmcs[1].Path
+	if err := e.Patch(Request{Path: a, Source: stack}, res, body()); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Patch(Request{Path: a, Source: stack}, res+"/only", map[string]any{"Password": secret}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(readFile(t, dir, nvramJournal)), "Users.2.Enable") {
+		t.Fatal("the PATCH is not in the journal")
+	}
+	if got := kept(e, a); got != want {
+		t.Errorf("kept %s, want %s", got, want)
+	}
+	if where := onDisk(dir); where != nil {
+		t.Errorf("a PATCHed password is in %v", where)
+	}
+	e.foldNVRAM()
+	if where := onDisk(dir); where != nil {
+		t.Errorf("a PATCHed password is in %v after the rewrite", where)
+	}
+
+	// what an older dctwin left: a's in bmc-nvram.json, b's in the journal
+	old := keptNow(e)
+	account := "/redfish/v1/AccountService/Accounts/1"
+	rec := old[a]
+	rec.Patches = map[string]map[string]any{res: body(), account: {"Password": secret}}
+	old[a] = rec
+	f, _ := json.Marshal(old)
+	writeFile(t, f, dir, nvramFile)
+	rec = old[b]
+	rec.Patches = map[string]map[string]any{res: body()}
+	line, _ := json.Marshal(nvramLine{Path: b, Record: &rec})
+	writeFile(t, []byte(`{"snapshot":"`+fingerprint(f)+"\"}\n"+string(line)+"\n"), dir, nvramJournal)
+	if where := onDisk(dir); len(where) != 2 {
+		t.Fatalf("the older files hold the password in %v", where)
+	}
+	next := keep(t, virtualNVL(t), dir)
+	if kept(next, a) != want || kept(next, b) != want {
+		t.Errorf("restored %s and %s, want %s", kept(next, a), kept(next, b), want)
+	}
+	if p, ok := next.M.DeviceBy[a].State.Patches[account]; ok {
+		t.Errorf("an empty patch was restored: %v", p)
+	}
+	if hasPassword(next, a, secret) || !hasPassword(next, a, next.M.DeviceBy[a].Identity.BMCPassword) {
+		t.Error("the older run's PATCH changed the account")
+	}
+	if where := onDisk(dir); where != nil {
+		t.Errorf("the older run's password is still in %v", where)
+	}
+}

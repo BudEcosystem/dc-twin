@@ -466,7 +466,9 @@ func protocolEnabled(d *model.Device, name string) bool {
 	return true
 }
 
-// Patch stores PATCHed properties of a protocol resource in the model (owned state).
+// Patch stores PATCHed properties of a protocol resource in the model (owned state), but no
+// password: a BMC never serves one back, and nothing else reads it here (an account's is
+// UpdateAccount's to keep).
 func (e *Engine) Patch(r Request, resource string, props map[string]any) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -475,12 +477,14 @@ func (e *Engine) Patch(r Request, resource string, props map[string]any) error {
 		return err
 	}
 	c := e.logRequest(r, httpStatus(r, 200))
-	cur := d.State.Patches[resource]
-	if cur == nil {
-		cur = map[string]any{}
+	if kept := withoutPasswords(props); len(kept) > 0 {
+		cur := d.State.Patches[resource]
+		if cur == nil {
+			cur = map[string]any{}
+		}
+		deepMerge(cur, kept)
+		d.State.Patches[resource] = cur
 	}
-	deepMerge(cur, props)
-	d.State.Patches[resource] = cur
 	e.stateEvent(d.Path, "patch:"+resource, nil, keys(props), r.Source, c, "")
 	e.nvramChanged(d)
 	return nil
@@ -509,6 +513,52 @@ func keys(m map[string]any) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// withoutPasswords is a copy of props without the passwords in it, however deep and whatever a
+// vendor calls them (Password, Users.2.Password, SNMPv3PrivacyPassphrase, CHAPSecret). Settings
+// about passwords stay: MinPasswordLength, PasswordChangeRequired, EnableSNMPv3Passphrase.
+func withoutPasswords(props map[string]any) map[string]any {
+	out := make(map[string]any, len(props))
+	for k, v := range props {
+		if !(isPasswordName(k) && isSecretValue(v)) {
+			out[k] = passwordsDropped(v)
+		}
+	}
+	return out
+}
+
+func passwordsDropped(v any) any {
+	switch v := v.(type) {
+	case map[string]any:
+		return withoutPasswords(v)
+	case []any:
+		out := make([]any, len(v))
+		for i := range v {
+			out[i] = passwordsDropped(v[i])
+		}
+		return out
+	}
+	return v
+}
+
+func isPasswordName(k string) bool {
+	k = strings.TrimRight(strings.ToLower(k), "0123456789")
+	for _, s := range []string{"password", "passwd", "passphrase", "pwd", "secret"} {
+		if strings.HasSuffix(k, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// isSecretValue is whether a password's name can be holding one: a null or a switch does not.
+func isSecretValue(v any) bool {
+	switch v {
+	case nil, true, false, "Enabled", "Disabled":
+		return false
+	}
+	return true
 }
 
 func deepMerge(dst, src map[string]any) {
