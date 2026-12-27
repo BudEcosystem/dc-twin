@@ -362,26 +362,27 @@ func (e *Engine) ComponentHealth(c *model.Component) (string, string) {
 }
 
 // rollup commits health changes of components and devices (cause-chained), of the devices
-// touched since the last one.
+// touched since the last one. A sub-device and the component it is in its parent (a DPU) share a
+// path, and so one committed health: the component's, which counts what is on either. The parent
+// commits it, and the sub-device only its own components'.
 func (e *Engine) rollup(cause uint64) {
 	if e.rolling != nil {
 		e.rolling()
 	}
 	for _, d := range takeStale(&e.stale.devices, e.M.Devices) {
 		for _, c := range d.Components {
-			h := model.OK
-			for _, f := range e.faultsOnComponent(c) {
-				h = model.WorstHealth(h, f.Health)
-			}
+			h := e.componentHealth(c)
 			if prev := e.health[c.Path]; prev != h && !(prev == "" && h == model.OK) {
 				e.health[c.Path] = h
 				e.stateEvent(c.Path, "health", prev, h, behaviourSrc, cause, h)
 			}
 		}
+		if d.Parent != nil {
+			continue
+		}
 		h := e.deviceHealth(d)
 		if prev := e.health[d.Path]; prev != h && !(prev == "" && h == model.OK) {
 			e.health[d.Path] = h
-			e.stale.family(d) // it may differ again at once: see family
 			e.stateEvent(d.Path, "health", prev, h, behaviourSrc, cause, h)
 		}
 	}
