@@ -34,6 +34,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -57,6 +58,8 @@ type Net struct {
 
 	// L2 is the TAP substrate when spec.adapters.network.substrate is tap (nil otherwise).
 	L2 L2
+
+	halfClosedIdle time.Duration
 }
 
 // New creates the substrate. basePort is the first port allocated.
@@ -64,7 +67,7 @@ func New(stateDir string, basePort int) (*Net, error) {
 	if basePort == 0 {
 		basePort = 24000
 	}
-	n := &Net{BindIP: "127.0.0.1", next: basePort, Endpoints: map[string]map[string]string{}, routes: map[string]string{}, stateDir: stateDir}
+	n := &Net{BindIP: "127.0.0.1", next: basePort, Endpoints: map[string]map[string]string{}, routes: map[string]string{}, stateDir: stateDir, halfClosedIdle: halfClosedIdle}
 	if err := n.loadOrCreateCA(); err != nil {
 		return nil, err
 	}
@@ -529,27 +532,47 @@ func (n *Net) serveConnect(w http.ResponseWriter, r *http.Request) {
 		b, _ := buf.Peek(buf.Reader.Buffered())
 		up.Write(b)
 	}
-	go func() {
-		sent := make(chan struct{})
-		go func() { defer close(sent); relayOneWay(up, conn) }()
-		relayOneWay(conn, up)
-		<-sent
-		up.Close()
-		conn.Close()
-	}()
+	go relayBothWays(conn, up, n.halfClosedIdle)
+}
+
+// halfClosedIdle is how long the site gateway keeps a tunnel one side of which has finished
+// sending, while the other side sends nothing. Without a limit, an endpoint that never answers
+// would hold the tunnel for good after its client has gone, which looks the same.
+const halfClosedIdle = 2 * time.Minute
+
+// relayBothWays relays between a and b until both directions have ended, and closes them.
+func relayBothWays(a, b net.Conn, idle time.Duration) {
+	var half atomic.Bool // one direction has ended
+	sent := make(chan struct{})
+	go func() { defer close(sent); relayOneWay(b, a, &half, idle) }()
+	relayOneWay(a, b, &half, idle)
+	<-sent
+	a.Close()
+	b.Close()
 }
 
 // relayOneWay copies src to dst until src ends. An end of stream is passed on as one, and dst can
 // still answer: a client may finish sending before it reads (nc -N, a TLS close_notify and FIN),
-// and closing dst then would lose the answer. After an error the connection is of no more use,
-// and closing dst ends the other direction too.
-func relayOneWay(dst, src net.Conn) {
-	if _, err := io.Copy(dst, src); err == nil {
-		if c, ok := dst.(interface{ CloseWrite() error }); ok && c.CloseWrite() == nil {
-			return
+// and closing dst then would lose the answer. The answer's direction then ends too once it
+// carries nothing for idle (at most twice that, for the limit is looked at once per idle). After
+// an error the connection is of no more use, and closing dst ends the other direction too.
+func relayOneWay(dst, src net.Conn, half *atomic.Bool, idle time.Duration) {
+	for {
+		n, err := io.Copy(dst, src)
+		if n > 0 && half.Load() && errors.Is(err, os.ErrDeadlineExceeded) {
+			src.SetReadDeadline(time.Now().Add(idle))
+			continue
 		}
+		if err == nil {
+			if c, ok := dst.(interface{ CloseWrite() error }); ok && c.CloseWrite() == nil {
+				half.Store(true)
+				dst.SetReadDeadline(time.Now().Add(idle)) // the other direction reads dst
+				return
+			}
+		}
+		dst.Close()
+		return
 	}
-	dst.Close()
 }
 
 // Write saves the endpoint directory, routes and CA for clients (compat harnesses, the CLI).

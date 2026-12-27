@@ -12,13 +12,14 @@ import (
 
 // tunnel opens a CONNECT tunnel through a site gateway and returns the client's end, a reader of
 // it and the endpoint's end.
-func tunnel(t *testing.T) (*net.TCPConn, *bufio.Reader, *net.TCPConn) {
+func tunnel(t *testing.T, idle time.Duration) (*net.TCPConn, *bufio.Reader, *net.TCPConn) {
 	t.Helper()
 	n, err := New(t.TempDir(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(n.Close)
+	n.halfClosedIdle = idle
 	if err := n.StartGateway("127.0.0.1:0"); err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +53,7 @@ func tunnel(t *testing.T) (*net.TCPConn, *bufio.Reader, *net.TCPConn) {
 
 // A client that has finished sending still gets the answer, all of it.
 func TestGatewayAnswersAClientThatFinishedSending(t *testing.T) {
-	c, br, up := tunnel(t)
+	c, br, up := tunnel(t, halfClosedIdle)
 	io.WriteString(c, "request")
 	c.CloseWrite()
 	if b, err := io.ReadAll(up); err != nil || string(b) != "request" {
@@ -67,7 +68,7 @@ func TestGatewayAnswersAClientThatFinishedSending(t *testing.T) {
 
 // And the other way: an endpoint that has finished sending still reads what the client sends.
 func TestGatewayRelaysToAnEndpointThatFinishedSending(t *testing.T) {
-	c, br, up := tunnel(t)
+	c, br, up := tunnel(t, halfClosedIdle)
 	io.WriteString(up, "banner")
 	up.CloseWrite()
 	if b, err := io.ReadAll(br); err != nil || string(b) != "banner" {
@@ -84,7 +85,7 @@ func TestGatewayRelaysToAnEndpointThatFinishedSending(t *testing.T) {
 func TestGatewayEndsATunnelThatWasReset(t *testing.T) {
 	for _, side := range []string{"client", "endpoint"} {
 		t.Run(side, func(t *testing.T) {
-			c, _, up := tunnel(t)
+			c, _, up := tunnel(t, halfClosedIdle)
 			reset, idle := c, up
 			if side == "endpoint" {
 				reset, idle = up, c
@@ -107,5 +108,62 @@ func TestGatewayEndsATunnelThatWasReset(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 		})
+	}
+}
+
+// A tunnel one side of which has ended is closed both ways once the other side has sent nothing
+// for the limit, whichever side that is: an endpoint that ignores its client's end of stream does
+// not hold it.
+func TestGatewayClosesAHalfClosedTunnelThatCarriesNothing(t *testing.T) {
+	const idle = 200 * time.Millisecond
+	for _, side := range []string{"client", "endpoint"} {
+		t.Run(side, func(t *testing.T) {
+			c, _, up := tunnel(t, idle)
+			ended, silent := c, up
+			if side == "endpoint" {
+				ended, silent = up, c
+			}
+			start := time.Now()
+			ended.CloseWrite()
+			// the side that ended is told: its connection is closed, though the other never spoke
+			if _, err := ended.Read(make([]byte, 1)); err == nil {
+				t.Fatal("read data nobody sent")
+			} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				t.Fatal("the tunnel is still open")
+			}
+			if d := time.Since(start); d < idle {
+				t.Fatalf("closed after %s, before the limit", d)
+			}
+			// and so is the silent one's: a write is refused
+			for {
+				if _, err := silent.Write([]byte("x")); err != nil {
+					if ne, ok := err.(net.Error); ok && ne.Timeout() {
+						t.Fatal("the gateway still holds the silent side's connection")
+					}
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		})
+	}
+}
+
+// The limit is on silence, not on the answer's length: one that keeps coming is relayed whole.
+// And a tunnel neither side of which has ended may stay silent.
+func TestGatewayKeepsAHalfClosedTunnelThatStillAnswers(t *testing.T) {
+	const idle = 400 * time.Millisecond
+	c, br, up := tunnel(t, idle)
+	time.Sleep(3 * idle)
+	c.CloseWrite()
+	const parts = 30 // three times the limit
+	go func() {
+		for range parts {
+			time.Sleep(idle / 10)
+			io.WriteString(up, "part")
+		}
+		up.Close()
+	}()
+	if n, err := io.Copy(io.Discard, br); err != nil || n != 4*parts {
+		t.Fatalf("the client read %d bytes of %d, %v", n, 4*parts, err)
 	}
 }
