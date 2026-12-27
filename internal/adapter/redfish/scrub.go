@@ -21,6 +21,17 @@ import (
 // and are served as captured.
 var noIdentity = map[string]bool{"n/a": true, "na": true, "none": true, "unknown": true, "not specified": true, "null": true}
 
+// aboutNeighbour says a property describes the switch at the other end of a cable, not the machine:
+// two machines on one switch report the same one, so it is served as captured. What the machine
+// itself announces (LLDPTransmit) is the machine's.
+func aboutNeighbour(property string) bool {
+	switch property[strings.LastIndexByte(property, '.')+1:] { // iDRAC's attributes: "NIC.1.SwitchConnection"
+	case "LLDPReceive", "SwitchConnectionID", "SwitchPortConnectionID", "SwitchConnection", "SwitchPortConnection":
+		return true
+	}
+	return false
+}
+
 // captured is what a tree says about the machine it was captured from.
 type captured struct {
 	own      []string // the machine's own serial, in each form the capture has ("bind")

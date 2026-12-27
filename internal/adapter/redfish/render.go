@@ -246,6 +246,9 @@ func (r *renderer) scrub(v any, path string) {
 	switch x := v.(type) {
 	case map[string]any:
 		for k, val := range x {
+			if aboutNeighbour(k) {
+				continue
+			}
 			kind, ok := b.scrubKinds[k]
 			if !ok {
 				kind, ok = scrubKeys[k]

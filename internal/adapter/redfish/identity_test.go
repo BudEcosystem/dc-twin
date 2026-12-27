@@ -21,6 +21,11 @@ import (
 // everyDialect is an estate with two devices of one profile for every captured dialect.
 func everyDialect(t *testing.T) (*twin.Twin, *rfa.Adapter, map[string][2]*model.Device) {
 	t.Helper()
+	return everyDialectSeeded(t, 7)
+}
+
+func everyDialectSeeded(t *testing.T, seed int) (*twin.Twin, *rfa.Adapter, map[string][2]*model.Device) {
+	t.Helper()
 	b, err := os.ReadFile("../../../examples/estates/oracle-libredfish.yaml")
 	if err != nil {
 		t.Fatal(err)
@@ -28,6 +33,7 @@ func everyDialect(t *testing.T) (*twin.Twin, *rfa.Adapter, map[string][2]*model.
 	y := strings.ReplaceAll(string(b), "servers: 1", "servers: 2")
 	y = strings.Replace(y, "positions: 4\n              racks:\n", "positions: 4\n              racks:\n                - { name: a03, position: 3, format: nvidia/gb300-nvl72 }\n", 1)
 	y = strings.ReplaceAll(y, "capacityW: 600000", "capacityW: 900000")
+	y = strings.Replace(y, "seed: 7", fmt.Sprintf("seed: %d", seed), 1)
 	path := filepath.Join(t.TempDir(), "every-dialect.yaml")
 	if err := os.WriteFile(path, []byte(y), 0o600); err != nil {
 		t.Fatal(err)
@@ -213,6 +219,10 @@ var mayBeEqual = []struct {
 	// Lenovo names a NIC's settings after its MAC, in the registry's text and as the keys of the
 	// Bios resource, which a client writes: the twin does not rename settings.
 	{why: "a BIOS setting's name", path: regexp.MustCompile(`(?i)registr`), prop: regexp.MustCompile(`(Name|Path|Attribute|DependencyFor)$`), val: regexp.MustCompile(`^(\./)?MellanoxNetworkAdapter[-_]A088C2C36F6E[-_]`)},
+	// the switch at the other end of a cable is not the machine's: two machines on one switch
+	// report the same one
+	{why: "the connected switch and its port (Dell)", prop: aSwitch},
+	{why: "the LLDP neighbour", prop: regexp.MustCompile(`(^|/)LLDPReceive/`)},
 	{why: "Dell's code of the model", prop: regexp.MustCompile(`LCAttributes\.1\.SystemID$`)},
 	{why: "a port's number on its adapter", prop: regexp.MustCompile(`(^|/)PortId$`), val: regexp.MustCompile(`^[0-9]I?$`)},
 	{why: "the slot's label, not a tag", path: regexp.MustCompile(`^/redfish/v1/Chassis/DGX/PCIeDevices/`), prop: regexp.MustCompile(`^AssetTag$`)},
@@ -461,5 +471,91 @@ func TestDerivedFormsAgree(t *testing.T) {
 		if found == 0 {
 			t.Errorf("%s: no boot option names a MAC of the system's NICs %v", d.Path, macs)
 		}
+	}
+}
+
+// Two machines on one switch report the same switch, as captured; what a NIC itself announces
+// over LLDP is its own.
+func TestMachinesReportTheSwitchTheyShare(t *testing.T) {
+	tw, a, pairs := everyDialect(t)
+	for name, ids := range map[string]int{"oem-dell/idrac": 0, "oem-dell/idrac-multi-dpu": 0, "oem-hpe/ilo": 0} {
+		captured := captureOf(t, tw, pairs[name][0])
+		var announced [2]map[string]string
+		for i, d := range pairs[name] {
+			announced[i] = map[string]string{}
+			for path, doc := range crawl(t, tw, a, d) {
+				was := map[string]string{}
+				leaves(captured[path], "", func(prop, v string) { was[prop] = v })
+				leaves(doc, "", func(prop, v string) {
+					switch {
+					case aSwitch.MatchString(prop):
+						if v != was[prop] {
+							t.Errorf("%s: %s#%s is %q, the capture's switch is %q", d.Path, path, prop, v, was[prop])
+						}
+						if aNIC.MatchString(v) {
+							ids++
+						}
+					case strings.Contains(prop, "LLDPTransmit/ChassisId") && aNIC.MatchString(v):
+						announced[i][path+"#"+prop] = v
+					}
+				})
+			}
+		}
+		if strings.HasPrefix(name, "oem-dell") && ids == 0 {
+			t.Errorf("%s: no connected switch was found", name)
+		}
+		for at, v := range announced[0] {
+			if announced[1][at] == v {
+				t.Errorf("%s: two machines announce %s at %s", name, v, at)
+			}
+		}
+		if name == "oem-hpe/ilo" && len(announced[0]) == 0 {
+			t.Errorf("%s: no port announces itself", name)
+		}
+	}
+}
+
+var aSwitch = regexp.MustCompile(`(^|[/.])Switch(Port)?Connection(ID)?$`)
+
+var aNIC = regexp.MustCompile(`(?i)^([0-9a-f]{2}:){5}[0-9a-f]{2}$`)
+
+// A twin started again from the same estate and seed serves the same identities, with nothing
+// kept from the first: a new state directory, and its captures read again. Another seed is other
+// machines.
+func TestIdentitiesSurviveARestart(t *testing.T) {
+	vendors := []string{"oem-dell/idrac", "oem-lenovo/xcc", "oem-hpe/ilo", "oem-supermicro/redfish"}
+	run := func(seed int) map[string]map[string]string { // dialect -> resource#property -> value
+		rfa.ForgetTrees()
+		tw, a, pairs := everyDialectSeeded(t, seed)
+		defer tw.Down()
+		out := map[string]map[string]string{}
+		for _, name := range vendors {
+			d := pairs[name][0]
+			host := rfa.Hostname(d) // the rack's and the device's names: any seed's
+			out[name] = map[string]string{}
+			for path, doc := range crawl(t, tw, a, d) {
+				leaves(doc, "", func(prop, v string) {
+					if identityLike(prop, v) && !strings.Contains(v, host) && !allowed(path, prop, v) {
+						out[name][path+"#"+prop] = v
+					}
+				})
+			}
+		}
+		return out
+	}
+	first, again, other := run(7), run(7), run(8)
+	for _, name := range vendors {
+		if len(first[name]) < 50 || len(first[name]) != len(again[name]) {
+			t.Errorf("%s: %d identities, then %d", name, len(first[name]), len(again[name]))
+		}
+		for at, v := range first[name] {
+			if again[name][at] != v {
+				t.Errorf("%s: %s is %q, and %q after a restart", name, at, v, again[name][at])
+			}
+			if other[name][at] == v {
+				t.Errorf("%s: %s is %q with another seed too", name, at, v)
+			}
+		}
+		t.Logf("%s: %d identities", name, len(first[name]))
 	}
 }

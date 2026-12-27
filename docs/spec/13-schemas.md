@@ -252,7 +252,9 @@ instead, wherever the capture has the captured machine's: two devices of one pro
 - `scrub` in a dialect names the vendor's own properties. Kinds: `serial`, `uuid`, `mac`,
   `hostname`, `bmcMAC`, `macGUID`, `guidOfBMCMAC`, `smbiosGUID`, `platformGUID`, `snmpEngineID`,
   `iqn`, `wwn` (EUI-64, NAA or UUID) and `hex`.
-- Served as captured: links and resource ids, certificates, the names of BIOS settings, and
+- Served as captured: what describes the LLDP neighbour or the connected switch (`LLDPReceive`,
+  Dell's `SwitchConnectionID` and `SwitchPortConnectionID` and the iDRAC attributes of those names),
+  which is not the machine's and which machines on one switch share; links and resource ids, certificates, the names of BIOS settings, and
   identifiers of a type (part numbers, PCI ids, device classes, Secure Boot owners).
 
 ## Names, pins and the lockfile
