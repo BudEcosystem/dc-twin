@@ -3,7 +3,8 @@
 // to reach a storage system's volume as SNAP reaches a remote target (docs/reviews/2026-11-08-storage-deep-dive.md
 // 5.3, P5). It connects one admin queue and one I/O queue, enables the controller, identifies
 // namespace 1 and reads, writes and flushes it, one command at a time; no digests, no TLS, no
-// keep-alive (KATO 0), no in-capsule data on the I/O queue (writes go by R2T).
+// keep-alive (KATO 0). A write that fits the controller's I/O command capsule (IOCCSZ) carries its
+// data in it, a larger one's data goes by R2T.
 package nvmetcp
 
 import (
@@ -63,6 +64,7 @@ type queue struct {
 	c       net.Conn
 	cid     uint16
 	maxData uint32    // the controller's MAXH2CDATA
+	inline  int       // the most data a command's capsule carries (inlineSize)
 	until   time.Time // while Dial runs: its caller's deadline, which bounds each command too
 	broken  atomic.Bool
 }
@@ -112,10 +114,17 @@ func Dial(ctx context.Context, addr, subnqn, hostnqn string, dial func(ctx conte
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	// Identify Namespace 1: its size and LBA format
+	// Identify Controller: how much data an I/O command's capsule carries
 	id := make([]byte, 4096)
 	var sqe [64]byte
 	sqe[0] = 0x06
+	binary.LittleEndian.PutUint32(sqe[40:], 1) // CNS 1
+	if _, err := s.admin.read(sqe, id); err != nil {
+		return fail(fmt.Errorf("identify controller: %w", err))
+	}
+	inline := inlineSize(id)
+	// Identify Namespace 1: its size and LBA format
+	clear(id)
 	binary.LittleEndian.PutUint32(sqe[4:], s.nsid)
 	binary.LittleEndian.PutUint32(sqe[40:], 0) // CNS 0
 	if _, err := s.admin.read(sqe, id); err != nil {
@@ -131,8 +140,20 @@ func Dial(ctx context.Context, addr, subnqn, hostnqn string, dial func(ctx conte
 	if s.io, _, err = connectQueue(ctx, dial, addr, 1, 31, s.cntlid, subnqn, hostnqn, hostid); err != nil {
 		return fail(fmt.Errorf("I/O queue: %w", err))
 	}
+	s.io.inline = inline
 	s.admin.until, s.io.until = time.Time{}, time.Time{} // from here each command has its own
 	return s, nil
+}
+
+// inlineSize is the most data an I/O command's capsule carries, from the controller's Identify
+// data: IOCCSZ (in 16-byte units) less the 64-byte command, or none when the controller wants the
+// data at an offset (ICDOFF, which NVMe/TCP controllers leave 0).
+func inlineSize(id []byte) int {
+	ioccsz := int64(binary.LittleEndian.Uint32(id[1792:])) * 16
+	if ioccsz <= 64 || binary.LittleEndian.Uint16(id[1800:]) != 0 {
+		return 0
+	}
+	return int(min(ioccsz-64, 1<<20))
 }
 
 // Broken is whether a queue's connection has failed (the target restarted, the connection
@@ -280,8 +301,16 @@ func (q *queue) propGet(offset uint32) (uint64, error) {
 	return binary.LittleEndian.Uint64(cqe[0:8]), nil
 }
 
-func (q *queue) read(sqe [64]byte, into []byte) ([]byte, error)  { return q.command(sqe, nil, into) }
-func (q *queue) write(sqe [64]byte, from []byte) ([]byte, error) { return q.commandR2T(sqe, from) }
+func (q *queue) read(sqe [64]byte, into []byte) ([]byte, error) { return q.command(sqe, nil, into) }
+
+// write sends data in the command's capsule when it fits. It is not a matter of speed only: Linux's
+// target expects a write that fits to come so, and never asks for its data by R2T.
+func (q *queue) write(sqe [64]byte, from []byte) ([]byte, error) {
+	if len(from) <= q.inline {
+		return q.command(sqe, from, nil)
+	}
+	return q.commandR2T(sqe, from)
+}
 
 // command sends a capsule (with in-capsule data, or asking for into's length from the
 // controller) and reads to its response; it returns the CQE.
