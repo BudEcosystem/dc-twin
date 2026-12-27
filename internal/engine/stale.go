@@ -38,9 +38,14 @@ func newStale(m *model.Model) stale {
 }
 
 // touch marks a device and the domains of its rack for the next roll-up; the caller holds the
-// write lock.
+// write lock. The health of a sub-device (a DPU) is committed by its parent (rollup), so that is
+// marked too.
 func (e *Engine) touch(d *model.Device) {
-	e.stale.family(d)
+	for x := d; x != nil; x = x.Parent {
+		if i, ok := e.stale.deviceAt[x]; ok {
+			e.stale.devices.add(i)
+		}
+	}
 	if r := d.RackOf(); r != nil {
 		for _, i := range e.stale.domainsAt[r] {
 			e.stale.domains.add(i)
@@ -67,18 +72,6 @@ func (e *Engine) writeMode(n *model.PowerNode, mode string) {
 func (e *Engine) writeFaults(f *ActiveFault, faults []*ActiveFault) {
 	e.faults = faults
 	e.touch(f.Device)
-}
-
-// family marks a device with its parent and its sub-devices. A sub-device and the component it is
-// in its parent (a DPU) share a path, and so one committed health, which a roll-up commits from
-// both, the parent's component first. While the two differ every roll-up finds a change, so one
-// that commits a device's health marks its family again.
-func (s *stale) family(d *model.Device) {
-	for _, x := range append([]*model.Device{d, d.Parent}, d.Children...) {
-		if i, ok := s.deviceAt[x]; ok {
-			s.devices.add(i)
-		}
-	}
 }
 
 func (s *stale) everything() {
