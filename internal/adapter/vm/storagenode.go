@@ -93,9 +93,9 @@ func fetchStoragePackages(dir, arch string, w io.Writer) error {
 // every storage node's initrd.
 const storageLayout = "merged-usr/2"
 
-// BuildStorageInitrd writes <dir>/initrd-twin-storage: the twin's initrd (BuildInitrd), then an
-// archive with the storage packages' files and /usr/sbin/dctwin-storage. Rebuilt when its inputs
-// change.
+// BuildStorageInitrd writes <dir>/initrd-twin-storage-<digest of its inputs>: the twin's initrd (BuildInitrd), then an
+// archive with the storage packages' files and /usr/sbin/dctwin-storage. Built once for its
+// inputs, as the twin's initrd is.
 func BuildStorageInitrd(g GuestImage, dir string) (string, error) {
 	base, err := BuildInitrd(g, dir)
 	if err != nil {
@@ -110,12 +110,9 @@ func BuildStorageInitrd(g GuestImage, dir string) (string, error) {
 	for _, f := range StoragePackages[g.Arch] {
 		h.Write([]byte(f.SHA256))
 	}
-	stamp := hex.EncodeToString(h.Sum(nil))
-	out := filepath.Join(dir, "initrd-twin-storage")
-	if b, err := os.ReadFile(out + ".sha256"); err == nil && strings.TrimSpace(string(b)) == stamp {
-		if _, err := os.Stat(out); err == nil {
-			return out, nil
-		}
+	out := filepath.Join(dir, "initrd-twin-storage-"+hex.EncodeToString(h.Sum(nil)[:8]))
+	if _, err := os.Stat(out); err == nil {
+		return out, nil
 	}
 	b, err := os.ReadFile(base)
 	if err != nil {
@@ -152,15 +149,7 @@ func BuildStorageInitrd(g GuestImage, dir string) (string, error) {
 	mkdirs("usr/sbin/dctwin-storage")
 	cw.file("usr/sbin/dctwin-storage", 0o100755, []byte(storageScript))
 	cw.trailer()
-	tmp := out + ".partial"
-	if err := os.WriteFile(tmp, buf.Bytes(), 0o644); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmp, out); err != nil {
-		return "", err
-	}
-	_ = os.WriteFile(out+".sha256", []byte(stamp+"\n"), 0o644)
-	return out, nil
+	return out, writeWhole(out, buf.Bytes())
 }
 
 // unpackAPK copies an Alpine package's files and symbolic links into the archive. A package is
