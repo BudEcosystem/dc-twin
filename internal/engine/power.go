@@ -44,7 +44,7 @@ func (e *Engine) logRequest(r Request, status int) uint64 {
 
 // LogRead records a read request (inventory.read, health.read …) by its canonical name.
 func (e *Engine) LogRead(r Request, status int) uint64 {
-	e.mu.Lock()
+	e.mu.LockQuietly()
 	defer e.mu.Unlock()
 	return e.logRequest(r, status)
 }

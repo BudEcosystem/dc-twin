@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/BudEcosystem/dc-twin/internal/model"
@@ -22,7 +23,9 @@ import (
 
 // Engine owns the model. Every mutation holds mu for writing; adapters read under Read.
 type Engine struct {
-	mu        sync.RWMutex
+	mu        stateLock
+	quiet     bool // the last tick's derivation changed nothing, and time alone changes nothing (clockStep)
+	recheck   bool // in tests: what a tick skips is derived all the same, and must change nothing (recheckTick)
 	M         *model.Model
 	Reg       *pack.Registry
 	virtual   bool
@@ -97,7 +100,7 @@ func New(m *model.Model, reg *pack.Registry, logPath string) (*Engine, error) {
 		health: map[string]string{}, sensorSt: map[string]string{}, anchors: map[string]anchor{},
 		domains: map[string]string{}, flowLost: map[string]time.Time{}, rng: rand.New(rand.NewSource(m.Seed)),
 		stop: make(chan struct{}), transition: map[string]uint64{}, fwTasks: map[string][]fwTask{},
-		storageDown: map[string]*storageNodeDown{}, stale: newStale(m)}
+		storageDown: map[string]*storageNodeDown{}, stale: newStale(m), recheck: testing.Testing()}
 	if e.scale <= 0 {
 		e.scale = 1
 	}
@@ -145,22 +148,46 @@ func (e *Engine) Start() {
 			case <-e.stop:
 				return
 			case now := <-t.C:
-				e.mu.Lock()
-				e.now = now.UTC()
-				e.runDue()
+				var tick time.Duration
 				if now.Sub(lastTick) >= 500*time.Millisecond {
-					e.tick(500 * time.Millisecond)
-					lastTick = now
+					tick, lastTick = 500*time.Millisecond, now
 				}
-				hooks := e.pendingHooks
-				e.pendingHooks = nil
-				e.mu.Unlock()
-				for _, h := range hooks {
+				for _, h := range e.clockStep(now, tick) {
 					go h()
 				}
 			}
 		}
 	}()
+}
+
+// clockStep moves the wall clock to now and runs the timers that are due; when a tick is due too, it
+// is one of tick (0: none is). It returns the hooks to run.
+//
+// Nearly every tick of an estate nothing happens to changes nothing, so a tick derives again only
+// when it could: when anything took the lock for writing since the last derivation (stateLock), a
+// timer fired, a chaos fault was drawn, or the last derivation changed something or left something
+// moving with the clock (settled, as in Advance). Chaos draws at every tick, as if each derived.
+func (e *Engine) clockStep(now time.Time, tick time.Duration) (hooks []func()) {
+	e.mu.LockQuietly()
+	defer e.mu.Unlock()
+	e.now = now.UTC()
+	if e.runDue() {
+		e.mu.written = true
+	}
+	if tick > 0 {
+		if e.mu.written || !e.quiet {
+			seq := e.seq
+			e.derive()
+			e.quiet, e.mu.written = e.seq == seq && e.settled(), false
+		} else if e.recheck {
+			e.recheckTick()
+		}
+		if e.chaos(tick) {
+			e.mu.written = true
+		}
+	}
+	hooks, e.pendingHooks = e.pendingHooks, nil
+	return hooks
 }
 
 // Stop ends the loop and flushes the log.
