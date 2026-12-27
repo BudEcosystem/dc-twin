@@ -230,6 +230,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			st["apply"] = last
 		}
 		writeJSON(w, st)
+	case (p == "/devices" || p == "/links") && r.Method == http.MethodGet && q.Get("view") == "console":
+		// what the console draws, and with since only what changed after that version (09)
+		if sel := q.Get("select"); sel != "" && sel != "**" {
+			jsonErr(w, 400, "view=console is of the whole estate: select ** or nothing")
+			return
+		}
+		if p == "/links" {
+			writeCompact(w, eng.ConsoleLinks(q.Get("since")))
+		} else {
+			writeCompact(w, eng.ConsoleDevices(q.Get("since")))
+		}
 	case p == "/devices" && r.Method == http.MethodGet:
 		views, err := eng.Select(q.Get("select"))
 		if err != nil {
@@ -681,6 +692,12 @@ func writeJSON(w http.ResponseWriter, v any) {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(v)
+}
+
+// writeCompact is writeJSON for what only a program reads.
+func writeCompact(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
 }
 
 func jsonErr(w http.ResponseWriter, status int, msg string) {

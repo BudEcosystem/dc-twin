@@ -71,6 +71,8 @@ type Engine struct {
 	fwTasks map[string][]fwTask
 	// storageDown is when each storage system node went down (storagesys.go).
 	storageDown map[string]*storageNodeDown
+	// console is what the console's polls are answered from (console.go).
+	console consoleState
 }
 
 // Hooks let adapters react to behaviour without the engine knowing protocols.
