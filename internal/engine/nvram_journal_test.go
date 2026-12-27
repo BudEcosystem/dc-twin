@@ -662,12 +662,12 @@ func TestBMCNVRAMKeepsNoPasswordAmongThePatches(t *testing.T) {
 		return map[string]any{
 			"Password": secret,
 			"Attributes": map[string]any{"Users.2.Password": secret, "Users.2.SNMPv3PrivacyPassphrase": secret, "Users.2.Enable": "Enabled",
-				"Users.2.EnableSNMPv3Passphrase": "Disabled"},
+				"Users.2.EnableSNMPv3Passphrase": "Disabled", "SecureDefaultPassword.1.ForceChangePassword": "True"},
 			"Oem":               map[string]any{"Vendor": []any{map[string]any{"UserName": "u", "NewPassword": secret, "BackupPasswd2": secret}}},
 			"MinPasswordLength": 12, "PasswordChangeRequired": true, "PasswordExpiration": "2027-01-01T00:00:00Z",
 		}
 	}
-	want := `{"Attributes":{"Users.2.Enable":"Enabled","Users.2.EnableSNMPv3Passphrase":"Disabled"},"MinPasswordLength":12,` +
+	want := `{"Attributes":{"SecureDefaultPassword.1.ForceChangePassword":"True","Users.2.Enable":"Enabled","Users.2.EnableSNMPv3Passphrase":"Disabled"},"MinPasswordLength":12,` +
 		`"Oem":{"Vendor":[{"UserName":"u"}]},"PasswordChangeRequired":true,"PasswordExpiration":"2027-01-01T00:00:00Z"}`
 	kept := func(e *Engine, path string) string {
 		b, _ := json.Marshal(e.M.DeviceBy[path].State.Patches[res])
