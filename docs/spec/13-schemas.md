@@ -235,6 +235,28 @@ Because `profile@major` is in the derivation, **changing a device's profile give
 and changing its fidelity (same profile) keeps it. The derivation version is part of the apiVersion
 compatibility contract.
 
+### Captured identities
+
+A captured BMC tree is one machine's. Every device that answers from it serves its own identities
+instead, wherever the capture has the captured machine's: two devices of one profile share none.
+
+- The device's own are the model's: the bound serial (a Dell's Service Tag, SKU and node id are its
+  serial), the system UUID, the BMC's MAC, the BMC's host name. IPMI's FRU and system GUID, a `vm`
+  host's SMBIOS and the DHCP client identifiers are the same values.
+- A part's (a drive, a NIC, a DIMM, a baseboard) is derived from the captured value with the
+  derivation above (kind `scrub:<kind>:<captured value>`): it keeps its shape and the vendor's
+  prefix, values equal in the capture stay equal on the device, and it is the same after a restart.
+- Text that quotes an identity (a boot option's name, a UEFI device path, a log message, a DUID, an
+  SNMP engine id) quotes the device's. An identity made from another one follows it: `smbiosGUID` and
+  `PlatformGUID` are the system UUID in two other byte orders, an adapter's GUID holds its MAC.
+- `scrub` in a dialect names the vendor's own properties. Kinds: `serial`, `uuid`, `mac`,
+  `hostname`, `bmcMAC`, `macGUID`, `guidOfBMCMAC`, `smbiosGUID`, `platformGUID`, `snmpEngineID`,
+  `iqn`, `wwn` (EUI-64, NAA or UUID) and `hex`.
+- Served as captured: what describes the LLDP neighbour or the connected switch (`LLDPReceive`,
+  Dell's `SwitchConnectionID` and `SwitchPortConnectionID` and the iDRAC attributes of those names),
+  which is not the machine's and which machines on one switch share; links and resource ids, certificates, the names of BIOS settings, and
+  identifiers of a type (part numbers, PCI ids, device classes, Secure Boot owners).
+
 ## Names, pins and the lockfile
 
 - A pack id has no `/`: `generic`, `nvidia`, `oem-dell`, `amd`. Every object a pack defines is
@@ -309,7 +331,8 @@ the core generator; `spec.provides` is keyed by `none` and `vm` (the fabric's `n
   `serviceRoot` (properties merged into the root), `system`, `manager`, `chassis`, `bmcInterface`,
   `eventLog` (the Entries collection the twin's SEL entries go to when it is not named SEL or
   EventLog, D110),
-  `bind` (`serial`, `uuid` as `<path>#<property>`), `replace`, `factory: {user, password?}`,
+  `bind` (`serial`, `uuid`, and the serial's other forms `serviceTag` and `sku`, as
+  `<path>#<property>`), `scrub: [{property, kind}]` ([captured identities](#captured-identities)), `replace`, `factory: {user, password?}`,
   `seedAccounts`, `overlays: [{path, set, value | from}]`, `components: [{component, resources}]`
   (`{i}`/`{n}` index placeholders), `dpus` (patterns of the captured host's DPU resources, bound
   in order to the model's DPU sub-devices, absent beyond them), `settingsJobs` (the `Location`

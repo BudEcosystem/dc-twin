@@ -251,6 +251,9 @@ func (r *renderer) bindCapturedDrive(path string, doc map[string]any) {
 	st := b.a.eng.DriveStatus(c)
 	di := c.Drive
 	doc["CapacityBytes"] = di.CapacityBytes
+	if doc["SKU"] != nil && doc["SKU"] == doc["SerialNumber"] { // as Lenovo's XCC answers
+		doc["SKU"] = st.Serial
+	}
 	doc["SerialNumber"] = st.Serial
 	if di.Firmware != "" {
 		doc["Revision"] = di.Firmware

@@ -985,6 +985,8 @@ type DialectIdentity struct {
 	CertificateIssuer string `json:"certificateIssuer,omitempty"`
 }
 
+// ScrubRule names a vendor's property that holds an identity of the captured machine, and its kind
+// (docs/spec/13-schemas.md, Captured identities).
 type ScrubRule struct {
 	Property string `json:"property"`
 	Kind     string `json:"kind"`
