@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"time"
 )
 
 // DestMAC is the nearest-bridge group address lldpd sends to by default (LLDP_ADDR_NEAREST_BRIDGE).
@@ -41,9 +42,9 @@ const EtherType = 0x88cc
 // lldpd's timers (src/daemon/lldpd.h): LLDPD_TX_INTERVAL 30 s and LLDPD_TX_HOLD 4, so a TTL of
 // 120 s. Cumulus runs the same.
 const (
-	DefaultInterval = 30
+	DefaultInterval = 30 * time.Second
 	TxHold          = 4
-	DefaultTTL      = DefaultInterval * TxHold
+	DefaultTTL      = uint16(DefaultInterval/time.Second) * TxHold // seconds
 )
 
 // TLV types (src/daemon/lldp-tlv.h).
