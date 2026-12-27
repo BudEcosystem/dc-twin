@@ -8,7 +8,20 @@ spec:
   manager: /redfish/v1/Managers/iDRAC.Embedded.1
   chassis: /redfish/v1/Chassis/System.Embedded.1
   bmcInterface: /redfish/v1/Managers/iDRAC.Embedded.1/EthernetInterfaces/NIC.1
-  bind: { serial: "/redfish/v1/Systems/System.Embedded.1#SerialNumber", uuid: "/redfish/v1/Systems/System.Embedded.1#UUID" }
+  bind: { serial: "/redfish/v1/Systems/System.Embedded.1#SerialNumber", uuid: "/redfish/v1/Systems/System.Embedded.1#UUID", serviceTag: "/redfish/v1#Oem.Dell.ServiceTag", sku: "/redfish/v1/Systems/System.Embedded.1#SKU" }
+  # the Service Tag is the device's serial wherever iDRAC writes it (SKU, NodeID, host name); the
+  # DellSystem GUIDs are the system's UUID in two other byte orders
+  scrub:
+    - { property: smbiosGUID, kind: smbiosGUID }
+    - { property: PlatformGUID, kind: platformGUID }
+    - { property: GPUGUID, kind: hex }
+    - { property: SNMP.1.EngineID, kind: snmpEngineID }
+    - { property: NIC.1.DNSRacName, kind: hostname }
+    - { property: CurrentNIC.1.DNSRacName, kind: hostname }
+    - { property: NIC.1.MACAddress, kind: bmcMAC }
+    - { property: CurrentNIC.1.MACAddress, kind: bmcMAC }
+    - { property: IPv6.1.DUID, kind: bmcMAC }
+    - { property: CurrentIPv6.1.DUID, kind: bmcMAC }
   factory: { user: root }
   seedAccounts: true
   # option 60 as an iDRAC sends it (NICo's dhcp-common recognises "iDRAC" as an x86 Dell BMC)

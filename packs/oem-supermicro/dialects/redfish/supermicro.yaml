@@ -11,6 +11,7 @@ spec:
   # the system's Health Event Log (LogEntryType SEL) is Log1; the twin's SEL entries go there (D110)
   eventLog: /redfish/v1/Systems/1/LogServices/Log1/Entries
   bind: { serial: "/redfish/v1/Systems/1#SerialNumber", uuid: "/redfish/v1/Systems/1#UUID" }
+  scrub: [{ property: GUID, kind: guidOfBMCMAC }] # the chassis' OEM GUID holds the BMC's MAC
   factory: { user: root }
   seedAccounts: true
   overlays:

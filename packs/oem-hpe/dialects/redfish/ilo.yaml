@@ -9,6 +9,11 @@ spec:
   chassis: /redfish/v1/Chassis/1
   bmcInterface: /redfish/v1/Managers/1/EthernetInterfaces/1
   bind: { serial: "/redfish/v1/Systems/1#SerialNumber", uuid: "/redfish/v1/Systems/1#UUID" }
+  scrub:
+    - { property: VolumeUniqueIdentifier, kind: wwn }
+    - { property: SNMPv3EngineID, kind: snmpEngineID }
+    - { property: EventId, kind: uuid }
+    - { property: iSCSIInitiatorName, kind: iqn }
   factory: { user: root }
   seedAccounts: true
   overlays:

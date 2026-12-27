@@ -25,6 +25,8 @@ type tree struct {
 	// status, headers and body the real BMC returned.
 	responses map[string]capturedResponse
 	orig      map[string]string // bound originals: "serial", "uuid", "bmcMAC" -> captured value
+	capMu     sync.Mutex
+	captured  map[string]captured // by the dialect's bindings (scrub.go)
 }
 
 var (
@@ -38,7 +40,7 @@ func loadTree(dir string) (*tree, error) {
 	if t, ok := treeCache[dir]; ok {
 		return t, nil
 	}
-	t := &tree{dir: dir, docs: map[string]string{}, xml: map[string][]byte{}, orig: map[string]string{}, hot: map[string][]byte{}, responses: map[string]capturedResponse{}, folded: map[string]string{}}
+	t := &tree{dir: dir, docs: map[string]string{}, xml: map[string][]byte{}, orig: map[string]string{}, hot: map[string][]byte{}, responses: map[string]capturedResponse{}, folded: map[string]string{}, captured: map[string]captured{}}
 	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err

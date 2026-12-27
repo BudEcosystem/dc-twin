@@ -62,9 +62,12 @@ type bmc struct {
 	dialect  *schema.RedfishDialect
 	tree     *tree
 	orig     map[string]string
-	backend  backend
-	hostname string
-	addr     string
+	captured captured
+	// scrubKinds are the dialect's scrub rules: property -> the kind of identity it holds
+	scrubKinds map[string]string
+	backend    backend
+	hostname   string
+	addr       string
 	// siteIP and named are what route last routed: the site address, and whether the host name
 	siteIP string
 	named  bool
@@ -125,10 +128,12 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 		}
 	})
 	type dialectRT struct {
-		spec *schema.RedfishDialect
-		tree *tree
-		orig map[string]string
-		err  error
+		spec  *schema.RedfishDialect
+		tree  *tree
+		orig  map[string]string
+		cap   captured
+		scrub map[string]string
+		err   error
 	}
 	cache := map[string]*dialectRT{}
 	for _, d := range devices {
@@ -153,6 +158,11 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 					if spec.Spec.BMCPort != "" {
 						drt.orig["bmcMAC"] = t.value(spec.Spec.BMCPort + "#MACAddress")
 					}
+					drt.cap = capturedOf(t, drt.orig, spec.Spec.System, spec.Spec.BMCPort)
+					drt.scrub = map[string]string{}
+					for _, rule := range spec.Spec.Scrub {
+						drt.scrub[rule.Property] = rule.Kind
+					}
 				}
 			}
 			cache[d.Dialect] = drt
@@ -161,7 +171,7 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 			a.missing[d.Dialect] = drt.err.Error()
 			continue
 		}
-		b := &bmc{a: a, dev: d, dialect: drt.spec, tree: drt.tree, orig: drt.orig, hostname: Hostname(d)}
+		b := &bmc{a: a, dev: d, dialect: drt.spec, tree: drt.tree, orig: drt.orig, captured: drt.cap, scrubKinds: drt.scrub, hostname: Hostname(d)}
 		for _, c := range d.Components {
 			if c.Kind == "dpu" && c.Sub != nil {
 				b.dpus = append(b.dpus, c.Sub)

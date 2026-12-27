@@ -9,6 +9,7 @@ spec:
   chassis: /redfish/v1/Chassis/Chassis_0
   bmcInterface: /redfish/v1/Managers/BMC_0/EthernetInterfaces/eth0
   bind: { serial: "/redfish/v1/Chassis/Chassis_0#SerialNumber", uuid: "/redfish/v1/Systems/System_0#UUID" }
+  scrub: [{ property: AssetTag, kind: serial }] # a Grace CPU's is its serial
   factory: { user: root }
   seedAccounts: true
   overlays:

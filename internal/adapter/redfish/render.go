@@ -2,7 +2,6 @@ package redfish
 
 import (
 	"fmt"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +17,13 @@ import (
 var scrubKeys = map[string]string{
 	"SerialNumber": "serial", "UUID": "uuid", "MACAddress": "mac", "PermanentMACAddress": "mac",
 	"HostName": "hostname", "FQDN": "hostname", "ServiceIdentification": "serial",
+	"ServiceEntryPointUUID":   "uuid",
+	"SystemBoardSerialNumber": "serial", "BoardSerialNumber": "serial", "PCASerialNumber": "serial",
+	"ProtectedIdentificationNumber": "hex", // a CPU's PPIN
+	"DurableName":                   "wwn",
+	// an adapter's GUIDs, built from its MAC (HPE), and a BlueField's base GUID, of its BaseMAC
+	"NodeGUID": "macGUID", "PermanentNodeGUID": "macGUID", "PortGUID": "macGUID", "PermanentPortGUID": "macGUID",
+	"SystemGUID": "macGUID", "PermanentSystemGUID": "macGUID", "BaseGUID": "macGUID",
 }
 
 // renderer turns a captured resource into what this device's BMC answers now.
@@ -240,23 +246,19 @@ func (r *renderer) scrub(v any, path string) {
 	switch x := v.(type) {
 	case map[string]any:
 		for k, val := range x {
-			if kind, ok := scrubKeys[k]; ok {
+			kind, ok := b.scrubKinds[k]
+			if !ok {
+				kind, ok = scrubKeys[k]
+			}
+			if ok {
 				if s, ok := val.(string); ok && s != "" {
 					x[k] = b.scrubValue(kind, s)
 				}
 				continue
 			}
-			if k == "BaseMAC" { // BlueField's OEM base (host PF) MAC, written without separators
-				if s, ok := val.(string); ok && compactMAC.MatchString(s) {
-					x[k] = b.scrubCompactMAC(s)
-					// the model's host PF port, when the profile has one, is that MAC (D71)
-					if p := b.dev.PortBy["pf0hpf"]; p != nil && p.MAC != "" {
-						m := strings.ReplaceAll(p.MAC, ":", "")
-						if strings.ToUpper(s) == s {
-							m = strings.ToUpper(m)
-						}
-						x[k] = m
-					}
+			if k == "BaseMAC" {
+				if s, ok := val.(string); ok {
+					x[k] = b.scrubHostPFMAC(s)
 				}
 				continue
 			}
@@ -275,29 +277,25 @@ func (r *renderer) scrub(v any, path string) {
 				continue
 			}
 			if s, ok := val.(string); ok {
-				if strings.Contains(s, "MAC(") { // a UEFI device path names its NIC by MAC
-					s = devicePathMAC.ReplaceAllStringFunc(s, func(m string) string {
-						return "MAC(" + b.scrubCompactMAC(m[4:])
-					})
-					x[k] = s
-				}
-				if strings.Contains(s, "MAC:") { // and a boot option's name ("UEFI HTTPv4 (MAC:…)")
-					s = displayMAC.ReplaceAllStringFunc(s, func(m string) string {
-						return "MAC:" + b.scrubCompactMAC(m[4:])
-					})
-					x[k] = s
-				}
 				for from, to := range b.dialect.Spec.Replace {
 					if strings.Contains(s, from) {
-						x[k] = strings.ReplaceAll(s, from, b.expand(to, r.snap))
+						s = strings.ReplaceAll(s, from, b.expand(to, r.snap))
 					}
 				}
+				if !strings.HasPrefix(k, "@odata.") {
+					s = b.scrubText(s)
+				}
+				x[k] = s
 				continue
 			}
 			r.scrub(val, path)
 		}
 	case []any:
-		for _, el := range x {
+		for i, el := range x {
+			if s, ok := el.(string); ok {
+				x[i] = b.scrubText(s)
+				continue
+			}
 			r.scrub(el, path)
 		}
 	}
@@ -321,35 +319,6 @@ func (r *renderer) addresses(key, path string, val any) any {
 		gw = l.Gateway
 	}
 	return []any{map[string]any{"Address": r.snap.siteIP, "AddressOrigin": origin, "SubnetMask": mask, "Gateway": gw}}
-}
-
-func (b *bmc) scrubValue(kind, s string) string {
-	if v, ok := b.orig[kind]; ok && v == s {
-		switch kind {
-		case "serial":
-			return b.dev.Identity.Serial
-		case "uuid":
-			return b.dev.Identity.UUID
-		}
-	}
-	if kind == "mac" {
-		if mac, ok := b.dpuHostMAC(s); ok {
-			if s == strings.ToUpper(s) {
-				return strings.ToUpper(mac)
-			}
-			return mac
-		}
-	}
-	if kind == "mac" && strings.EqualFold(b.orig["bmcMAC"], s) {
-		if s == strings.ToUpper(s) {
-			return strings.ToUpper(b.dev.Identity.BMCMAC)
-		}
-		return b.dev.Identity.BMCMAC
-	}
-	if kind == "hostname" {
-		return b.hostname
-	}
-	return b.a.id.Scrub(kind, b.dev.Path, b.dev.Identity.ProfileMajor, s)
 }
 
 func (b *bmc) expand(s string, snap snapshot) string {
@@ -892,12 +861,6 @@ func setSerials(v any, serial string) {
 	}
 }
 
-var (
-	compactMAC    = regexp.MustCompile(`^[0-9A-Fa-f]{12}$`)
-	devicePathMAC = regexp.MustCompile(`MAC\([0-9A-Fa-f]{12}`)
-	displayMAC    = regexp.MustCompile(`MAC:[0-9A-Fa-f]{12}\b`)
-)
-
 // dpuHostMAC is, when s is one of the captured MACs the dialect names as its DPUs' host PFs, the
 // host PF MAC of the model's DPU in that place (the BaseMAC its BMC serves, with colons). A DPU
 // the model does not have, or one whose BMC serves no BaseMAC, leaves s to the usual scrub.
@@ -936,19 +899,6 @@ func (b *bmc) dpuHostMAC(s string) (string, bool) {
 		return mac, true
 	}
 	return "", false
-}
-
-// scrubCompactMAC scrubs a MAC written without separators ("5c257308f352", "5C257308F362" in a
-// UEFI device path) as the same MAC written with colons in lower case is scrubbed elsewhere in
-// the tree, so one NIC keeps one derived MAC however the capture spells it.
-func (b *bmc) scrubCompactMAC(s string) string {
-	l := strings.ToLower(s)
-	colon := l[0:2] + ":" + l[2:4] + ":" + l[4:6] + ":" + l[6:8] + ":" + l[8:10] + ":" + l[10:12]
-	out := strings.ReplaceAll(b.scrubValue("mac", colon), ":", "")
-	if s != l {
-		return strings.ToUpper(out)
-	}
-	return out
 }
 
 // managerProtocols are the Manager's network protocols a stack can turn on and off (D88).
