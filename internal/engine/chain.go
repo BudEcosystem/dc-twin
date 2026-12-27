@@ -70,7 +70,9 @@ func (e *Engine) recomputeChain(cause uint64) {
 		if mode != n.Mode && n.Mode != "" {
 			e.stateEvent(n.Device.Path, "mode", n.Mode, mode, behaviourSrc, cause, chainHealth(mode))
 		}
-		n.Mode = mode
+		if mode != n.Mode {
+			e.writeMode(n, mode)
+		}
 		n.Up = mode == "online" || mode == "battery" || mode == "closed"
 	}
 }
