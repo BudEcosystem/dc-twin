@@ -272,6 +272,30 @@ func parseMirrors(s string) (map[string]bool, error) {
 
 func (a *Adapter) Name() string { return "bms" }
 
+// Check refuses a mirror that Start does not have (adapter.Checker). An estate up starts without
+// this adapter does not need one.
+func (a *Adapter) Check(m *model.Model, rt *adapter.Runtime) error {
+	if m.Estate == nil || m.Estate.Spec.Facility.BMS == nil || rt.Reg.Topics[m.Estate.Spec.Facility.BMS.Dialect] == nil {
+		return nil // inactive
+	}
+	if _, err := a.readMirrors(rt.Outputs); err != nil {
+		return adapter.Elsewhere{Err: err}
+	}
+	return nil
+}
+
+// readMirrors is the config's mirrors, else the stack output's.
+func (a *Adapter) readMirrors(outputs map[string]string) (map[string]bool, error) {
+	if v := outputs["bmsConsumerMirror"]; v != "" && a.cfg.ConsumerMirror == "" {
+		a.cfg.ConsumerMirror = v
+	}
+	mirrors, err := parseMirrors(a.cfg.ConsumerMirror)
+	if err != nil {
+		return nil, fmt.Errorf("bms: consumer mirror %q: %w", a.cfg.ConsumerMirror, err)
+	}
+	return mirrors, nil
+}
+
 // Start builds the point list, connects to the broker (the stack's, or a twin-hosted one when
 // the estate names none) and publishes metadata, values and the heartbeat.
 func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
@@ -295,12 +319,9 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 		a.why = fmt.Sprintf("inactive: facility.bms dialect %q is in no loaded pack", ref.Dialect)
 		return nil
 	}
-	if v := rt.Outputs["bmsConsumerMirror"]; v != "" && a.cfg.ConsumerMirror == "" {
-		a.cfg.ConsumerMirror = v
-	}
-	mirrors, err := parseMirrors(a.cfg.ConsumerMirror)
+	mirrors, err := a.readMirrors(rt.Outputs)
 	if err != nil {
-		return fmt.Errorf("bms: consumer mirror %q: %w", a.cfg.ConsumerMirror, err)
+		return err
 	}
 	a.mirrors = mirrors
 	a.build()

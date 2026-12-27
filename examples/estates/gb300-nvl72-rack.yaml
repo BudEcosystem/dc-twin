@@ -1,6 +1,17 @@
 # One GB300 NVL72 rack with its network, power and cooling — the M4/M5 target estate.
-# Conforms to docs/spec/13-schemas.md (Estate). ILLUSTRATIVE: nothing reads this file yet, and the
-# packs it pins do not exist yet.
+# Conforms to docs/spec/13-schemas.md (Estate).
+#
+# As it is, `dctwin validate` takes it and `dctwin up` does not: its frontend runs a real NOS
+# (sonic-vs), and it names no network substrate that can carry one. To start it, change one of:
+#   - spec.fabrics, frontend: `nos: none`. Model switches, on any host.
+#   - spec.adapters: `{ network: { substrate: tap } }`. The frontend runs SONiC-VS in containers:
+#     a Linux host, `up` as root, a Docker engine and SONiC's images (docker-sonic-vs and its
+#     relay, bgp and gnmi containers; scripts/linux-substrate-e2e.sh loads them).
+# Either way a03's two vm trays and their BlueFields are aarch64 machines (QEMU with aarch64 UEFI):
+# an arm64 host, or `--allow-tcg` on another, and 12 GB of memory a tray unless its override gives
+# memoryMB.
+#   bin/dctwin assets fetch
+#   bin/dctwin up examples/estates/gb300-nvl72-rack.yaml --allow-tcg
 apiVersion: dc-twin/v1alpha1
 kind: Estate
 metadata:

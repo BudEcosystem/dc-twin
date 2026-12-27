@@ -141,6 +141,22 @@ func ClaimSubstrate(est *schema.Estate, d *model.Device, subs []Substrate, allow
 	return nil, errors.New(strings.Join(why, "; "))
 }
 
+// Checker is an adapter that can tell, before anything starts, that Start would refuse an estate.
+// Up asks before it starts, and `dctwin validate` asks so that it says the same.
+type Checker interface {
+	Adapter
+	// Check has the runtime's registry, outputs, assets and claims; nothing runs yet.
+	Check(m *model.Model, rt *Runtime) error
+}
+
+// Elsewhere marks a refusal of up that the estate file can be right about: another host, another
+// network substrate or other --adapters would start it. `dctwin validate` warns of these, and
+// refuses the file for the others.
+type Elsewhere struct{ Err error }
+
+func (e Elsewhere) Error() string { return e.Err.Error() }
+func (e Elsewhere) Unwrap() error { return e.Err }
+
 // Console is an adapter that serves devices' consoles: a vm's serial port, the stand-in for
 // Serial over LAN until the IPMI engine serves SOL.
 type Console interface {

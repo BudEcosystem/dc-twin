@@ -196,7 +196,15 @@ reports, and the report is a committed event with `source.class: observer`.
 - a stack requirement with `gate: install` is unmet ([06](06-packs-and-stacks.md#the-capability-contract)).
   Other unmet requirements are **warnings**, and the scenarios that need them are marked
   `not-run` rather than refusing the estate;
-- a CEL expression fails type-checking against its environment ([14](14-expressions.md)).
+- a CEL expression fails type-checking against its environment ([14](14-expressions.md));
+- `dctwin up` would refuse it on every host, in `up`'s words: an unknown network substrate, a stack
+  output the twin cannot read, wiring the TAP substrate cannot plan.
+
+What `up` would refuse here and not everywhere is a **warning**, also in `up`'s words, and the
+estate is valid: a real `nos` on the loopback substrate, a `vm` device this host's QEMU cannot run,
+captured BMC trees or a guest image not yet fetched, a path on the Docker host that is not
+absolute. What only a start can find out (root, the container engine and its images, free ports,
+the state directory's lockfile) is `up`'s alone.
 
 `dctwin check --stack <name>` prints the capability verdicts.
 
