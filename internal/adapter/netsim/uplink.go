@@ -103,7 +103,25 @@ func (u *Uplink) Linked() bool {
 	return u.conn != nil
 }
 
+// A link that took the connection and dropped it is dialled again after a wait, from redialMin
+// doubling to redialMax: one that accepts and closes at once would otherwise be dialled as fast as
+// it answers.
+const (
+	redialMin = 50 * time.Millisecond
+	redialMax = time.Second
+)
+
+// redialWait is the wait before the next dial, given the last such wait and how long the connection
+// that has just ended lasted. After one that lasted there is none: the link was up, and may be back.
+func redialWait(last, lasted time.Duration) time.Duration {
+	if lasted >= redialMax {
+		return 0
+	}
+	return min(max(2*last, redialMin), redialMax)
+}
+
 func (u *Uplink) dial() {
+	var wait time.Duration
 	for {
 		select {
 		case <-u.closed:
@@ -124,13 +142,20 @@ func (u *Uplink) dial() {
 		u.mu.Unlock()
 		u.Connects.Add(1)
 		u.log.Info("site network linked", "prefix", u.Net.Prefix, "link", u.Net.Link)
+		linked := time.Now()
 		u.read(c)
+		wait = redialWait(wait, time.Since(linked))
 		u.mu.Lock()
 		if u.conn == c {
 			u.conn = nil
 		}
 		u.mu.Unlock()
 		c.Close()
+		select {
+		case <-u.closed:
+			return
+		case <-time.After(wait):
+		}
 	}
 }
 
