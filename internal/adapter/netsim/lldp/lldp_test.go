@@ -138,17 +138,20 @@ func TestParseErrors(t *testing.T) {
 // ---------------------------------------------------------------- the sender
 
 type fakeLink struct {
-	mu     sync.Mutex
-	frames []Info
-	up     bool
-	fail   bool
-	info   Info
+	mu      sync.Mutex
+	frames  []Info
+	up      bool
+	fail    bool
+	info    Info
+	down    int // times asked while not up
+	refused int // writes failed
 }
 
 func (l *fakeLink) write(f []byte) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.fail {
+		l.refused++
 		return errors.New("no carrier")
 	}
 	p, err := Parse(f)
@@ -162,6 +165,9 @@ func (l *fakeLink) write(f []byte) error {
 func (l *fakeLink) get() (Info, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if !l.up {
+		l.down++
+	}
 	return l.info, l.up
 }
 
@@ -179,10 +185,15 @@ func (l *fakeLink) sent() []Info {
 
 func waitFor(t *testing.T, l *fakeLink, n int) {
 	t.Helper()
+	waitCount(t, "frames", n, func() int { return len(l.sent()) })
+}
+
+func waitCount(t *testing.T, what string, n int, count func() int) {
+	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
-	for len(l.sent()) < n {
+	for count() < n {
 		if time.Now().After(deadline) {
-			t.Fatalf("%d frames, want %d", len(l.sent()), n)
+			t.Fatalf("%d %s, want %d", count(), what, n)
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -205,7 +216,9 @@ func TestSenderTicks(t *testing.T) {
 	waitFor(t, l, 2)
 	l.set(func(l *fakeLink) { l.up = false }) // powered off: nothing sent
 	ticks <- time.Time{}
-	ticks <- time.Time{} // the second send returns only after the first tick was handled
+	ticks <- time.Time{}
+	// both ticks handled before the link changes: a tick is taken before its frame is sent
+	waitCount(t, "ticks while down", 2, func() int { l.mu.Lock(); defer l.mu.Unlock(); return l.down })
 	if n := len(l.sent()); n != 2 {
 		t.Errorf("sent %d while down", n)
 	}
@@ -215,6 +228,7 @@ func TestSenderTicks(t *testing.T) {
 	l.set(func(l *fakeLink) { l.fail = true })
 	ticks <- time.Time{}
 	ticks <- time.Time{}
+	waitCount(t, "refused writes", 2, func() int { l.mu.Lock(); defer l.mu.Unlock(); return l.refused })
 	if s.Errors() == 0 {
 		t.Errorf("no write error counted")
 	}
