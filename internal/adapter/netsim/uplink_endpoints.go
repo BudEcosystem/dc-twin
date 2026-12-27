@@ -67,7 +67,7 @@ func newEndpointRouter(u *Uplink) *endpointRouter {
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
 	})
-	r.link = channel.New(512, 1500, "")
+	r.link = channel.New(gatewayQueue, 1500, "")
 	_ = r.st.CreateNIC(endpointNIC, r.link)
 	r.st.SetPromiscuousMode(endpointNIC, true)
 	r.st.SetSpoofing(endpointNIC, true)
