@@ -6,6 +6,7 @@ package scenario
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
@@ -141,6 +142,7 @@ func Run(ctx context.Context, t *twin.Twin, sc *schema.Scenario, opt Options) *R
 	if err != nil {
 		return finish("not-run", "timeout: "+err.Error())
 	}
+	caller := ctx
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if sc.Spec.Chaos != nil && sc.Spec.Chaos.Enabled {
@@ -160,6 +162,9 @@ func Run(ctx context.Context, t *twin.Twin, sc *schema.Scenario, opt Options) *R
 	}
 	if inc := t.Engine.Incidents(); len(inc) > 0 && inc[len(inc)-1].Seq > r.startSeq {
 		return finish("not-run", "twin incident during the run: "+inc[len(inc)-1].Message)
+	}
+	if failed && caller.Err() != nil {
+		return finish("not-run", ended(caller)+" before it was over")
 	}
 	if failed {
 		return finish("failed", "")
@@ -330,7 +335,7 @@ func (r *runner) step(ctx context.Context, i int, st schema.Step) (sr StepResult
 		}
 	case st.Act != nil:
 		sr.Kind = "act"
-		if err := r.act(st.Act); err != nil {
+		if err := r.act(ctx, st.Act); err != nil {
 			sr.Status, sr.Detail = "failed", []string{err.Error()}
 			return sr
 		}
@@ -375,13 +380,21 @@ func (r *runner) until(ctx context.Context, within time.Duration, cond func() (b
 		}
 		select {
 		case <-ctx.Done():
-			return false, "scenario timeout"
+			return false, ended(ctx)
 		case <-time.After(r.opt.Poll):
 		}
 	}
 }
 
-func (r *runner) act(a *schema.ActStep) error {
+// ended says why a scenario's context is done: its timeout has passed, or its caller has left.
+func ended(ctx context.Context) string {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return "the scenario was cancelled"
+	}
+	return "scenario timeout"
+}
+
+func (r *runner) act(ctx context.Context, a *schema.ActStep) error {
 	eng := r.t.Engine
 	switch {
 	case a.Power != "":
@@ -430,7 +443,11 @@ func (r *runner) act(a *schema.ActStep) error {
 		if eng.Virtual() {
 			return eng.Advance(d)
 		}
-		time.Sleep(d)
+		select {
+		case <-time.After(d):
+		case <-ctx.Done():
+			return errors.New(ended(ctx))
+		}
 	case a.Clock != "":
 		d, err := time.ParseDuration(a.Clock)
 		if err != nil {
@@ -540,7 +557,7 @@ func (r *runner) expect(ctx context.Context, ex *schema.ExpectStep) (string, []s
 		}
 		select {
 		case <-ctx.Done():
-			return "failed", []string{"scenario timeout"}
+			return "failed", []string{ended(ctx)}
 		case <-time.After(r.opt.Poll):
 		}
 	}

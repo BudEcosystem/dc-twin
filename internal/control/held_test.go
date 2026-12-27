@@ -3,18 +3,21 @@ package control
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/BudEcosystem/dc-twin/internal/compile"
 	"github.com/BudEcosystem/dc-twin/internal/schema"
 	"github.com/BudEcosystem/dc-twin/internal/twin"
 )
@@ -340,5 +343,99 @@ func TestLargeResponsesHeldAreBounded(t *testing.T) {
 	}
 	if plain.Load() != 0 {
 		t.Errorf("%d bytes still counted", plain.Load())
+	}
+}
+
+// While a scenario runs, an apply waits and the API answers as before. Neither another scenario nor
+// another apply gets in front of it, and it goes ahead when the scenario ends, here because its
+// client left.
+func TestTheAPIAnswersWhileAnApplyWaitsForAScenario(t *testing.T) {
+	reg, err := compile.Registry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	est, _, err := compile.LoadEstate(mixedHall)
+	if err != nil {
+		t.Fatal(err)
+	}
+	est.Spec.Clock = "wall" // on the virtual clock a scenario's time passes at once
+	tw, err := twin.UpEstate(est, mixedHall, reg, twin.Options{StateDir: t.TempDir(), Adapters: []string{"storage"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tw.Down)
+	s, err := Serve(tw, "127.0.0.1:0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	var restarts atomic.Int32
+	s.Restart = func(old *twin.Twin, _ *schema.Estate, file string) (*twin.Twin, error) {
+		restarts.Add(1)
+		if b, err := os.ReadFile(file); err != nil || strings.Contains(string(b), "b03") || !strings.Contains(string(b), "b02") {
+			t.Errorf("the estate restarts on a file that is not the first apply's: %v", err)
+		}
+		return old, nil
+	}
+	base, tok := "http://"+s.Info.Addr+"/v1", s.Info.Token
+	sc := "apiVersion: dc-twin/v1alpha1\nkind: Scenario\nmetadata: { name: long }\nspec: { estate: {}, stack: {}, timeout: 10m, steps: [ { act: { seconds: 300 } } ] }"
+	b, _ := json.Marshal(map[string]any{"scenario": sc})
+	ctx, leave := context.WithCancel(context.Background())
+	defer leave()
+	req, _ := http.NewRequestWithContext(ctx, "POST", base+"/scenarios/run", bytes.NewReader(b))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	go func() {
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+			t.Errorf("the scenario ended by itself: %d", resp.StatusCode)
+		}
+	}()
+	within(t, 10*time.Second, "the scenario starts", func() bool {
+		return len(s.Twin().Engine.Events(0, func(e schema.Event) bool { return e.Kind == "run" })) > 0
+	})
+	waits := func(b []byte) bool {
+		return strings.Contains(strings.ReplaceAll(string(b), " ", ""), `"state":"waiting"`)
+	}
+	remove := func(rack string) map[string]any {
+		return map[string]any{"ops": []any{map[string]any{"op": "rack.remove", "name": rack}}}
+	}
+	if code, b := post(t, base+"/estate/apply", tok, remove("b03")); code != 202 || !waits(b) {
+		t.Fatalf("apply: %d %s", code, b)
+	}
+	if code, b := post(t, base+"/estate/apply", tok, remove("b02")); code != 409 {
+		t.Errorf("a second apply: %d %s", code, b)
+	}
+	if code, b := post(t, base+"/scenarios/run", tok, map[string]any{"scenario": sc}); code != 409 {
+		t.Errorf("a second scenario: %d %s", code, b)
+	}
+	f := follow(t, s, "")
+	for _, p := range []string{"/status", "/devices", "/estate", "/events"} {
+		r := get(t, base+p, tok)
+		b, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		if r.StatusCode != 200 || p == "/status" && (strings.Contains(string(b), "restarting") || !waits(b)) {
+			t.Errorf("%s while the apply waits: %d %.300s", p, r.StatusCode, b)
+		}
+	}
+	select {
+	case <-f.done:
+		t.Error("the event stream ended while the apply waits")
+	default:
+	}
+	if n := restarts.Load(); n != 0 {
+		t.Fatalf("%d restarts under a running scenario", n)
+	}
+	leave()
+	within(t, 10*time.Second, "the apply", func() bool {
+		s.genMu.Lock()
+		defer s.genMu.Unlock()
+		return s.lastApply.State == "up" && !s.restarting
+	})
+	wait(t, "the event stream did not end", f.done)
+	if n := restarts.Load(); n != 1 {
+		t.Errorf("%d restarts", n)
+	}
+	if code, b := post(t, base+"/scenarios/run", tok, map[string]any{"scenario": strings.Replace(sc, "300", "0.01", 1)}); code != 200 {
+		t.Errorf("a scenario after the apply: %d %s", code, b)
 	}
 }

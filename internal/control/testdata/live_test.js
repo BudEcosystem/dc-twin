@@ -244,5 +244,17 @@ async function checkEvents(live, when) {
     await until('the new estate in every window', () => !w.racks[rack.name] && !w.reloading && /open|polling/.test(w.stream)); await idle(w);
     await checkEvents(w, 'a window after the apply'); await check(w, 'a window after the apply');
   }
+
+  // this console's own apply, asked for while a scenario runs: until that ends the twin answers and the stream stays open
+  const why = []; let clock = null; await live.applyOps([{ op: 'set', path: ['spec', 'clock'], value: 'wall' }], (l) => { why.push(l); }, (ok) => { clock = ok; });
+  assert(clock, `the wall clock, on which a scenario takes its time: ${why}`); await idle(live);
+  const run = api('/scenarios/run', { scenario: 'apiVersion: dc-twin/v1alpha1\nkind: Scenario\nmetadata: { name: long }\nspec: { estate: {}, stack: {}, timeout: 1m, steps: [ { act: { seconds: 3 } } ] }' });
+  await until('the scenario', () => live.events.some((e) => e.kind === 'run'));
+  const said = [], out = Object.keys(live.racks)[0]; let ended = false, early = false, applied = null; run.then(() => { ended = true; });
+  live.applyOps([{ op: 'rack.remove', name: out }], (l) => { said.push(l); early = early || (/going down/.test(l) && !ended); }, (ok) => { applied = ok; });
+  await until('the console waiting', () => said.some((l) => /waiting for the running scenario/.test(l)));
+  assert(live.stream !== 'restarting' && !ended, 'the console goes on while it waits');
+  await until('the apply', () => applied !== null, 60000);
+  assert((await run).verdict === 'passed' && applied && !early && !live.racks[out], said.join('\n'));
   process.exit(0);
 })().catch((e) => { console.error(e.message.slice(0, 2000), '\n', (e.stack || '').split('\n').filter((l) => l.includes('live')).join('\n')); process.exit(1); });

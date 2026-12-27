@@ -765,14 +765,14 @@ TC.Live = (() => {
       log(`validated · ${r.devices[0]} → ${r.devices[1]} devices, ${r.links[0]} → ${r.links[1]} links`);
       for (const n of r.notes || []) log(n);
       log(`estate file written · ${r.file} (etag ${r.etag})`);
-      log('… estate going down to restart');
-      this.closeStream();
-      this.stream = 'restarting'; this.changed();
-      const t0 = Date.now();
-      let st = null;
+      let t0 = Date.now(), st = null, gone = false;
+      const down = () => { gone = true; log('… estate going down to restart'); this.closeStream(); this.stream = 'restarting'; this.changed(); };
+      if (r.state === 'waiting') log('… waiting for the running scenario to end'); else down();
       while (Date.now() - t0 < 180000) {
         await new Promise((ok) => setTimeout(ok, 700));
         try { st = await this.api('GET', '/status'); } catch (e) { continue; }
+        if (st.apply && st.apply.state === 'waiting') { t0 = Date.now(); continue; } // the twin answers as before until then
+        if (!gone) down();
         if (!st.restarting) break;
       }
       const a = st && st.apply;

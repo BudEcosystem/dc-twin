@@ -135,6 +135,11 @@ dctwin down                                          # M0
 - A client slow to send its request or to take its response, or one that stops, holds up no other,
   nor an apply: the twin is in use only while a response is computed, not while the client's side
   of it is under way.
+- An apply asked for while a scenario runs waits for it: its state is `waiting`, and the API and the
+  event streams go on as before until the scenario ends and the estate goes down to restart.
+  Meanwhile another scenario or another apply is refused (409), so nothing gets in front of it; it
+  goes ahead even if its client leaves. A scenario whose client leaves ends at its current step,
+  as `not-run`.
 - **The web console** ([12](12-ui.md)) is served by the engine on the same address and is a client
   of this API and nothing else. What it needs, the API publishes first ([D16](11-decisions.md)):
 

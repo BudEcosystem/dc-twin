@@ -67,8 +67,9 @@ What live mode leaves out, because the twin does not model or serve it:
   again on it on the same address and token, and keeps the old event log beside the new one. Device
   identities survive (they derive from the seed and the path), but active faults, power changes and
   the event log start fresh, and a stack sees every BMC drop and come back. The console asks for a
-  confirmation, follows the restart and reconnects. If the changed estate does not come up, the
-  previous one is brought back.
+  confirmation, follows the restart and reconnects. While a scenario runs the apply waits for it,
+  and the console goes on as before. If the changed estate does not come up, the previous one is
+  brought back.
 - **Scheduled faults** ("in 10 s") are timers in this browser, not in the twin.
 - **Chaos state** has no read; the toggle shows what this page last set.
 - The catalogue's per-profile allow-list is not served, so an inject the profile refuses comes
