@@ -48,8 +48,14 @@ func parseMutants(s string) (mutants, error) {
 
 func (m mutants) on(name string) bool { return m[name] }
 
-// neighbour is another Ready tray of the same type and rack, powered on: the next by address.
-func (s *stack) neighbour(of *Machine) *Machine {
+// wrongTray is the wrong-tray mutant: a healthy neighbour of a leaking tray shut down as well.
+func (s *stack) wrongTray(of *Machine) {
+	s.resetOne("wrong-tray", s.neighbours(of), redfish.GracefulShutdownResetType)
+}
+
+// neighbours are the other trays of the same type and rack that are powered on and not leaking,
+// from the next by address round to the one before.
+func (s *stack) neighbours(of *Machine) []*Machine {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var cands []*Machine
@@ -59,15 +65,22 @@ func (s *stack) neighbour(of *Machine) *Machine {
 		}
 	}
 	sort.Slice(cands, func(i, j int) bool { return cands[i].BMCIP < cands[j].BMCIP })
-	for _, c := range cands {
-		if c.BMCIP > of.BMCIP {
-			return c
+	next := sort.Search(len(cands), func(i int) bool { return cands[i].BMCIP > of.BMCIP })
+	return append(cands[next:len(cands):len(cands)], cands[:next]...)
+}
+
+// resetOne resets the first of the trays whose BMC takes the reset. A scenario may have cut a
+// BMC off, and a defect that never reached the estate would leave the critic nothing to find.
+func (s *stack) resetOne(mutant string, trays []*Machine, t redfish.ResetType) {
+	for _, m := range trays {
+		s.log.Printf("mutant %s: %s on %s", mutant, t, m.Serial)
+		err := s.resetSystem(m, t)
+		if err == nil {
+			return
 		}
+		s.log.Printf("mutant %s: %s did not take it: %v", mutant, m.Serial, err)
 	}
-	if len(cands) > 0 {
-		return cands[0]
-	}
-	return nil
+	s.log.Printf("mutant %s: no tray to reset", mutant)
 }
 
 // resetSystem resets a machine's system through its own BMC client.
@@ -99,7 +112,6 @@ func (s *stack) leakSession(m *Machine) {
 // rackLeakPowerOff is the rack-leak-poweroff mutant: one tray of the rack forced off.
 func (s *stack) rackLeakPowerOff(rack string) {
 	s.mu.Lock()
-	var pick *Machine
 	var trays []*Machine
 	for _, m := range s.machines {
 		if m.Rack == rack && m.client != nil && (m.Type == "gb300-tray" || m.Type == "gb200-tray") && m.Power == "On" {
@@ -107,14 +119,8 @@ func (s *stack) rackLeakPowerOff(rack string) {
 		}
 	}
 	sort.Slice(trays, func(i, j int) bool { return trays[i].BMCIP < trays[j].BMCIP })
-	if len(trays) > 0 {
-		pick = trays[0]
-	}
 	s.mu.Unlock()
-	if pick != nil {
-		s.log.Printf("mutant rack-leak-poweroff: forcing %s off", pick.Serial)
-		_ = s.resetSystem(pick, redfish.ForceOffResetType)
-	}
+	s.resetOne("rack-leak-poweroff", trays, redfish.ForceOffResetType)
 }
 
 // chatter is the chatty mutant: beside the health loop, every machine read again and again with
