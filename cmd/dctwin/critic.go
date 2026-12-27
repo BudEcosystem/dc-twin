@@ -11,6 +11,7 @@ import (
 
 	"github.com/BudEcosystem/dc-twin/internal/compile"
 	"github.com/BudEcosystem/dc-twin/internal/critic"
+	"github.com/BudEcosystem/dc-twin/internal/schema"
 )
 
 // The critic's commands (docs/spec/17-critic.md — Interfaces).
@@ -256,9 +257,18 @@ func criticJudge(args []string) error {
 	subject, args := flagVal(args, "--subject")
 	basePath, args := flagVal(args, "--baseline")
 	quiet, args := hasFlag(args, "--quiet")
-	evs, err := critic.ReadLog(src)
-	if err != nil {
-		return err
+	var evs []schema.Event
+	var err error
+	if !all {
+		// one run: the log before its start marker is not decoded
+		if evs, err = critic.ReadRun(src, runID); err != nil {
+			return err
+		}
+	}
+	if len(evs) == 0 {
+		if evs, err = critic.ReadLog(src); err != nil {
+			return err
+		}
 	}
 	if len(evs) == 0 {
 		return fmt.Errorf("%s holds no events", src)

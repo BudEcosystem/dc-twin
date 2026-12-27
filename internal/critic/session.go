@@ -1,7 +1,6 @@
 package critic
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -327,14 +326,12 @@ func RunEvents(tw *twin.Twin, runID string) ([]schema.Event, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("run %s: not in memory and no state directory", runID)
 	}
-	all, err := ReadLog(dir)
+	evs, err := ReadRun(dir, runID)
 	if err != nil {
 		return nil, err
 	}
-	for i, e := range all {
-		if e.Kind == "run" && str(e.Data["run"]) == runID && e.Data["phase"] == "start" {
-			return all[i:], nil
-		}
+	if len(evs) > 0 {
+		return evs, nil
 	}
 	return nil, fmt.Errorf("run %s: no start marker in the log", runID)
 }
@@ -397,44 +394,6 @@ func (s *Session) Stop() (*Judgement, error) {
 }
 
 // ---------------------------------------------------------------- the log on disk
-
-// ReadLog reads a committed log: a state directory (its closed segments in order, then the
-// active file) or one JSONL file.
-func ReadLog(p string) ([]schema.Event, error) {
-	st, err := os.Stat(p)
-	if err != nil {
-		return nil, err
-	}
-	var files []string
-	if st.IsDir() {
-		segs, _ := filepath.Glob(filepath.Join(p, "events.*-*.jsonl"))
-		sort.Strings(segs)
-		files = append(segs, filepath.Join(p, "events.jsonl"))
-	} else {
-		files = []string{p}
-	}
-	var out []schema.Event
-	for _, f := range files {
-		fh, err := os.Open(f)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return nil, err
-		}
-		sc := bufio.NewScanner(fh)
-		sc.Buffer(make([]byte, 1<<20), 64<<20)
-		for sc.Scan() {
-			var e schema.Event
-			if json.Unmarshal(sc.Bytes(), &e) == nil {
-				out = append(out, e)
-			}
-		}
-		fh.Close()
-	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Seq < out[j].Seq })
-	return out, nil
-}
 
 // RunsIn lists the runs a log holds, by their start markers.
 func RunsIn(evs []schema.Event) []string {
