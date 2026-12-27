@@ -253,15 +253,20 @@ func TestNVUEAtNVOSAddress(t *testing.T) {
 	if len(evs) == 0 || evs[len(evs)-1].State.To != ip {
 		t.Fatalf("NVUE serves at %s; NVOS lease events %+v", ip, evs)
 	}
-	tw.Engine.Read(func(*model.Model) {
-		if tray.State.Lease != nil {
-			bmcIP = tray.State.Lease.IP
-		}
-	})
+	// the tray's two DHCP clients start on their own: either may be leased first
+	deadline := time.Now().Add(30 * time.Second)
+	for bmcIP == "" && time.Now().Before(deadline) {
+		tw.Engine.Read(func(*model.Model) {
+			if tray.State.Lease != nil {
+				bmcIP = tray.State.Lease.IP
+			}
+		})
+		time.Sleep(20 * time.Millisecond)
+	}
 	if bmcIP == "" || bmcIP == ip {
 		t.Fatalf("NVOS at %s, the BMC at %q: want two addresses", ip, bmcIP)
 	}
-	deadline := time.Now().Add(30 * time.Second)
+	deadline = time.Now().Add(30 * time.Second)
 	for len(a.SiteAddresses()) < 18 && time.Now().Before(deadline) {
 		time.Sleep(50 * time.Millisecond) // the rest of the start window
 	}
