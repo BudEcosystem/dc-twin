@@ -149,7 +149,7 @@ func (e *Engine) Start() {
 				e.now = now.UTC()
 				e.runDue()
 				if now.Sub(lastTick) >= 500*time.Millisecond {
-					e.tick()
+					e.tick(500 * time.Millisecond)
 					lastTick = now
 				}
 				hooks := e.pendingHooks
@@ -298,7 +298,8 @@ func (e *Engine) runDue() (ran bool) {
 // The write lock is held from the first step to the last: between two steps, only a timer that
 // fired, a chaos fault, the derivation itself or the clock can have changed what is derived. The
 // first step always derives, whatever happened before the lock was taken. Chaos draws at every
-// step, so the generator's sequence does not depend on which steps derive.
+// step, for the time the step took, so the generator's sequence does not depend on which steps
+// derive.
 func (e *Engine) Advance(d time.Duration) error {
 	if !e.virtual {
 		return fmt.Errorf("clock advance: the estate runs on the wall clock (D22)")
@@ -321,6 +322,7 @@ func (e *Engine) Advance(d time.Duration) error {
 		if !next.After(e.now) {
 			next = e.now.Add(time.Nanosecond)
 		}
+		dt := next.Sub(e.now)
 		e.now = next
 		if e.runDue() {
 			quiet = false
@@ -330,7 +332,7 @@ func (e *Engine) Advance(d time.Duration) error {
 			e.derive()
 			quiet = e.seq == seq && next.Before(target) && e.settled()
 		}
-		if e.chaos() {
+		if e.chaos(dt) {
 			quiet = false
 		}
 	}
@@ -491,9 +493,10 @@ var behaviourSrc = schema.EventSource{Class: "behaviour", Principal: "engine"}
 
 // ---------------------------------------------------------------- tick
 
-func (e *Engine) tick() {
+// tick is one step of the clock, which took dt.
+func (e *Engine) tick(dt time.Duration) {
 	e.derive()
-	e.chaos()
+	e.chaos(dt)
 }
 
 // derive brings what is derived from the committed state and the clock up to now, and commits
@@ -545,22 +548,18 @@ func (e *Engine) SetChaos(rate float64, faults []string) {
 		Message: fmt.Sprintf("chaos rate %.3g per device-hour", rate), Data: map[string]any{"rate": rate, "faults": faults}})
 }
 
-// chaos draws for each device, and reports whether a fault was due.
-func (e *Engine) chaos() (hit bool) {
-	if e.chaosRate <= 0 {
+// chaos injects the random faults of the last dt, and reports whether one was due. They arrive at
+// the asked rate whatever the step: the gaps between the estate's faults are drawn from the
+// exponential distribution, which has no memory, so each step may start a new gap, and a long one
+// can hold several faults, also of one device.
+func (e *Engine) chaos(dt time.Duration) (hit bool) {
+	if e.chaosRate <= 0 || len(e.chaosFault) == 0 {
 		return false
 	}
-	// probability per tick interval of 0.5 s for each eligible device
-	p := e.chaosRate * 0.5 / 3600
-	for _, d := range e.M.Devices {
-		if e.rng.Float64() >= p {
-			continue
-		}
-		cands := e.chaosFault
-		if len(cands) == 0 {
-			continue
-		}
-		f := cands[e.rng.Intn(len(cands))]
+	perHour := e.chaosRate * float64(len(e.M.Devices))
+	for at := e.rng.ExpFloat64() / perHour; at < dt.Hours(); at += e.rng.ExpFloat64() / perHour {
+		d := e.M.Devices[e.rng.Intn(len(e.M.Devices))]
+		f := e.chaosFault[e.rng.Intn(len(e.chaosFault))]
 		_, _ = e.injectLocked(d.Path, f, nil, "", schema.EventSource{Class: "twin", Principal: "chaos"}, 0)
 		hit = true
 	}
