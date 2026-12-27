@@ -11,6 +11,7 @@ package main
 import (
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -28,6 +29,7 @@ import (
 	mochi "github.com/mochi-mqtt/server/v2"
 	"github.com/mochi-mqtt/server/v2/listeners"
 	"github.com/stmcginnis/gofish"
+	"github.com/stmcginnis/gofish/common"
 	"github.com/stmcginnis/gofish/redfish"
 )
 
@@ -52,6 +54,11 @@ type Machine struct {
 	client    *gofish.APIClient
 	// lastSession is when the session-leak mutant last opened a session on this BMC.
 	lastSession time.Time
+	// detectors are the paths of the BMC's leak detectors, which the first poll finds by a walk of
+	// its chassis (some forty reads); the later ones read only these. looked is false when a read
+	// failed, and the next poll walks the chassis again. Only the health loop uses them.
+	detectors []string
+	looked    bool
 }
 
 type Alert struct {
@@ -269,8 +276,34 @@ func (s *stack) connect(m *Machine) (*gofish.APIClient, error) {
 		p, _ := url.Parse("http://" + s.gateway)
 		tr.Proxy = http.ProxyURL(p)
 	}
-	return gofish.Connect(gofish.ClientConfig{Endpoint: "https://" + m.BMCIP, Username: m.user, Password: m.pw,
-		HTTPClient: &http.Client{Transport: tr, Timeout: 10 * time.Second}, BasicAuth: true})
+	kept := tr.Clone()
+	kept.IdleConnTimeout = 90 * time.Second
+	tr.DisableKeepAlives = true
+	c, err := gofish.Connect(gofish.ClientConfig{Endpoint: "https://" + m.BMCIP, Username: m.user, Password: m.pw,
+		HTTPClient: &http.Client{Transport: bmcTransport{reads: kept, others: tr}, Timeout: 10 * time.Second}, BasicAuth: true})
+	if err != nil {
+		kept.CloseIdleConnections()
+	}
+	return c, err
+}
+
+// bmcTransport sends a BMC's reads over one connection that stays open. gofish asks for a new
+// connection for every request unless it makes the transport itself, and through the site gateway
+// that is a TCP connection, a CONNECT and a TLS handshake each time.
+//
+// A BMC may close the open connection at any time, as it does when it restarts, and a request
+// already on its way is then unanswered: net/http sends a read again on a new connection. Any
+// other request (a reset, a new session) may have taken effect, so it must not be sent again; it
+// gets a connection of its own, which was not open before it and so cannot be closed under it.
+type bmcTransport struct{ reads, others *http.Transport }
+
+func (t bmcTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method != http.MethodGet {
+		return t.others.RoundTrip(r)
+	}
+	r = r.Clone(r.Context())
+	r.Close = false
+	return t.reads.RoundTrip(r)
 }
 
 // hardwareType mirrors how NICo selects a code path from Redfish identity strings.
@@ -412,21 +445,15 @@ func (s *stack) checkMachine(m *Machine) {
 	}
 	leak := "NoLeak"
 	if m.Type == "gb300-tray" || m.Type == "gb200-tray" || m.Type == "nvswitch-tray" {
-		chassis, _ := c.Service.Chassis()
-		for _, ch := range chassis {
-			var coll struct {
-				Members []struct {
-					ID string `json:"@odata.id"`
-				}
-			}
-			if get(c, ch.ODataID+"/ThermalSubsystem/LeakDetection/LeakDetectors", &coll) != nil {
-				continue
-			}
-			for _, mem := range coll.Members {
-				var d struct{ DetectorState string }
-				if get(c, mem.ID, &d) == nil && d.DetectorState != "" && d.DetectorState != "OK" {
-					leak = "Leaking"
-				}
+		if !m.looked {
+			m.findDetectors()
+		}
+		for _, path := range m.detectors {
+			var d struct{ DetectorState string }
+			if get(c, path, &d) != nil {
+				m.looked = false
+			} else if d.DetectorState != "" && d.DetectorState != "OK" {
+				leak = "Leaking"
 			}
 		}
 	}
@@ -484,6 +511,30 @@ func (s *stack) checkMachine(m *Machine) {
 		s.mu.Lock()
 		m.Handling = "Down"
 		s.mu.Unlock()
+	}
+}
+
+// findDetectors lists the leak detectors under the BMC's chassis. A chassis without any answers 404;
+// after any other failure the list may be short, so it is not kept beyond this poll.
+func (m *Machine) findDetectors() {
+	chassis, err := m.client.Service.Chassis()
+	m.detectors, m.looked = nil, err == nil
+	for _, ch := range chassis {
+		var coll struct {
+			Members []struct {
+				ID string `json:"@odata.id"`
+			}
+		}
+		if err := get(m.client, ch.ODataID+"/ThermalSubsystem/LeakDetection/LeakDetectors", &coll); err != nil {
+			var status *common.Error
+			if !errors.As(err, &status) || status.HTTPReturnedStatusCode != http.StatusNotFound {
+				m.looked = false
+			}
+			continue
+		}
+		for _, mem := range coll.Members {
+			m.detectors = append(m.detectors, mem.ID)
+		}
 	}
 }
 
