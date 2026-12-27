@@ -273,7 +273,7 @@ func gatewayMAC(ref string) string {
 }
 
 // storageScript is /usr/sbin/dctwin-storage in a storage node's guest: the node's targets, set up
-// and changed by the storage adapter through the in-host agent (whose exec carries 2 KiB, so the
+// and changed by the storage adapter through the in-host agent (over the serial console, so the
 // logic is here and the twin sends commands). Everything it serves is under /pool, an ext4 file
 // system on the node's first data drive: file systems in /pool/fs (bind-mounted under /exports,
 // the NFSv4 pseudo-root), volumes as files in /pool/vol (nvmet namespaces), buckets in /pool/s3.

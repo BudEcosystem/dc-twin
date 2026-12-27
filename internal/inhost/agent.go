@@ -1,7 +1,9 @@
 package inhost
 
 import (
+	"crypto/md5"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
@@ -22,15 +24,25 @@ import (
 //	@@dc-twin hello boot=<boot_id> kernel=<release> arch=<machine> cpus=<n> memKiB=<n> kmod=<loaded|refused|absent>
 //	@@dc-twin alive boot=<boot_id>                       (every HeartbeatEvery)
 //	@@dc-twin kmsg <base64 of "<prio>,<seq>,<usec>,<flags>;<text>">  (each /dev/kmsg record, as the kernel gives it)
-//	@@dc-twin exec-done <id> rc=<n> <base64 of the output>   (an exec's exit code and its first 4 KiB of output)
+//	@@dc-twin exec-out <md5> <id> <n> <base64>           (piece n, from 1, of an exec's output)
+//	@@dc-twin exec-done <md5> <id> <rc> <pieces>         (its exit code and how many pieces its output has, after them;
+//	                                                      rc "lost": the agent holds no such script)
 //
 // Twin to guest:
 //
 //	@@dc-twin attach                                     (answered by hello; the first starts the kmsg stream)
 //	@@dc-twin kmsg-write <N>text                         (one kernel record at level N: printk'd by the agent's
 //	                                                      kernel module when it is loaded, else written to /dev/kmsg)
-//	@@dc-twin exec <id> <base64 of a shell script>       (run by sh in the background while attached; answered by
-//	                                                      exec-done)
+//	@@dc-twin exec-part <id> <base64>                    (the start of a script too long for one line)
+//	@@dc-twin exec <id> <md5> <base64>                   (its end, or all of it, and the MD5 of the whole: run by sh in
+//	                                                      the background while attached; answered by exec-out and exec-done)
+//	@@dc-twin exec-again <id> <n>...                     (send these pieces and exec-done again; 0: exec-done alone)
+//	@@dc-twin exec-end <id>                              (the twin has it all, or gave up: forget it)
+//
+// The kernel and the guest's other processes write to the same console, so a line can arrive with
+// another's text in it. An exec's answer is therefore sent in pieces, each with the MD5 of what
+// follows it on its line, kept until the twin has it whole, and the twin asks again for what is
+// missing (Exec).
 const (
 	Marker = "@@dc-twin "
 	// Listening is the line the agent's start puts in the kernel log, and so on the console: the
@@ -46,18 +58,22 @@ const (
 	// KernelModuleFile is the file the module exposes: a line written to it is printk'd, so its
 	// record has facility kern, as a driver's has (D50).
 	KernelModuleFile = "/proc/dctwin-kmsg"
-	// MaxExecScript is the longest script an exec line carries: base64 on one line within the
+	// maxExecLine is how much of a script one line carries: base64 on one line within the
 	// 4095 bytes a tty's line discipline gives a line in canonical mode.
-	MaxExecScript = 2048
-	// MaxExecOutput is how much of an exec's output (stdout and stderr) the agent sends back.
-	MaxExecOutput = 4096
+	maxExecLine = 2048
+	// MaxExecOutput is the longest output (stdout and stderr) an exec may have; a longer one is an
+	// error, never a part of it.
+	MaxExecOutput = 1 << 20
+	// execPiece is a piece's length in base64: its line stays under the 1024 bytes the guest's
+	// printf buffers, so it reaches the tty in one write, which no other process's write splits.
+	execPiece = 900
 )
 
 // GuestAgent is the guest's half of the agent: a shell function for busybox ash, started in the
 // background by the twin's /init, reading the twin's lines from the kernel's console tty (the
 // first of /sys/class/tty/console/active, the console= the twin boots the guest with) and writing
 // its own to it. It is all busybox applets that Alpine's netboot initramfs carries (stty,
-// cat, grep, awk, printf, base64, tr). Reading /dev/kmsg goes through cat, because ash's read takes one byte
+// cat, grep, awk, printf, base64, tr, sed, md5sum). Reading /dev/kmsg goes through cat, because ash's read takes one byte
 // at a time and /dev/kmsg refuses a read too small for its record (EINVAL); cat is restarted when
 // the kernel reports records lost (EPIPE), and the twin drops what it has already seen by
 // sequence number, as journald does with its kernel-seqnum file. A record travels base64-encoded:
@@ -69,7 +85,7 @@ const (
 // says so in the journal entry it makes of it.
 func GuestAgent() string {
 	return strings.NewReplacer("@HB@", strconv.Itoa(HeartbeatEvery), "@M@", strings.TrimSpace(Marker),
-		"@KMOD@", KernelModule, "@KFILE@", KernelModuleFile, "@OUT@", strconv.Itoa(MaxExecOutput)).Replace(guestAgent)
+		"@KMOD@", KernelModule, "@KFILE@", KernelModuleFile, "@OUT@", strconv.Itoa(MaxExecOutput+1), "@PIECE@", strconv.Itoa(execPiece)).Replace(guestAgent)
 }
 
 const guestAgent = `# the in-host agent (internal/inhost): the twin's lines arrive on the serial console, marked @M@;
@@ -87,6 +103,18 @@ inhost_agent() {
 		if [ -w @KFILE@ ]; then kmsg=@KFILE@ kmod=loaded; else kmod=refused; fi
 	fi
 	frame() { printf '@M@ %s\n' "$*" > $t; }
+	sealed() { s=$(printf '%s' "$2" | md5sum); frame "$1 ${s%% *} $2"; }
+	answer() { # ID [PIECE...]: a finished exec's output, all of it or these pieces, then its end
+		f=/tmp/dctwin-exec.$1 id=$1; shift
+		[ -e $f ] || { sealed exec-done "$id lost 0"; return; }
+		[ -s $f.rc ] || return # still running: it answers when it ends
+		if [ $# = 0 ]; then
+			n=0; while read -r l; do n=$((n+1)); sealed exec-out "$id $n $l"; done < $f.b64
+		else
+			for n in "$@"; do [ $n = 0 ] || sealed exec-out "$id $n $(sed -n ${n}p $f.b64)"; done
+		fi
+		sealed exec-done "$id $(cat $f.rc) $(grep -c '' $f.b64)"
+	}
 	mkdir -p /tmp
 	attached=
 	echo "dc-twin guest: in-host agent listening on $t" > /dev/kmsg
@@ -104,14 +132,28 @@ inhost_agent() {
 			fi ;;
 		"@M@ kmsg-write "*)
 			printf '%s\n' "${line#@M@ kmsg-write }" > $kmsg ;;
+		"@M@ exec-part "*)
+			x=${line#@M@ exec-part }
+			printf '%s' "${x#* }" | base64 -d >> /tmp/dctwin-exec.${x%% *}.in ;;
 		"@M@ exec "*)
 			[ -n "$attached" ] || continue
-			x=${line#@M@ exec }
-			(id=${x%% *}; f=/tmp/dctwin-exec.$id
-			printf '%s' "${x#* }" | base64 -d > $f
-			sh $f > $f.out 2>&1 < /dev/null; rc=$?
-			frame "exec-done $id rc=$rc $(head -c @OUT@ $f.out | base64 | tr -d '\n')"
-			rm -f $f $f.out) & ;;
+			x=${line#@M@ exec }; id=${x%% *} x=${x#* }; f=/tmp/dctwin-exec.$id
+			printf '%s' "${x#* }" | base64 -d >> $f.in
+			s=$(md5sum < $f.in)
+			# a script that is not as the twin sent it is not run: it answers that it is lost
+			if [ "${s%% *}" = "${x%% *}" ]; then mv $f.in $f; else rm -f $f.in; fi
+			(if [ -e $f ]; then
+				sh $f > $f.out 2>&1 < /dev/null; rc=$?
+				[ -e $f ] || exit # the twin gave up on it
+				head -c @OUT@ $f.out | base64 -w @PIECE@ > $f.b64
+				rm -f $f.out; echo $rc > $f.rc
+			fi
+			answer $id) & ;;
+		"@M@ exec-again "*)
+			(answer ${line#@M@ exec-again }) & ;;
+		"@M@ exec-end "*)
+			f=/tmp/dctwin-exec.${line#@M@ exec-end }
+			rm -f $f $f.in $f.out $f.b64 $f.rc ;;
 		esac
 	done < $t
 }
@@ -120,9 +162,9 @@ inhost_agent &
 
 // Frame is one line the guest's agent sent.
 type Frame struct {
-	Kind   string            // hello, alive, kmsg
+	Kind   string            // hello, alive, kmsg, exec-out, exec-done
 	Fields map[string]string // hello and alive: key=value pairs
-	Record string            // kmsg: the record as /dev/kmsg gave it, decoded; exec-done: the output
+	Record string            // kmsg: the record as /dev/kmsg gave it, decoded; exec-out: the piece, in base64
 }
 
 // ParseFrame finds the agent's frame in a console line. A kernel message the console printed
@@ -142,18 +184,16 @@ func ParseFrame(line string) (Frame, bool) {
 			return Frame{}, false
 		}
 		return Frame{Kind: kind, Record: string(rec)}, true
-	case "exec-done":
-		id, rest, _ := strings.Cut(body, " ")
-		rc, enc, _ := strings.Cut(rest, " ")
-		code, ok := strings.CutPrefix(rc, "rc=")
-		if _, err := strconv.ParseUint(id, 10, 64); err != nil || !ok {
-			return Frame{}, false
+	case "exec-out", "exec-done":
+		sum, sealed, _ := strings.Cut(body, " ")
+		f := strings.Split(sealed, " ")
+		if sum != md5Hex(sealed) || len(f) != 3 {
+			return Frame{}, false // garbled on the way: the twin asks for it again
 		}
-		out, err := base64.StdEncoding.DecodeString(strings.TrimSpace(enc))
-		if err != nil {
-			return Frame{}, false
+		if kind == "exec-out" {
+			return Frame{Kind: kind, Fields: map[string]string{"id": f[0], "piece": f[1]}, Record: f[2]}, true
 		}
-		return Frame{Kind: kind, Fields: map[string]string{"id": id, "rc": code}, Record: string(out)}, true
+		return Frame{Kind: kind, Fields: map[string]string{"id": f[0], "rc": f[1], "pieces": f[2]}}, true
 	case "hello", "alive":
 		f := Frame{Kind: kind, Fields: map[string]string{}}
 		for _, kv := range strings.Fields(body) {
@@ -166,13 +206,35 @@ func ParseFrame(line string) (Frame, bool) {
 	return Frame{}, false // the twin's own lines echoed back, or something this agent does not send
 }
 
-// ExecLine asks the agent to run a shell script; it answers exec-done with the same id.
-func ExecLine(id uint64, script string) (string, error) {
-	if len(script) > MaxExecScript {
-		return "", fmt.Errorf("an exec script is at most %d bytes (the console's line), not %d", MaxExecScript, len(script))
-	}
-	return fmt.Sprintf("%sexec %d %s\n", Marker, id, base64.StdEncoding.EncodeToString([]byte(script))), nil
+func md5Hex(s string) string {
+	sum := md5.Sum([]byte(s))
+	return hex.EncodeToString(sum[:])
 }
+
+// ExecLines ask the agent to run a shell script, however long; it answers exec-out and exec-done
+// with the same id.
+func ExecLines(id uint64, script string) []string {
+	var lines []string
+	sum := md5Hex(script)
+	for len(script) > maxExecLine {
+		lines = append(lines, fmt.Sprintf("%sexec-part %d %s\n", Marker, id, base64.StdEncoding.EncodeToString([]byte(script[:maxExecLine]))))
+		script = script[maxExecLine:]
+	}
+	return append(lines, fmt.Sprintf("%sexec %d %s %s\n", Marker, id, sum, base64.StdEncoding.EncodeToString([]byte(script))))
+}
+
+// execAgainLine asks for an exec's pieces and its end again; as many as one line takes, for the
+// answer's end has the twin ask for the rest.
+func execAgainLine(id uint64, pieces []int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%sexec-again %d", Marker, id)
+	for _, n := range pieces[:min(len(pieces), 400)] {
+		fmt.Fprintf(&b, " %d", n)
+	}
+	return b.String() + "\n"
+}
+
+func execEndLine(id uint64) string { return fmt.Sprintf("%sexec-end %d\n", Marker, id) }
 
 // AttachLine and KmsgWriteLine are the twin's lines to the guest.
 func AttachLine() string { return Marker + "attach\n" }
