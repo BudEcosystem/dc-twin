@@ -235,6 +235,14 @@ Because `profile@major` is in the derivation, **changing a device's profile give
 and changing its fidelity (same profile) keeps it. The derivation version is part of the apiVersion
 compatibility contract.
 
+The index is 0, except where that gives a MAC or a serial another device of the estate has: with
+three derived bytes, an estate with 5,000 ports of one vendor prefix has an even chance of a repeat.
+One of the devices that share the value keeps it, and each other takes the next index (1, 2, …)
+whose value no other has. The one that keeps it is the first in this order: devices of no rack, then the
+racks as the estate lists them. So a rack listed after the others changes no identity of the racks
+before it; a rack inserted among them, or racks listed in another order, can change the later
+device of a pair. Every interface serves the value so chosen.
+
 ### Captured identities
 
 A captured BMC tree is one machine's. Every device that answers from it serves its own identities

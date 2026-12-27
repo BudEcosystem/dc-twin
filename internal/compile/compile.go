@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -136,6 +137,7 @@ func Compile(est *schema.Estate, reg *pack.Registry, opt Options) (*Result, erro
 	c.halls(site)
 	c.facilityDevices(site)
 	c.fabrics()
+	c.uniqueIdentities()
 	c.cabling()
 	c.powerInputs()
 	c.powerChain()
@@ -799,6 +801,69 @@ func (c *compiler) hbn() {
 // HostPFPort is a DPU's host physical function: the host's NIC when the DPU's HBN is emulated.
 const HostPFPort = "pf0hpf"
 
+// uniqueIdentities gives a port whose derived MAC another port has already, and a device whose
+// serial another device has, the next one of its own derivation (index 1, 2, …) that is free. Three
+// derived bytes repeat within a large estate, and of two BMCs with one MAC only one gets an
+// address. Every other MAC and serial stays as derived.
+//
+// Of those that share a value, the first in the estate's order keeps it: the devices of no rack,
+// then the racks as the estate lists them. So a rack listed after the others does not change the
+// identities of the racks that were there.
+func (c *compiler) uniqueIdentities() {
+	order := map[*model.Rack]int{} // no rack: 0
+	for i, r := range c.m.Racks {
+		order[r] = i + 1
+	}
+	devices := slices.Clone(c.m.Devices)
+	slices.SortStableFunc(devices, func(a, b *model.Device) int { return order[a.RackOf()] - order[b.RackOf()] })
+	ports := make([]*model.Port, 0, len(c.m.Ports))
+	for _, d := range devices {
+		for _, p := range d.Ports {
+			if p.MAC != "" {
+				ports = append(ports, p)
+			}
+		}
+	}
+	rederive(ports, func(p *model.Port) string { return p.MAC }, func(p *model.Port, index int) {
+		d := p.Device
+		p.MAC = c.id.MAC(d.Path, d.Identity.ProfileMajor, p.Name, identitySpec(d).MacOUI, index)
+		d.Identity.MACs[p.Name] = p.MAC
+		if d.HasBMC() && p == bmcPort(d) {
+			d.Identity.BMCMAC = p.MAC
+		}
+	})
+	rederive(devices, func(d *model.Device) string { return d.Identity.Serial }, func(d *model.Device, index int) {
+		d.Identity.Serial = c.id.Serial(d.Path, d.Identity.ProfileMajor, identitySpec(d).SerialFormat, index)
+	})
+}
+
+// rederive derives anew, with index 1, 2, …, each item whose value an earlier item has.
+func rederive[T any](items []T, value func(T) string, derive func(T, int)) {
+	taken := make(map[string]bool, len(items))
+	var repeats []T
+	for _, x := range items {
+		if taken[value(x)] {
+			repeats = append(repeats, x)
+		}
+		taken[value(x)] = true
+	}
+	// every item's own value is taken by now, so no repeat gets one that would move another item
+	for _, x := range repeats {
+		// bounded: a serial format with no derived characters is the same at every index
+		for i := 1; i <= 100 && taken[value(x)]; i++ {
+			derive(x, i)
+		}
+		taken[value(x)] = true
+	}
+}
+
+func identitySpec(d *model.Device) schema.IdentitySpec {
+	if id := d.Profile.Spec.Identity; id != nil {
+		return *id
+	}
+	return schema.IdentitySpec{}
+}
+
 func (c *compiler) addPort(d *model.Device, comp *model.Component, name string, ps schema.PortSpec) {
 	if _, dup := d.PortBy[name]; dup {
 		c.errf("%s: two ports named %s", d.Path, name)
@@ -806,17 +871,13 @@ func (c *compiler) addPort(d *model.Device, comp *model.Component, name string, 
 	}
 	pt := &model.Port{Ref: d.Path + ":" + name, Name: name, Device: d, Component: comp, Kind: ps.Kind, Role: ps.Role,
 		Speed: ps.Speed, Technology: ps.Technology, AdminUp: true}
-	idspec := d.Profile.Spec.Identity
-	oui, guid := "", ""
-	if idspec != nil {
-		oui, guid = idspec.MacOUI, idspec.GUIDPrefix
-	}
+	idspec := identitySpec(d)
 	switch ps.Kind {
 	case "ethernet":
-		pt.MAC = c.id.MAC(d.Path, d.Identity.ProfileMajor, name, oui, 0)
+		pt.MAC = c.id.MAC(d.Path, d.Identity.ProfileMajor, name, idspec.MacOUI, 0)
 		d.Identity.MACs[name] = pt.MAC
 	case "infiniband":
-		pt.GUID = c.id.GUID(d.Path, d.Identity.ProfileMajor, name, guid, 0)
+		pt.GUID = c.id.GUID(d.Path, d.Identity.ProfileMajor, name, idspec.GUIDPrefix, 0)
 		d.Identity.GUIDs[name] = pt.GUID
 	}
 	d.Ports = append(d.Ports, pt)
