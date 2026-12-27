@@ -71,6 +71,15 @@ func (e *Engine) writeMode(n *model.PowerNode, mode string) {
 // writeFaults replaces the active faults, by a list with f added or removed.
 func (e *Engine) writeFaults(f *ActiveFault, faults []*ActiveFault) {
 	e.faults = faults
+	var at []*ActiveFault
+	for _, x := range faults {
+		if x.Device == f.Device {
+			at = append(at, x)
+		}
+	}
+	if e.faultsAt[f.Device] = at; at == nil {
+		delete(e.faultsAt, f.Device)
+	}
 	e.touch(f.Device)
 }
 

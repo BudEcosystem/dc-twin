@@ -41,6 +41,7 @@ type Engine struct {
 	subMu  sync.Mutex
 
 	faults   []*ActiveFault
+	faultsAt map[*model.Device][]*ActiveFault // those of faults on each device, in their order
 	faultSeq int
 	health   map[string]string // committed health per device and component path
 	sensorSt map[string]string // committed threshold state per sensor
@@ -95,7 +96,7 @@ func New(m *model.Model, reg *pack.Registry, logPath string) (*Engine, error) {
 	e := &Engine{M: m, Reg: reg, virtual: m.Clock == "virtual", scale: m.Estate.Spec.TimeScale,
 		cancelled: map[uint64]bool{}, retain: 200000, subs: map[int]chan schema.Event{},
 		health: map[string]string{}, sensorSt: map[string]string{}, anchors: map[string]anchor{},
-		domains: map[string]string{}, flowLost: map[string]time.Time{}, rng: rand.New(rand.NewSource(m.Seed)),
+		domains: map[string]string{}, flowLost: map[string]time.Time{}, faultsAt: map[*model.Device][]*ActiveFault{}, rng: rand.New(rand.NewSource(m.Seed)),
 		stop: make(chan struct{}), transition: map[string]uint64{}, fwTasks: map[string][]fwTask{},
 		storageDown: map[string]*storageNodeDown{}, stale: newStale(m)}
 	if e.scale <= 0 {

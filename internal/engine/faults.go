@@ -60,9 +60,19 @@ func (f *ActiveFault) View() FaultView {
 	return FaultView{ID: f.ID, Fault: f.Fault, Title: f.Title, Target: f.Target, Since: f.Since.Format(time.RFC3339), Parent: f.Parent, NotApplied: f.NotApplied}
 }
 
+// faultsNear is a part of the active faults, in their order, that holds all those of a device, its
+// components and its ports. A derivation asks for every device and component: with many faults
+// active, going over all of them each time held the write lock for a third of every tick.
+func (e *Engine) faultsNear(d *model.Device) []*ActiveFault {
+	if len(e.faults) <= 8 {
+		return e.faults // sooner looked at than looked up
+	}
+	return e.faultsAt[d]
+}
+
 func (e *Engine) faultsOn(d *model.Device) []*ActiveFault {
 	var out []*ActiveFault
-	for _, f := range e.faults {
+	for _, f := range e.faultsNear(d) {
 		if f.Device == d && f.Component == nil && f.Port == nil && f.System == nil {
 			out = append(out, f)
 		}
@@ -72,7 +82,7 @@ func (e *Engine) faultsOn(d *model.Device) []*ActiveFault {
 
 func (e *Engine) faultsOnComponent(c *model.Component) []*ActiveFault {
 	var out []*ActiveFault
-	for _, f := range e.faults {
+	for _, f := range e.faultsNear(c.Device) {
 		if f.Component == c {
 			out = append(out, f)
 		}
@@ -83,7 +93,7 @@ func (e *Engine) faultsOnComponent(c *model.Component) []*ActiveFault {
 // faultsTouching returns every fault on a device, its components or its ports.
 func (e *Engine) faultsTouching(d *model.Device) []*ActiveFault {
 	var out []*ActiveFault
-	for _, f := range e.faults {
+	for _, f := range e.faultsNear(d) {
 		if f.Device == d && f.System == nil {
 			out = append(out, f)
 		}
