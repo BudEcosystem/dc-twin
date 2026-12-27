@@ -43,7 +43,7 @@ type Adapter struct {
 	mu            sync.Mutex
 	dialects      map[string]int
 	missing       map[string]string
-	subID         int
+	sites         map[string]*bmc // the BMC each site address is routed to (route)
 	isNot         []string
 	pushClient    *http.Client
 }
@@ -65,6 +65,9 @@ type bmc struct {
 	backend  backend
 	hostname string
 	addr     string
+	// siteIP and named are what route last routed: the site address, and whether the host name
+	siteIP string
+	named  bool
 	// leasedName: the BMC's address is the stack's to give (dhcp: stack), so the site has no
 	// name for it either until it has a lease: its hostname is routed only while it has one
 	leasedName bool
@@ -89,7 +92,7 @@ type bmc struct {
 
 // New returns an unstarted adapter.
 func New() *Adapter {
-	return &Adapter{bmcs: map[string]*bmc{}, dialects: map[string]int{}, missing: map[string]string{},
+	return &Adapter{bmcs: map[string]*bmc{}, dialects: map[string]int{}, missing: map[string]string{}, sites: map[string]*bmc{},
 		pushClient: &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}}
 }
 
@@ -192,15 +195,8 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 		a.bmcs[d.Path] = b
 		a.dialects[d.Dialect]++
 		rt.Engine.SetEndpoint(d.Path, "redfish", b.addr)
-		rt.Engine.Read(func(m *model.Model) {
-			b.leasedName = twin.StackLeased(m, compile.BMCPort(d))
-			if twin.NameRouted(b.leasedName, d.Endpoint.SiteIP) {
-				rt.Net.Route(b.hostname+":443", b.addr)
-			}
-			if d.Endpoint.SiteIP != "" {
-				rt.Net.Route(d.Endpoint.SiteIP+":443", b.addr)
-			}
-		})
+		rt.Engine.Read(func(m *model.Model) { b.leasedName = twin.StackLeased(m, compile.BMCPort(d)) })
+		a.route(b)
 	}
 	if len(a.missing) > 0 {
 		var msgs []string
@@ -209,10 +205,14 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 		}
 		return fmt.Errorf("redfish dialects unavailable: %s", strings.Join(msgs, "; "))
 	}
-	// leases move a BMC's site address: route it through the gateway
+	// leases move a BMC's site address: route it through the gateway. The dhcp adapter may have
+	// started first and lease meanwhile: an address given after a BMC's turn above and before the
+	// subscription is announced to nobody, so every BMC is looked at once more
 	id, ch := rt.Engine.Subscribe(4096)
-	a.subID = id
-	go a.watch(ctx, ch)
+	for _, b := range a.bmcs {
+		a.route(b)
+	}
+	go a.watch(ctx, id, ch)
 	return nil
 }
 
@@ -313,42 +313,62 @@ func (b *bmc) lease() *model.Lease {
 	return l
 }
 
-func (a *Adapter) watch(ctx context.Context, ch <-chan schema.Event) {
+// watch follows the engine's events: it keeps the BMCs' routes and pushes to their subscribers.
+// Dropped for falling behind the log, it goes on with the events it missed.
+func (a *Adapter) watch(ctx context.Context, id int, ch <-chan schema.Event) {
+	defer func() { a.eng.Unsubscribe(id) }()
+	var last uint64
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case ev, ok := <-ch:
 			if !ok {
-				a.eng.Incident("redfish", "event subscription dropped: the Redfish projection fell behind the log")
-				return
-			}
-			a.observeFirmware(ev) // a vm host's boot options (vmboot.go)
-			if ev.State != nil && ev.State.Field == "lease" {
-				if b := a.bmcs[ev.Path]; b != nil {
-					if from, _ := ev.State.From.(string); from != "" {
-						a.rt.Net.Unroute(from + ":443")
-					}
-					to, _ := ev.State.To.(string)
-					if to != "" {
-						a.rt.Net.Route(to+":443", b.addr)
-					}
-					if twin.NameRouted(b.leasedName, to) {
-						a.rt.Net.Route(b.hostname+":443", b.addr)
-					} else {
-						a.rt.Net.Unroute(b.hostname + ":443")
+				var lost bool
+				if id, ch, lost = a.eng.Resubscribe("redfish", last, 4096); lost {
+					for _, b := range a.bmcs {
+						a.route(b)
 					}
 				}
+				continue
+			}
+			last = ev.Seq
+			a.observeFirmware(ev) // a vm host's boot options (vmboot.go)
+			if b := a.bmcs[ev.Path]; b != nil && ev.State != nil && ev.State.Field == "lease" {
+				a.route(b)
 			}
 			a.push(ev)
 		}
 	}
 }
 
-func (a *Adapter) Stop() error {
-	if a.subID != 0 {
-		a.eng.Unsubscribe(a.subID)
+// route makes the site gateway reach a BMC at the address it holds now, and at its host name as
+// twin.NameRouted says. The address it held before goes, unless another BMC has been given it.
+func (a *Adapter) route(b *bmc) {
+	var ip string
+	a.eng.Read(func(*model.Model) { ip = b.dev.Endpoint.SiteIP })
+	if ip != b.siteIP {
+		if a.sites[b.siteIP] == b {
+			a.rt.Net.Unroute(b.siteIP + ":443")
+			delete(a.sites, b.siteIP)
+		}
+		if ip != "" {
+			a.rt.Net.Route(ip+":443", b.addr)
+			a.sites[ip] = b
+		}
+		b.siteIP = ip
 	}
+	if named := twin.NameRouted(b.leasedName, ip); named != b.named {
+		if named {
+			a.rt.Net.Route(b.hostname+":443", b.addr)
+		} else {
+			a.rt.Net.Unroute(b.hostname + ":443")
+		}
+		b.named = named
+	}
+}
+
+func (a *Adapter) Stop() error {
 	adapter.StopServers(a.servers, adapter.StopGrace)
 	return nil
 }
@@ -469,7 +489,8 @@ func (b *bmc) serveSSE(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(200)
 	fl.Flush()
 	id, ch := b.a.eng.Subscribe(1024)
-	defer b.a.eng.Unsubscribe(id)
+	defer func() { b.a.eng.Unsubscribe(id) }()
+	var last uint64
 	ping := time.NewTicker(15 * time.Second)
 	defer ping.Stop()
 	for {
@@ -482,9 +503,14 @@ func (b *bmc) serveSSE(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, ": keep-alive\n\n")
 			fl.Flush()
 		case ev, ok := <-ch:
-			if !ok {
-				return
+			if !ok { // dropped for falling behind the log
+				var lost bool
+				if id, ch, lost = b.a.eng.Resubscribe("redfish", last, 1024); lost {
+					return // the client connects again, and knows it must read the state again
+				}
+				continue
 			}
+			last = ev.Seq
 			if ev.Kind == "request" || !b.touches(ev) {
 				continue
 			}

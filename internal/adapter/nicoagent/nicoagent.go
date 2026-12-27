@@ -73,7 +73,6 @@ type Adapter struct {
 	uplink   *netsim.Uplink
 	ownLink  bool
 	upMu     sync.Mutex
-	subID    int
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
 
@@ -183,9 +182,8 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 	sort.Strings(a.order)
 	ctx, a.cancel = context.WithCancel(ctx)
 	id, ch := rt.Engine.Subscribe(8192)
-	a.subID = id
 	a.wg.Add(1)
-	go a.watch(ctx, ch)
+	go a.watch(ctx, id, ch)
 	// a machine on at start boots once the twin is up (its NIC needs the dhcp adapter's relays
 	// and its identity the redfish adapter, which may start after this one)
 	a.wg.Add(1)
@@ -220,18 +218,25 @@ func archOf(d *model.Device) string {
 	return "x86_64"
 }
 
-// watch follows the machines' power: on or reset boots, off stops.
-func (a *Adapter) watch(ctx context.Context, ch <-chan schema.Event) {
+// watch follows the machines' power: on or reset boots, off stops. Dropped for falling behind the
+// log, it goes on with the events it missed.
+func (a *Adapter) watch(ctx context.Context, id int, ch <-chan schema.Event) {
 	defer a.wg.Done()
+	defer func() { a.rt.Engine.Unsubscribe(id) }()
+	var last uint64
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case ev, ok := <-ch:
 			if !ok {
-				a.rt.Engine.Incident(Name, "event subscription dropped: the NICo agent stand-ins fell behind the log")
-				return
+				var lost bool
+				if id, ch, lost = a.rt.Engine.Resubscribe(Name, last, 8192); lost {
+					a.catchUp(ctx)
+				}
+				continue
 			}
+			last = ev.Seq
 			m := a.machines[ev.Path]
 			if m == nil || ev.State == nil {
 				continue
@@ -249,12 +254,27 @@ func (a *Adapter) watch(ctx context.Context, ch <-chan schema.Event) {
 	}
 }
 
+// catchUp boots the machines that are on and not booted, and stops those that are off, for events
+// that are lost.
+func (a *Adapter) catchUp(ctx context.Context) {
+	for _, m := range a.machines {
+		on := false
+		a.rt.Engine.Read(func(*model.Model) { on = m.dev.State.Power == model.On })
+		m.mu.Lock()
+		running := m.cancel != nil
+		m.mu.Unlock()
+		switch {
+		case !on:
+			m.stop()
+		case !running:
+			m.boot(ctx, "power on")
+		}
+	}
+}
+
 func (a *Adapter) Stop() error {
 	if a.cancel != nil {
 		a.cancel()
-	}
-	if a.rt != nil && a.subID != 0 {
-		a.rt.Engine.Unsubscribe(a.subID)
 	}
 	for _, m := range a.machines {
 		m.stop()

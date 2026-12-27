@@ -232,7 +232,10 @@ func (a *Adapter) followDrives(ctx context.Context) {
 			return
 		case ev, ok := <-ch:
 			if !ok {
-				id, ch = a.rt.Engine.Subscribe(1024)
+				id, ch = a.rt.Engine.Subscribe(1024) // dropped for falling behind: look at every drive
+				for _, path := range a.order {
+					a.machines[path].syncDrives()
+				}
 				continue
 			}
 			if m := a.driveOwner(ev); m != nil {

@@ -660,9 +660,14 @@ func (a *Adapter) watch(ctx context.Context) {
 	for ctx.Err() == nil {
 		id, ch := e.Subscribe(4096)
 		// anything committed before subscribing is picked up by observing every domain now, and
-		// by reading NVOS's leases again
+		// by reading the trays' BMC addresses and NVOS's leases again
 		for _, d := range a.domains {
 			a.kick(d)
+		}
+		for _, s := range trays {
+			var ip string
+			e.Read(func(*model.Model) { ip = s.dev.Endpoint.SiteIP })
+			s.setSite(ip)
 		}
 		for _, ev := range e.Events(0, func(ev schema.Event) bool {
 			return ev.State != nil && ev.State.Field == "lease" && nvos[ev.Path] != nil

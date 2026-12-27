@@ -570,9 +570,11 @@ func (g *guest) write(l line) {
 
 // watch follows the engine's events: an injected fault with a kernelLog effect on one of the
 // guests' components becomes lines for that guest; a reset or power-off detaches the agent.
+// Dropped for falling behind the log, it goes on with the events it missed.
 func (a *Adapter) watch(ctx context.Context) {
 	defer a.wg.Done()
 	id, ch := a.rt.Engine.Subscribe(4096)
+	var last uint64
 	for {
 		select {
 		case <-ctx.Done():
@@ -580,9 +582,10 @@ func (a *Adapter) watch(ctx context.Context) {
 			return
 		case ev, ok := <-ch:
 			if !ok {
-				id, ch = a.rt.Engine.Subscribe(4096)
+				id, ch, _ = a.rt.Engine.Resubscribe("inhost", last, 4096)
 				continue
 			}
+			last = ev.Seq
 			a.event(ev)
 		}
 	}

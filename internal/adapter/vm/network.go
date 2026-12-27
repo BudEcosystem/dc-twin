@@ -182,9 +182,8 @@ func (a *Adapter) followLinks() {
 		case <-a.stopped:
 			return
 		case _, ok := <-ch:
-			if !ok {
+			if !ok { // dropped for falling behind: look at every cable
 				id, ch = a.rt.Engine.Subscribe(4096)
-				continue
 			}
 		}
 		for _, path := range a.order {
