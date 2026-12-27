@@ -938,7 +938,8 @@ or `?token=` from the address, takes it out of the address bar, keeps it for the
 the `Authorization` header (the event stream too, read with `fetch` instead of `EventSource`), and
 asks for it on a twin's page rather than falling back to the demo. The event stream sends a
 comment every 20 s and `X-Accel-Buffering: no`, so a proxy neither buffers it nor closes it when
-quiet, and the console reconnects it with a backoff (1 s, doubling to 15 s). Every other response
+quiet, and the console reconnects it with a backoff (1 s, doubling to 15 s, and from 1 s again after
+a stream that lasted 5 s). Every other response
 is gzip-compressed for a client that accepts it: the device list the console polls every 5 s is
 1.2 MB for a 354-device hall and 46 KB compressed, which decides whether the console is usable
 over a wide-area link. The chart enables the flag only with its control Service or Ingress, and its NetworkPolicy

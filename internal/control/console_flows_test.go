@@ -18,6 +18,13 @@ func TestConsoleFloorComesToRestAfterAFlick(t *testing.T) {
 	runPage(t, "testdata/floor_test.js")
 }
 
+// TestConsoleStreamReconnectsAtAPace drops the console's event stream on a clock of the test's
+// (testdata/stream_test.js): one that ends as soon as it opens is asked for less and less often, and
+// one that lasted is asked for again after a second.
+func TestConsoleStreamReconnectsAtAPace(t *testing.T) {
+	runPage(t, "testdata/stream_test.js")
+}
+
 // runPage runs a script of page tests on the console.
 func runPage(t *testing.T, script string) {
 	t.Helper()
