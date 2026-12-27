@@ -10,6 +10,8 @@ import (
 	"net"
 	"os"
 	"time"
+
+	"github.com/BudEcosystem/dc-twin/internal/adapter/netsim"
 )
 
 // ConsoleSocket locates a `vm` device's serial console socket (QEMU's, server side) while its
@@ -283,6 +285,7 @@ func (b *bmc) solReader(ctx context.Context, st *solState, chunks chan<- []byte)
 		return
 	}
 	buf := make([]byte, 4096)
+	var wait time.Duration
 	for ctx.Err() == nil {
 		conn, err := net.DialTimeout("unix", path, time.Second)
 		if err != nil {
@@ -303,6 +306,7 @@ func (b *bmc) solReader(ctx context.Context, st *solState, chunks chan<- []byte)
 		}
 		st.conn = conn
 		b.mu.Unlock()
+		opened := time.Now()
 		stop := context.AfterFunc(ctx, func() { conn.Close() })
 		for {
 			n, err := conn.Read(buf)
@@ -323,6 +327,12 @@ func (b *bmc) solReader(ctx context.Context, st *solState, chunks chan<- []byte)
 			st.conn = nil
 		}
 		b.mu.Unlock()
+		// a socket that accepts and closes at once is not dialled as fast as it answers
+		wait = netsim.RedialWait(wait, time.Since(opened))
+		select {
+		case <-ctx.Done():
+		case <-time.After(wait):
+		}
 	}
 }
 

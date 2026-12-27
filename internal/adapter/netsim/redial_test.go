@@ -10,14 +10,14 @@ import (
 func TestRedialWait(t *testing.T) {
 	var wait time.Duration
 	for i, want := range []time.Duration{50, 100, 200, 400, 800, 1000, 1000} {
-		if wait = redialWait(wait, time.Millisecond); wait != want*time.Millisecond {
+		if wait = RedialWait(wait, time.Millisecond); wait != want*time.Millisecond {
 			t.Errorf("dropped %d times: wait %s, want %s", i+1, wait, want*time.Millisecond)
 		}
 	}
-	if wait = redialWait(wait, time.Minute); wait != 0 {
+	if wait = RedialWait(wait, time.Minute); wait != 0 {
 		t.Errorf("after a connection that lasted: wait %s, want none", wait)
 	}
-	if wait = redialWait(wait, 0); wait != redialMin {
+	if wait = RedialWait(wait, 0); wait != redialMin {
 		t.Errorf("dropped again: wait %s, want %s", wait, redialMin)
 	}
 }

@@ -111,9 +111,10 @@ const (
 	redialMax = time.Second
 )
 
-// redialWait is the wait before the next dial, given the last such wait and how long the connection
+// RedialWait is the wait before the next dial, given the last such wait and how long the connection
 // that has just ended lasted. After one that lasted there is none: the link was up, and may be back.
-func redialWait(last, lasted time.Duration) time.Duration {
+// The readers of a guest's serial console socket (ipmi, inhost) wait by it too.
+func RedialWait(last, lasted time.Duration) time.Duration {
 	if lasted >= redialMax {
 		return 0
 	}
@@ -144,7 +145,7 @@ func (u *Uplink) dial() {
 		u.log.Info("site network linked", "prefix", u.Net.Prefix, "link", u.Net.Link)
 		linked := time.Now()
 		u.read(c)
-		wait = redialWait(wait, time.Since(linked))
+		wait = RedialWait(wait, time.Since(linked))
 		u.mu.Lock()
 		if u.conn == c {
 			u.conn = nil
