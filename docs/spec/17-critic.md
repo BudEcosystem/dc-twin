@@ -336,8 +336,8 @@ spec:
   budget:    { wall: 6h, parallel: 2 }
 ```
 
-- **Matrix**: estates × scenarios × seeds, each cell one run with its own judgement. An estate
-  restart between cells unless the scenario declares `isolation: none`.
+- **Matrix**: estates × scenarios × seeds, each cell one run with its own judgement, on an
+  estate and a stack started for that cell: no scenario sees the state another left.
 - **Generated runs.** The generator draws a fault and act sequence from the catalogues the estate's
   profiles allow, from the seed. There are no assertions; the invariants and the playbook are the
   oracle. On a violation, **shrinking** re-runs with faults removed and delays shortened until the

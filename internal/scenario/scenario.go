@@ -297,7 +297,7 @@ func (r *runner) src() schema.EventSource {
 	return schema.EventSource{Class: "scenario", Principal: r.sc.Metadata.Name}
 }
 
-func (r *runner) step(ctx context.Context, i int, st schema.Step) StepResult {
+func (r *runner) step(ctx context.Context, i int, st schema.Step) (sr StepResult) {
 	r.stepStart, r.stepSeq, r.stepClock = time.Now(), r.t.Engine.Seq(), r.t.Engine.Now()
 	isCause := st.Act != nil || st.Fault != nil
 	if isCause && !r.lastWasCause {
@@ -307,7 +307,7 @@ func (r *runner) step(ctx context.Context, i int, st schema.Step) StepResult {
 		r.causeSeq = r.stepSeq
 	}
 	r.lastWasCause = isCause
-	sr := StepResult{Index: i + 1, Name: st.Name}
+	sr = StepResult{Index: i + 1, Name: st.Name}
 	defer func() { sr.Took = time.Since(r.stepStart).Round(time.Millisecond).String() }()
 	switch {
 	case st.Wait != nil:
