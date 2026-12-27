@@ -977,6 +977,8 @@ func (s *Substrate) startSwitches() error {
 	defer cancel()
 	canRun := map[string]error{}
 	ensured := map[string]bool{}
+	var specs []nos.Spec // begun side by side below, with their shared volumes
+	var volumes [][]string
 	for _, sp := range s.plan.Switches {
 		e := sp.NOS
 		images := []string{sp.Image}
@@ -1075,21 +1077,91 @@ func (s *Substrate) startSwitches() error {
 				hostname = nvue.FactoryHostname
 			}
 		}
-		c, err := d.Run(ctx, nos.Spec{Name: sp.Container, Image: sp.Image, Hostname: hostname,
+		specs = append(specs, nos.Spec{Name: sp.Container, Image: sp.Image, Hostname: hostname,
 			Entrypoint: nos.Entrypoint, Cmd: []string{script}, Labels: labels, Sysctls: sysctls,
 			Platform: e.Platform, Privileged: e.Privileged, Binds: binds})
-		if err != nil {
+		volumes = append(volumes, vols)
+	}
+	made := make([]*nosSwitch, len(specs))
+	// the engine may still carry out a create the twin gave up on: when the context ends (it took
+	// too long, or the twin is stopped), those under way get a moment to finish, so that Close knows
+	// of every container and removes it
+	rctx, rcancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer rcancel()
+	defer context.AfterFunc(ctx, func() { time.AfterFunc(createGrace, rcancel) })()
+	err = sideBySide(len(specs), switchesAtOnce(), func(i int) error {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		sw := &nosSwitch{plan: sp, c: c, ns: netns.None(), volumes: vols}
-		s.switches = append(s.switches, sw) // removed on Close even if wiring fails
-		s.byPath[sp.Device.Path] = sw
-		ns, err := netns.GetFromPath(fmt.Sprintf("/proc/%d/ns/net", c.Pid))
-		if err != nil {
-			return fmt.Errorf("switch %s: cannot open the network namespace of container %s (pid %d): the twin must see the Docker host's processes (run it on the host, or in a container with --pid=host): %w", sp.Device.Path, c.Name, c.Pid, err)
+		var err error
+		made[i], err = startSwitch(rctx, d, s.plan.Switches[i], specs[i])
+		return err
+	})
+	for i, sw := range made {
+		if sw == nil {
+			continue // never begun, or its container was not started
 		}
-		sw.ns = ns
-		if sw.h, err = netlink.NewHandleAt(ns); err != nil {
+		sw.volumes = volumes[i]
+		s.switches = append(s.switches, sw) // removed on Close even if wiring fails
+		s.byPath[sw.plan.Device.Path] = sw
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	return err
+}
+
+// createGrace is how long the containers being created when the context ends are waited for.
+const createGrace = 10 * time.Second
+
+// startSwitch creates and starts a switch's container and opens its network namespace. It returns
+// the switch whenever its container runs, with an error or without, so that Close removes it.
+func startSwitch(ctx context.Context, d *nos.Docker, sp *SwitchPlan, spec nos.Spec) (*nosSwitch, error) {
+	c, err := d.Run(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	sw := &nosSwitch{plan: sp, c: c, ns: netns.None()}
+	ns, err := netns.GetFromPath(fmt.Sprintf("/proc/%d/ns/net", c.Pid))
+	if err != nil {
+		return sw, fmt.Errorf("switch %s: cannot open the network namespace of container %s (pid %d): the twin must see the Docker host's processes (run it on the host, or in a container with --pid=host): %w", sp.Device.Path, c.Name, c.Pid, err)
+	}
+	sw.ns = ns
+	if sw.h, err = netlink.NewHandleAt(ns); err != nil {
+		return sw, err
+	}
+	return sw, nil
+}
+
+// switchesAtOnce is how many switch containers are created side by side: the engine works for
+// each on this host's CPUs, so no more than there are, and no more than 8 however many there are.
+func switchesAtOnce() int { return min(8, runtime.GOMAXPROCS(0)) }
+
+// sideBySide calls f for 0 to n-1, begun in that order and at most width at once. After an error
+// it begins no more and waits for those it began. The error is the lowest call's, which is the
+// one that calling them in turn would have stopped at: every call before it was begun and ended.
+func sideBySide(n, width int, f func(int) error) error {
+	errs := make([]error, n)
+	var failed atomic.Bool
+	var wg sync.WaitGroup
+	free := make(chan struct{}, width)
+	for i := range n {
+		free <- struct{}{}
+		if failed.Load() {
+			break
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if errs[i] = f(i); errs[i] != nil {
+				failed.Store(true)
+			}
+			<-free
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
 			return err
 		}
 	}
