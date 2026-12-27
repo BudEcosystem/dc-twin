@@ -53,8 +53,9 @@ type revisionPatch struct {
 	} `json:"state-controls"`
 }
 
-// appliedRevision serves revision/applied: its state, and a save.
-func (s *Server) appliedRevision(w http.ResponseWriter, r *http.Request) {
+// appliedRevision serves revision/applied: its state, and a save. body is a PATCH's, and bodyErr
+// what was wrong with it. Called with s.mu held.
+func (s *Server) appliedRevision(w http.ResponseWriter, r *http.Request, body revisionPatch, bodyErr error) {
 	switch r.Method {
 	case http.MethodGet:
 		st := stateApplied
@@ -63,8 +64,7 @@ func (s *Server) appliedRevision(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"state": st, "transition": map[string]any{"issue": map[string]any{}, "progress": ""}})
 	case http.MethodPatch:
-		var body revisionPatch
-		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil || body.State != "save" {
+		if bodyErr != nil || body.State != "save" {
 			problem(w, http.StatusBadRequest, "Bad Request", `revision applied takes {"state": "save"}`)
 			return
 		}
