@@ -274,7 +274,8 @@ func (e *Engine) cancel(id uint64) {
 	}
 }
 
-func (e *Engine) runDue() {
+// runDue runs the timers that are due, and reports whether any ran.
+func (e *Engine) runDue() (ran bool) {
 	for e.timers.Len() > 0 && !e.timers[0].at.After(e.now) {
 		t := heap.Pop(&e.timers).(*timer)
 		if e.cancelled[t.id] {
@@ -282,11 +283,19 @@ func (e *Engine) runDue() {
 			continue
 		}
 		t.fn()
+		ran = true
 	}
+	return ran
 }
 
 // Advance moves the virtual clock forward, running behaviours as they fall due. On a wall
 // clock estate it is refused (D22).
+//
+// Nearly every step of a long advance changes nothing, so a step derives again only when it could.
+// The write lock is held from the first step to the last: between two steps, only a timer that
+// fired, a chaos fault, the derivation itself or the clock can have changed what is derived. The
+// first step always derives, whatever happened before the lock was taken. Chaos draws at every
+// step, so the generator's sequence does not depend on which steps derive.
 func (e *Engine) Advance(d time.Duration) error {
 	if !e.virtual {
 		return fmt.Errorf("clock advance: the estate runs on the wall clock (D22)")
@@ -297,6 +306,7 @@ func (e *Engine) Advance(d time.Duration) error {
 	if d > 10*time.Minute {
 		step = 5 * time.Second
 	}
+	quiet := false // whether deriving again would change nothing (settled)
 	for e.now.Before(target) {
 		next := e.now.Add(step)
 		if e.timers.Len() > 0 && e.timers[0].at.Before(next) {
@@ -309,8 +319,17 @@ func (e *Engine) Advance(d time.Duration) error {
 			next = e.now.Add(time.Nanosecond)
 		}
 		e.now = next
-		e.runDue()
-		e.tick()
+		if e.runDue() {
+			quiet = false
+		}
+		if !quiet {
+			seq := e.seq
+			e.derive()
+			quiet = e.seq == seq && next.Before(target) && e.settled()
+		}
+		if e.chaos() {
+			quiet = false
+		}
 	}
 	hooks := e.pendingHooks
 	e.pendingHooks = nil
@@ -456,6 +475,13 @@ var behaviourSrc = schema.EventSource{Class: "behaviour", Principal: "engine"}
 // ---------------------------------------------------------------- tick
 
 func (e *Engine) tick() {
+	e.derive()
+	e.chaos()
+}
+
+// derive brings what is derived from the committed state and the clock up to now, and commits
+// what changed.
+func (e *Engine) derive() {
 	e.updateAnchors()
 	e.evalThresholds()
 	e.stale.everything()
@@ -463,7 +489,34 @@ func (e *Engine) tick() {
 	e.evalDomains(0)
 	e.tickChain()
 	e.storageTick()
-	e.chaos()
+}
+
+// settled reports whether time alone changes nothing that derive looks at: once a derive has
+// committed nothing and this holds, it holds, and derive commits nothing, until something else
+// changes. Whatever derive reads of the clock must be here
+// (TestTheClockIsReadOnlyWhereSettledLooks holds the source to that).
+func (e *Engine) settled() bool {
+	for _, at := range e.flowLost {
+		if e.flowLossC(at) < maxFlowLossC {
+			return false // a loop without flow is warming
+		}
+	}
+	for _, n := range e.M.Power {
+		if c := e.chargeNow(n); n.DrainPerS > 0 && c > 0 || n.DrainPerS < 0 && c < 1 {
+			return false // a battery is draining or charging
+		}
+	}
+	for _, dn := range e.storageDown {
+		if !dn.failover {
+			return false // a storage node's objects are waiting to fail over
+		}
+	}
+	for _, a := range e.anchors {
+		if round(e.valueAt(a)) != round(a.target) {
+			return false // a sensor is still on its way to its target
+		}
+	}
+	return true
 }
 
 // SetChaos sets the random fault rate per device per hour (seeded, 08).
@@ -475,9 +528,10 @@ func (e *Engine) SetChaos(rate float64, faults []string) {
 		Message: fmt.Sprintf("chaos rate %.3g per device-hour", rate), Data: map[string]any{"rate": rate, "faults": faults}})
 }
 
-func (e *Engine) chaos() {
+// chaos draws for each device, and reports whether a fault was due.
+func (e *Engine) chaos() (hit bool) {
 	if e.chaosRate <= 0 {
-		return
+		return false
 	}
 	// probability per tick interval of 0.5 s for each eligible device
 	p := e.chaosRate * 0.5 / 3600
@@ -491,5 +545,7 @@ func (e *Engine) chaos() {
 		}
 		f := cands[e.rng.Intn(len(cands))]
 		_, _ = e.injectLocked(d.Path, f, nil, "", schema.EventSource{Class: "twin", Principal: "chaos"}, 0)
+		hit = true
 	}
+	return hit
 }

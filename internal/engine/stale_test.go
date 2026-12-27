@@ -29,10 +29,15 @@ type lockstep struct {
 	marked, full *Engine
 	seen         uint64
 	acts         int
-	fields       map[string]int // the state events seen, by field
+	// advanceFull is how the full engine's clock moves, and settle how much longer than usual each
+	// advance is; by default as the marked one's, and no longer
+	advanceFull func(*Engine, time.Duration) error
+	settle      func() time.Duration
+	fields      map[string]int // the state events seen, by field
 }
 
-func newLockstep(t *testing.T, estate string) *lockstep {
+// newLockstep brings up both engines; a timeScale of 0 is the estate's own.
+func newLockstep(t *testing.T, estate string, timeScale float64) *lockstep {
 	t.Helper()
 	up := func() *Engine {
 		reg, err := compile.Registry()
@@ -45,6 +50,9 @@ func newLockstep(t *testing.T, estate string) *lockstep {
 		}
 		// the virtual clock runs nothing real (D22)
 		est.Spec.Clock, est.Spec.Stacks, est.Spec.Fidelity = "virtual", nil, schema.FidelitySpec{Default: "model"}
+		if timeScale > 0 {
+			est.Spec.TimeScale = timeScale
+		}
 		for i := range est.Spec.Fabrics {
 			est.Spec.Fabrics[i].NOS, est.Spec.Fabrics[i].BringUp, est.Spec.Fabrics[i].Factory = "none", "", nil
 		}
@@ -73,7 +81,7 @@ func newLockstep(t *testing.T, estate string) *lockstep {
 		e.stale.everything()
 		return e
 	}
-	l := &lockstep{marked: up(), full: up(), fields: map[string]int{}}
+	l := &lockstep{marked: up(), full: up(), fields: map[string]int{}, advanceFull: (*Engine).Advance}
 	l.full.rolling = l.full.stale.everything
 	return l
 }
@@ -114,7 +122,15 @@ func (l *lockstep) do(t *testing.T, what string, act func(e *Engine) error) {
 
 func (l *lockstep) advance(t *testing.T, d time.Duration) {
 	t.Helper()
-	l.do(t, "the clock by "+d.String(), func(e *Engine) error { return e.Advance(d) })
+	if l.settle != nil {
+		d += l.settle()
+	}
+	l.do(t, "the clock by "+d.String(), func(e *Engine) error {
+		if e == l.full {
+			return l.advanceFull(e, d)
+		}
+		return e.Advance(d)
+	})
 }
 
 // everything is a selector for whatever a fault lands on.
@@ -322,7 +338,7 @@ func TestRollUpEqualsAFullScan(t *testing.T) {
 		for _, estate := range estates {
 			t.Run(strings.TrimSuffix(filepath.Base(estate), ".yaml"), func(t *testing.T) {
 				t.Parallel()
-				l := newLockstep(t, estate)
+				l := newLockstep(t, estate, 0)
 				faults := l.everyFault(t)
 				for seed := range int64(2) {
 					l.randomActs(t, seed, 100)
