@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/BudEcosystem/dc-twin/internal/compile"
 	"github.com/BudEcosystem/dc-twin/internal/day0"
@@ -74,6 +75,9 @@ func TestPlanFactory(t *testing.T) {
 				}
 				if f.BootTime.Seconds() != 3 { // 60s × timeScale 0.05
 					t.Errorf("%s: boot time %s", sp.Device.Path, f.BootTime)
+				}
+				if cmd := strings.Join(ztpDaemon(sp), " "); !strings.HasSuffix(cmd, " --nos "+sp.NOS.ZTPFlavour()+" --interval 500ms") { // 10s × 0.05
+					t.Errorf("%s: its ZTP is run as %s", sp.Device.Path, cmd)
 				}
 				if len(sp.Binds) != 0 {
 					t.Errorf("%s: binds %v (the substrate adds the day-0 ones at up)", sp.Device.Path, sp.Binds)
@@ -699,5 +703,14 @@ func TestUplinkSegmentOfAWideNetworkHasAVlan(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("no uplink segment at the top of 172.16.0.0/12")
+	}
+}
+
+// ZTP looks every 10 s as a real switch's does, more often only under a time scale below 1.
+func TestZTPInterval(t *testing.T) {
+	for scale, want := range map[float64]time.Duration{1: 10 * time.Second, 4: 10 * time.Second, 0.5: 5 * time.Second, 0.05: 500 * time.Millisecond, 0.001: 500 * time.Millisecond} {
+		if got := ztpInterval(scale); got != want {
+			t.Errorf("time scale %g: every %s, want %s", scale, got, want)
+		}
 	}
 }

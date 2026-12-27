@@ -124,7 +124,7 @@ func (s *Substrate) factoryBringUp(sw *nosSwitch) {
 		}
 	}
 	if f.ZTP {
-		if err := s.docker.ExecDetached(s.ctx, sw.c.ID, nos.Day0Mount+"/dctwin-day0", "ztp", "daemon", "--nos", sw.plan.NOS.ZTPFlavour()); err != nil {
+		if err := s.docker.ExecDetached(s.ctx, sw.c.ID, ztpDaemon(sw.plan)...); err != nil {
 			fail(fmt.Errorf("its ZTP: %w", err))
 			return
 		}
@@ -661,7 +661,7 @@ func (s *Substrate) factoryReset(ctx context.Context, path string, uninstall boo
 	}
 	ztp := ""
 	if f.ZTP {
-		ztp = nos.Day0Mount + "/dctwin-day0 ztp daemon --nos " + sw.plan.NOS.ZTPFlavour()
+		ztp = strings.Join(ztpDaemon(sw.plan), " ")
 	}
 	canonical := "switch.factory-reset"
 	if uninstall {

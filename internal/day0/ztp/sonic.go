@@ -306,7 +306,8 @@ func (z *sonic) daemon(ctx context.Context) int {
 	return z.discoverAndRun(ctx)
 }
 
-// discoverAndRun looks for a document every interval until one is found, and runs it.
+// discoverAndRun looks for a document every interval until one is found, and runs it. After a
+// source that could not be used it waits retry.
 func (z *sonic) discoverAndRun(ctx context.Context) int {
 	z.set(stateDiscovering, "ZTP Service is in Active Discovery")
 	for {
@@ -317,19 +318,25 @@ func (z *sonic) discoverAndRun(ctx context.Context) int {
 			z.set(stateDisabled, "ZTP admin mode is False (ztp disable)")
 			return 0
 		}
-		if d, src, u := z.discover(ctx); d != nil {
+		d, src, u := z.discover(ctx)
+		if d != nil {
 			return z.engine(ctx, d, src, u)
 		}
-		if sleep(ctx, z.c.interval) != nil {
+		wait := z.c.interval
+		if u != "" {
+			wait = z.c.retry
+		}
+		if sleep(ctx, wait) != nil {
 			return 0
 		}
 	}
 }
 
 // discover is one look at the sources, in precedence order; a source that is present but
-// cannot be fetched or parsed is logged and discovery goes on (restart-ztp-on-invalid-data).
+// cannot be fetched or parsed is logged and discovery goes on (restart-ztp-on-invalid-data): the
+// document is then nil, and the source is returned.
 func (z *sonic) discover(ctx context.Context) (doc, string, string) {
-	local := filepath.Join(z.c.ztpDir, "ztp_data_local.json")
+	local, unusable := filepath.Join(z.c.ztpDir, "ztp_data_local.json"), ""
 	if b, err := os.ReadFile(local); err == nil {
 		d, err := parseDoc(b)
 		if err == nil {
@@ -340,6 +347,7 @@ func (z *sonic) discover(ctx context.Context) (doc, string, string) {
 			return d, "local", local
 		}
 		z.log.printf("%s: %v", local, err)
+		unusable = local
 	}
 	l := z.c.lease()
 	if u := l.option(opt67); u != "" {
@@ -362,7 +370,7 @@ func (z *sonic) discover(ctx context.Context) (doc, string, string) {
 		}
 		z.st.Source, z.st.URL = "dhcp-67", u
 		z.set(stateDiscovering, fmt.Sprintf("DHCP option 67 %s: %v", u, err))
-		return nil, "", ""
+		return nil, "dhcp-67", u
 	}
 	if u := l.option(opt239); u != "" {
 		b, err := z.fetcher().get(ctx, u)
@@ -372,7 +380,7 @@ func (z *sonic) discover(ctx context.Context) (doc, string, string) {
 		if err != nil {
 			z.st.Source, z.st.URL = "dhcp-239", u
 			z.set(stateDiscovering, fmt.Sprintf("DHCP option 239 %s: %v", u, err))
-			return nil, "", ""
+			return nil, "dhcp-239", u
 		}
 		z.log.printf("provisioning script downloaded from %s (dhcp-opt239)", u)
 		// sonic-ztp's __createProvScriptJson (E.1)
@@ -383,7 +391,7 @@ func (z *sonic) discover(ctx context.Context) (doc, string, string) {
 			"restart-ztp-no-config": false,
 		}}, "dhcp-239", u
 	}
-	return nil, "", ""
+	return nil, "", unusable
 }
 
 // engine runs a document's sections and records its outcome.
@@ -421,7 +429,7 @@ func (z *sonic) engine(ctx context.Context, d doc, source, u string) int {
 	halted := false
 	for pass := 0; pass < 3 && len(pending) > 0 && !halted; pass++ {
 		if pass > 0 {
-			if sleep(ctx, z.c.interval) != nil {
+			if sleep(ctx, z.c.retry) != nil {
 				return 1
 			}
 		}

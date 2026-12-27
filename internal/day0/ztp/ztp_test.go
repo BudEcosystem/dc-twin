@@ -33,7 +33,7 @@ func testConfig(t *testing.T) (*config, string) {
 	c.vrfExists = func(string) bool { return false }
 	c.clDir, c.autoprovLog = p("var/lib/cumulus/ztp"), p("var/log/autoprovision")
 	c.ztpDir, c.ztpLog, c.sectionsDir, c.sonicDir = p("host/ztp"), p("var/log/ztp.log"), p("var/lib/ztp/sections"), p("etc/sonic")
-	c.interval, c.window = 5*time.Millisecond, 150*time.Millisecond
+	c.interval, c.window, c.retry = 5*time.Millisecond, 150*time.Millisecond, 5*time.Millisecond
 	c.dumpMetaCmd = ""
 	c.hostname = func() (string, error) { return "leaf01.example", nil }
 	c.stdin = strings.NewReader("")

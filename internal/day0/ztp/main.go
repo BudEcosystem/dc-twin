@@ -83,10 +83,12 @@ type config struct {
 	path string
 
 	// interval is how often discovery looks again; window how long Cumulus's DHCP discovery
-	// lasts (A.1: every 10 s for up to 5 minutes). provMax is CUMULUS-PROV-MAX.
-	interval, window time.Duration
-	provMax          int
-	fetchTimeout     time.Duration
+	// lasts (A.1: every 10 s for up to 5 minutes). retry is the pause before what failed is tried
+	// again: a server is asked no more often on a twin whose interval is scaled. provMax is
+	// CUMULUS-PROV-MAX.
+	interval, window, retry time.Duration
+	provMax                 int
+	fetchTimeout            time.Duration
 
 	// Cumulus (A.6): the ZTP directory (local scripts, state and ztp_state.log) and the copy of
 	// the log the docs' sample script writes, /var/log/autoprovision.
@@ -128,6 +130,7 @@ func defaultConfig() *config {
 		path:         nos.ScriptBin + ":" + nos.Day0Mount + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		interval:     10 * time.Second,
 		window:       5 * time.Minute,
+		retry:        10 * time.Second,
 		provMax:      32,
 		fetchTimeout: 30 * time.Second,
 		clDir:        "/var/lib/cumulus/ztp",
@@ -237,7 +240,7 @@ func (c *config) loadDaemonOptions() *config {
 //	--vrf NAME            the device fetches bind to when it exists (default mgmt)
 //	--script-vrf NAME     run scripts and pings through `ip vrf exec NAME` (default: as started)
 //	--interval D, --window D, --prov-max N   discovery's period, Cumulus's DHCP window and
-//	                      CUMULUS-PROV-MAX (defaults 10s, 5m, 32; the twin scales them)
+//	                      CUMULUS-PROV-MAX (defaults 10s, 5m, 32; the twin scales the period)
 func (c *config) daemon(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("ztp daemon", flag.ContinueOnError)
 	fs.SetOutput(c.stderr)

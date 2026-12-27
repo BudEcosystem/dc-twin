@@ -81,7 +81,7 @@ func (s *Substrate) reboot(ctx context.Context, sw *nosSwitch, via string) error
 			return fmt.Errorf("booting: %w", err)
 		}
 		if f.ZTP {
-			if err := s.docker.ExecDetached(s.ctx, sw.c.ID, "sh", "-c", "exec "+nos.Day0Mount+"/dctwin-day0 ztp daemon --nos "+sw.plan.NOS.ZTPFlavour()); err != nil {
+			if err := s.docker.ExecDetached(s.ctx, sw.c.ID, "sh", "-c", "exec "+strings.Join(ztpDaemon(sw.plan), " ")); err != nil {
 				return fmt.Errorf("its ZTP: %w", err)
 			}
 		}

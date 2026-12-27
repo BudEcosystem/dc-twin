@@ -855,7 +855,8 @@ func planFactory(p *Plan, m *model.Model, est *schema.Estate, byDev map[*model.D
 				id.Platform = id.Arch + "-dctwin_" + unsafeName.ReplaceAllString(strings.ToLower(strings.TrimPrefix(d.ProfileName, "generic/")), "_") + "-r0"
 			}
 			sp.Config.Factory = &nos.Factory{Install: f.Factory.Install, ZTP: f.Factory.ZTP, Identity: id, Images: images,
-				BootTime: time.Duration(float64(f.Factory.BootTime) * scale), InstallTime: time.Duration(float64(f.Factory.InstallTime) * scale)}
+				BootTime: time.Duration(float64(f.Factory.BootTime) * scale), InstallTime: time.Duration(float64(f.Factory.InstallTime) * scale),
+				ZTPInterval: ztpInterval(scale)}
 			if err := planMgmt(p, m, sp, byDev, segs, bridges, vlans, outputs); err != nil {
 				return err
 			}
@@ -878,6 +879,18 @@ func planFactory(p *Plan, m *model.Model, est *schema.Estate, byDev map[*model.D
 		}
 	}
 	return nil
+}
+
+// ztpInterval is how often a factory switch's ZTP looks again: 10 s, less under a time scale
+// below 1, but not so often that a hall of waiting switches keeps the host busy.
+func ztpInterval(scale float64) time.Duration {
+	const real, least = 10 * time.Second, 500 * time.Millisecond
+	return min(real, max(least, time.Duration(float64(real)*scale)))
+}
+
+// ztpDaemon is the command that runs a factory switch's ZTP.
+func ztpDaemon(sp *SwitchPlan) []string {
+	return []string{nos.Day0Mount + "/dctwin-day0", "ztp", "daemon", "--nos", sp.NOS.ZTPFlavour(), "--interval", sp.Config.Factory.ZTPInterval.String()}
 }
 
 // planMgmt cables a factory switch's management port (its first management-role Ethernet port,
