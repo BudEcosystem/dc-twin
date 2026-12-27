@@ -1213,3 +1213,94 @@ func TestALargeUploadIsAnsweredOnceItIsAllSent(t *testing.T) {
 type zeros struct{}
 
 func (zeros) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+
+// Every dialect's account PATCH changes the password, a BMC with no system (a PDU, a Delta shelf)
+// included, and no password a stack PATCHed anywhere is among the BMC's saved settings or served
+// back.
+func TestPasswordPatchOnEveryDialect(t *testing.T) {
+	const secret, oem = "r0tated-Pw", "0em-user-Pw"
+	reg, err := compile.Registry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, name := range []string{"lab-model", "oracle-libredfish"} {
+		est, _, err := compile.LoadEstate("../../../examples/estates/" + name + ".yaml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		est.Spec.Adapters.Redfish.Auth = "" // the oracle's BMCs let everyone in
+		dir := t.TempDir()
+		tw, err := twin.UpEstate(est, "", reg, twin.Options{StateDir: dir, Adapters: []string{"redfish"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tw.Down)
+		a := tw.Adapter("redfish").(*rfa.Adapter)
+		cl := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+		for _, d := range tw.Engine.M.Devices {
+			if !d.HasBMC() || d.Dialect == "" || seen[d.Dialect] {
+				continue
+			}
+			seen[d.Dialect] = true
+			t.Run(d.Dialect, func(t *testing.T) {
+				addr, _, _ := a.BMC(d.Path)
+				do := func(method, path, pass, body string) (int, string) {
+					t.Helper()
+					req, _ := http.NewRequest(method, "https://"+addr+path, strings.NewReader(body))
+					req.SetBasicAuth(d.Identity.BMCUser, pass)
+					resp, err := cl.Do(req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer resp.Body.Close()
+					b, _ := io.ReadAll(resp.Body)
+					return resp.StatusCode, string(b)
+				}
+				id, mgr := "", ""
+				tw.Engine.Read(func(m *model.Model) {
+					for _, acct := range d.State.Accounts {
+						if acct.User == d.Identity.BMCUser {
+							id = acct.ID
+						}
+					}
+				})
+				account, factory := "/redfish/v1/AccountService/Accounts/"+id, d.Identity.BMCPassword
+				if st, _ := do("PATCH", account, factory, `{"Password":"`+secret+`"}`); st != http.StatusNoContent {
+					t.Fatalf("PATCH %s: %d", account, st)
+				}
+				if st, _ := do("GET", account, factory, ""); st != http.StatusUnauthorized {
+					t.Errorf("GET with the old password: %d, want 401", st)
+				}
+				if st, doc := do("GET", account, secret, ""); st != http.StatusOK || strings.Contains(doc, secret) {
+					t.Errorf("GET with the new password: %d; the password is in the answer: %v", st, strings.Contains(doc, secret))
+				}
+				if dl, _ := reg.Dialect(d.Dialect); dl != nil {
+					mgr = dl.Spec.Manager
+				}
+				pass := secret
+				if _, ok := tw.Engine.Authenticate(d, d.Identity.BMCUser, secret); !ok {
+					pass = factory
+				}
+				// an OEM manager's way to set a user's password, as iDRAC's attributes
+				if st, _ := do("PATCH", mgr, pass, `{"Attributes":{"Users.3.Password":"`+oem+`","Users.3.Enable":"Enabled"}}`); st != http.StatusNoContent {
+					t.Errorf("PATCH %s: %d", mgr, st)
+				}
+				if st, doc := do("GET", mgr, pass, ""); st != http.StatusOK || strings.Contains(doc, oem) {
+					t.Errorf("GET %s: %d; the password is in the answer: %v", mgr, st, strings.Contains(doc, oem))
+				}
+				tw.Engine.Read(func(*model.Model) {
+					if b, _ := json.Marshal(d.State.Patches); strings.Contains(string(b), secret) || strings.Contains(string(b), oem) {
+						t.Error("a password is among the BMC's patches")
+					}
+					if attrs, _ := d.State.Patches[mgr]["Attributes"].(map[string]any); attrs["Users.3.Enable"] != "Enabled" {
+						t.Errorf("the setting beside the password was not kept: %v", attrs)
+					}
+				})
+			})
+		}
+	}
+	if len(seen) < 10 || !seen["liteon/power-shelf"] || !seen["delta/power-shelf"] || !seen["generic/dmtf-pdu"] {
+		t.Errorf("dialects tried: %v", seen)
+	}
+}

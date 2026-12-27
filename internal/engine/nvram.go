@@ -59,7 +59,8 @@ type nvramRecord struct {
 	Lockdown  bool            `json:"lockdown,omitempty"`
 	Protocols map[string]bool `json:"protocols,omitempty"`
 	// Patches are the settings a stack PATCHed on the BMC's resources (its manager's OEM
-	// attributes, KCS privilege, host interface, BIOS settings, boot override), by resource
+	// attributes, KCS privilege, host interface, BIOS settings, boot override), by resource, with
+	// no password among them
 	Patches map[string]map[string]any `json:"patches,omitempty"`
 	// Boot, SecureBoot and the BIOS attributes, applied and staged; absent from a record written
 	// before they were kept, which leaves the factory's (D101)
@@ -184,7 +185,10 @@ func (e *Engine) KeepNVRAM(dir string) ([]string, error) {
 		}
 		d.State.Patches = map[string]map[string]any{}
 		for res, props := range rec.Patches {
-			d.State.Patches[res] = props
+			// an older dctwin kept passwords here; the rewrite below takes them off the disk
+			if props = withoutPasswords(props); len(props) > 0 {
+				d.State.Patches[res] = props
+			}
 		}
 		if rec.Boot != nil {
 			d.State.Boot = *rec.Boot

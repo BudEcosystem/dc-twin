@@ -1829,6 +1829,13 @@ override and order. They are saved at every change and put back on the same devi
 real BMC keeps them across a power cycle. Sessions start empty (not absent), so the first login
 after a restart opens one.
 
+No password is among these settings. One that a stack PATCHes on a resource other than an account
+(iDRAC's `Users.2.Password` attribute, an SNMPv3 passphrase, a CHAP secret) is answered as before,
+but is neither kept nor served back. One PATCHed on an account changes the account, which the
+record keeps with the account (D96). Older versions kept such passwords here in clear text. A start
+drops them from what it restores and from both files, and does not apply them: the password that
+worked before the restart works after it.
+
 **Reversed if:** a stack expects a twin restart to be a factory reset of its BMCs.
 
 ### D102 — A VRF ends in an unreachable default; eth0's lease default is VRF mgmt's

@@ -630,8 +630,9 @@ func (b *bmc) patchSemantics(r *http.Request, path string, body map[string]any, 
 			return http.StatusNotFound, "Base.1.8.ResourceNotFound", "No resource at " + path, false
 		}
 	}
+	// a dialect with no system (a PDU, a Delta shelf) has "" for it, as owner has for no owner
 	isSystem := func(p string) bool {
-		return p == b.dialect.Spec.System || (strings.HasPrefix(p, "/redfish/v1/Systems/") && strings.Count(p, "/") == 4)
+		return (p != "" && p == b.dialect.Spec.System) || (strings.HasPrefix(p, "/redfish/v1/Systems/") && strings.Count(p, "/") == 4)
 	}
 	switch {
 	case isSystem(path) || isSystem(owner):
