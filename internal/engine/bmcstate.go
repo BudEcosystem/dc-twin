@@ -552,10 +552,11 @@ func isPasswordName(k string) bool {
 	return false
 }
 
-// isSecretValue is whether a password's name can be holding one: a null or a switch does not.
+// isSecretValue is whether a password's name can be holding one: a null or a switch does not
+// (iDRAC's SecureDefaultPassword.1.ForceChangePassword is "True" or "False").
 func isSecretValue(v any) bool {
 	switch v {
-	case nil, true, false, "Enabled", "Disabled":
+	case nil, true, false, "Enabled", "Disabled", "True", "False":
 		return false
 	}
 	return true
