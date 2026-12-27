@@ -208,8 +208,8 @@ func TestPaceFollowsTheServer(t *testing.T) {
 	want(p, "after a quiet spell", 100, 16)
 }
 
-// TestRegisteringCosts: each host is registered with the same five requests at any limit, and the
-// two clients are limited separately.
+// TestRegisteringCosts: a new host is registered with two requests at any limit, and the two
+// clients are limited separately.
 func TestRegisteringCosts(t *testing.T) {
 	s := &apiStub{}
 	a := startOn(t, s, time.Hour)
@@ -218,8 +218,9 @@ func TestRegisteringCosts(t *testing.T) {
 		s.read(func() { ok = s.counts["POST lease"] == n })
 		return
 	})
-	want := map[string]int{"POST node": n, "GET node": n, "PATCH node": n, "GET lease": n, "POST lease": n}
+	want := map[string]int{"POST node": n, "POST lease": n}
 	s.read(func() {
+		maps.DeleteFunc(s.counts, func(_ string, n int) bool { return n == 0 })
 		if !maps.Equal(s.counts, want) {
 			t.Errorf("requests to register %d hosts: %v, want %v", n, s.counts, want)
 		}
@@ -242,6 +243,68 @@ func TestRegisteringCosts(t *testing.T) {
 			t.Errorf("requests after looking at every host again: %v, want %v", s.counts, want)
 		}
 	})
+}
+
+// TestRegisteringReadsWhatItDoesNotKnow: a Node this twin just made is not read back, but one that
+// an earlier run left is, and so is a lease that is there already. The status is posted only if the API server did not keep the one the Node was made with.
+func TestRegisteringReadsWhatItDoesNotKnow(t *testing.T) {
+	ctx := context.Background()
+	e := labEngine(t)
+	srv := device(t, e, "b02/server-02")
+	const node, lease = "nodes ", "leases "
+	for _, c := range []struct {
+		what   string
+		remove string // of what an earlier run left
+		strips bool   // the API server drops the status a Node is made with
+		want   string
+	}{
+		{"nothing there", node + lease, false, "create nodes, create leases, "},
+		{"nothing there, status dropped", node + lease, true, "create nodes, patch nodes, create leases, "},
+		{"the Node deleted, its lease left", node, false, "create nodes, create leases, get leases, update leases, "},
+		{"both there", "", false, "create nodes, get nodes, get nodes, update nodes, get nodes, patch nodes, get leases, update leases, "},
+	} {
+		cs := fake.NewSimpleClientset()
+		run := func() *host {
+			a := New()
+			a.rt = &adapter.Runtime{Engine: e, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+			a.cs, a.hb = cs, cs
+			h := &host{d: srv, name: NodeName(srv), static: static(e, srv),
+				condSince: map[corev1.NodeConditionType]metav1.Time{}, condWas: map[corev1.NodeConditionType]corev1.ConditionStatus{}}
+			if err := a.sync(ctx, h); err != nil {
+				t.Fatalf("%s: %v", c.what, err)
+			}
+			return h
+		}
+		h := run()
+		if strings.Contains(c.remove, node) {
+			_ = cs.CoreV1().Nodes().Delete(ctx, h.name, metav1.DeleteOptions{})
+		}
+		if strings.Contains(c.remove, lease) {
+			_ = cs.CoordinationV1().Leases(leaseNS).Delete(ctx, h.name, metav1.DeleteOptions{})
+		}
+		if c.strips {
+			cs.PrependReactor("create", "nodes", func(act ktesting.Action) (bool, runtime.Object, error) {
+				n := act.(ktesting.CreateAction).GetObject().(*corev1.Node).DeepCopy()
+				n.Status = corev1.NodeStatus{}
+				return true, n, cs.Tracker().Add(n)
+			})
+		}
+		cs.ClearActions()
+		h = run()
+		got := ""
+		for _, act := range cs.Actions() {
+			got += act.GetVerb() + " " + act.GetResource().Resource + ", "
+		}
+		if got != c.want {
+			t.Errorf("%s: requests %q, want %q", c.what, got, c.want)
+		}
+		if n, err := cs.CoreV1().Nodes().Get(ctx, h.name, metav1.GetOptions{}); err != nil || len(n.Status.Conditions) == 0 || len(n.Status.Capacity) == 0 {
+			t.Errorf("%s: the Node has no status (%v)", c.what, err)
+		}
+		if h.lease == nil || !h.beating.Load() {
+			t.Errorf("%s: the lease is not renewed from here on", c.what)
+		}
+	}
 }
 
 // TestRenewalsDoNotWaitForRegistration: while the API server sits on node creations, the nodes
