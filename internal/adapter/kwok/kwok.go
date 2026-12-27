@@ -14,6 +14,7 @@
 package kwok
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -441,6 +442,7 @@ func (a *Adapter) sync(ctx context.Context, h *host) error {
 	des := desire(h.static, h.d.Path, o)
 	nodes := a.cs.CoreV1().Nodes()
 	now := metav1.Now()
+	registered := false // this call made the Node, so what it says and that it has no lease is known
 	if !h.exists {
 		n := a.newNode(h, des, now)
 		created, err := nodes.Create(ctx, n, metav1.CreateOptions{FieldManager: fieldManager})
@@ -448,6 +450,11 @@ func (a *Adapter) sync(ctx context.Context, h *host) error {
 		case err == nil:
 			h.uid = created.UID
 			h.specFP = specFingerprint(des)
+			registered = true
+			if sameJSON(created.Status, n.Status) {
+				// The Node was made with its status whole, so posting it again would change nothing.
+				h.statusFP, h.statusAt = des.fingerprint(), time.Now()
+			}
 		case apierrors.IsAlreadyExists(err):
 			// Adopt the node a previous run registered: keep its condition transition times.
 			cur, err := nodes.Get(ctx, h.name, metav1.GetOptions{})
@@ -477,7 +484,7 @@ func (a *Adapter) sync(ctx context.Context, h *host) error {
 	// last thing a host said before it stopped stays until it comes back (or a node-lifecycle
 	// controller marks it Unknown, which the twin does not fight).
 	if fp != h.statusFP || (des.up && time.Since(h.statusAt) >= reportFrequency) {
-		if !h.up && h.exists {
+		if !h.up && !registered {
 			// The twin renewed no lease while the host was down, so the node-lifecycle
 			// controller may have marked its conditions Unknown since the last post. A kubelet
 			// computes each transition against the Node as it is now; without this, Ready going
@@ -503,7 +510,12 @@ func (a *Adapter) sync(ctx context.Context, h *host) error {
 	if h.up && !wasUp {
 		// The first lease is part of registering, so it goes through that client: renewals of
 		// the nodes already registered do not queue behind it.
-		err = a.renew(ctx, a.cs, h)
+		if registered {
+			err = a.createLease(ctx, a.cs, h)
+		}
+		if !registered || apierrors.IsAlreadyExists(err) {
+			err = a.renew(ctx, a.cs, h)
+		}
 	}
 	h.beating.Store(h.up)
 	return err
@@ -523,6 +535,12 @@ func (a *Adapter) lost(h *host, err error) error {
 		a.mu.Unlock()
 	}
 	return err
+}
+
+func sameJSON(x, y any) bool {
+	a, err := json.Marshal(x)
+	b, err2 := json.Marshal(y)
+	return err == nil && err2 == nil && bytes.Equal(a, b)
 }
 
 func specFingerprint(des desired) string {
@@ -666,30 +684,33 @@ func (a *Adapter) patchStatus(ctx context.Context, h *host, des desired, now met
 	return err
 }
 
-// renew creates or renews the host's node Lease in kube-node-lease. The caller holds h.leaseMu.
+// createLease makes the host's node Lease in kube-node-lease. The caller holds h.leaseMu.
+func (a *Adapter) createLease(ctx context.Context, cs kubernetes.Interface, h *host) error {
+	holder, dur, now := h.name, int32(leaseSeconds), metav1.NewMicroTime(time.Now())
+	l, err := cs.CoordinationV1().Leases(leaseNS).Create(ctx, &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Name: h.name, Namespace: leaseNS,
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Node", Name: h.name, UID: h.uid}}},
+		Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &dur, RenewTime: &now},
+	}, metav1.CreateOptions{FieldManager: fieldManager})
+	if apierrors.IsNotFound(err) {
+		// kube-node-lease is a system namespace the API server creates; make it if not.
+		_, _ = cs.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: leaseNS}}, metav1.CreateOptions{})
+	}
+	if err != nil {
+		return err
+	}
+	h.lease = l
+	return nil
+}
+
+// renew creates or renews the host's node Lease. The caller holds h.leaseMu.
 func (a *Adapter) renew(ctx context.Context, cs kubernetes.Interface, h *host) error {
 	leases := cs.CoordinationV1().Leases(leaseNS)
 	now := metav1.NewMicroTime(time.Now())
 	if h.lease == nil {
 		l, err := leases.Get(ctx, h.name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
-			holder, dur := h.name, int32(leaseSeconds)
-			l = &coordinationv1.Lease{
-				ObjectMeta: metav1.ObjectMeta{Name: h.name, Namespace: leaseNS,
-					OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Node", Name: h.name, UID: h.uid}}},
-				Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &dur, RenewTime: &now},
-			}
-			l, err = leases.Create(ctx, l, metav1.CreateOptions{FieldManager: fieldManager})
-			if apierrors.IsNotFound(err) {
-				// kube-node-lease is a system namespace the API server creates; make it if not.
-				_, _ = cs.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: leaseNS}}, metav1.CreateOptions{})
-				return err
-			}
-			if err != nil {
-				return err
-			}
-			h.lease = l
-			return nil
+			return a.createLease(ctx, cs, h)
 		}
 		if err != nil {
 			return err
