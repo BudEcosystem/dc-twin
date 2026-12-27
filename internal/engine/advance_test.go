@@ -37,9 +37,10 @@ func advanceEveryStep(e *Engine, d time.Duration) error {
 		if !next.After(e.now) {
 			next = e.now.Add(time.Nanosecond)
 		}
+		dt := next.Sub(e.now)
 		e.now = next
 		e.runDue()
-		e.tick()
+		e.tick(dt)
 	}
 	hooks := e.pendingHooks
 	e.pendingHooks = nil
