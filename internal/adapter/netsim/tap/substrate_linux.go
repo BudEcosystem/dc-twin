@@ -453,8 +453,8 @@ func (s *Substrate) addBridge(name string) error {
 }
 
 // addEndpoint creates a BMC port's TAP and its NIC: the TAP's device is the switch port (a port
-// of the segment's bridge, or moved into the NOS's namespace under the model port's name, with
-// the switch port's MAC); the NIC behind its file descriptor carries the BMC's MAC.
+// of the segment's bridge, or in the NOS's namespace under the model port's name, with the switch
+// port's MAC); the NIC behind its file descriptor carries the BMC's MAC.
 func (s *Substrate) addEndpoint(ep *EndpointPlan) error {
 	var devMAC net.HardwareAddr
 	if ep.Peer != nil && ep.Peer.MAC != "" {
@@ -463,25 +463,26 @@ func (s *Substrate) addEndpoint(ep *EndpointPlan) error {
 	// a BlueField's BMC port on a real NOS is shared with the DPU's Arm (D52, D95): its NIC
 	// reads the TAP itself, so it can hand the Arm's frames to the stand-in that runs it
 	shared := ep.Switch != nil && ep.Dev != nil && ep.Dev.BaseClass == "dpu"
-	n, err := s.addNICOpts(ep.TapIf, ep.MAC, devMAC, shared)
+	var n *nic
+	var err error
+	if ep.Switch != nil {
+		var fd int
+		if fd, err = s.openSwitchTAP(s.byPath[ep.Switch.Device.Path], ep.TapIf, ep.SwitchIf, devMAC, true); err == nil {
+			n, err = s.addNICOn(fd, ep.TapIf, ep.MAC, shared)
+		}
+	} else {
+		n, err = s.addNICOpts(ep.TapIf, ep.MAC, devMAC, shared)
+	}
 	if err != nil {
 		return err
 	}
 	if err := s.nl(func(h *netlink.Handle) error {
+		if ep.Switch != nil {
+			return nil // the NOS brings it up and into its VLAN
+		}
 		l, err := h.LinkByName(ep.TapIf)
 		if err != nil {
 			return err
-		}
-		if ep.Switch != nil {
-			sw := s.byPath[ep.Switch.Device.Path]
-			if err := h.LinkSetNsFd(l, int(sw.ns)); err != nil {
-				return fmt.Errorf("move into %s: %w", sw.c.Name, err)
-			}
-			moved, err := sw.h.LinkByName(ep.TapIf)
-			if err != nil {
-				return err
-			}
-			return sw.h.LinkSetName(moved, ep.SwitchIf) // the NOS brings it up and into its VLAN
 		}
 		br := s.bridges[ep.Bridge.Network+"|"+ep.Bridge.Rack]
 		if err := h.LinkSetMasterByIndex(l, br.index); err != nil {
@@ -521,51 +522,139 @@ func (s *Substrate) addEndpoint(ep *EndpointPlan) error {
 	return nil
 }
 
-// addHostPort creates a vm host port's TAP in the twin's namespace, gives its device the switch
-// port's MAC and moves it into the NOS's namespace under the port's name there, as a BMC's
-// endpoint (D45, D57). Its carrier starts off: syncLinks turns it on while the cable is in and
-// the host is powered.
-func (s *Substrate) addHostPort(hp *HostPortPlan) error {
-	fd := -1
-	if err := inNS(s.ns, func() error {
-		var err error
-		fd, err = tun.OpenTAP(hp.TapIf) // non-blocking: the runtime's poller reads it
-		return err
-	}); err != nil {
-		return fmt.Errorf("TAP %s: %w", hp.TapIf, err)
+// openSwitchTAP creates a TAP whose device is a real switch's port: in the switch's namespace,
+// named name, down, with the switch port's MAC (when it has one) and its carrier on or off. It is
+// made there because the kernel waits for its readers when a device changes its namespace, and
+// again when it changes its name: some 20 ms each on a busy host, for every port. Where the kernel
+// will not make it there, it is made in the twin's namespace as tapIf, moved and renamed.
+func (s *Substrate) openSwitchTAP(sw *nosSwitch, tapIf, name string, mac net.HardwareAddr, carrier bool) (int, error) {
+	fd, err := openTAPIn(sw.ns, sw.h, name, mac, carrier)
+	if err == nil {
+		return fd, nil
 	}
-	h := &hostPort{plan: hp, f: os.NewFile(uintptr(fd), hp.TapIf), carrier: 1}
-	if err := h.setCarrier(false); err != nil {
-		h.f.Close()
-		return err
+	s.log.Warn("tap: a port could not be made in its switch's namespace; making it outside and moving it", "container", sw.c.Name, "err", err)
+	return s.moveTAP(sw, tapIf, name, mac, carrier)
+}
+
+// moveTAP is openSwitchTAP by way of the twin's namespace.
+func (s *Substrate) moveTAP(sw *nosSwitch, tapIf, name string, mac net.HardwareAddr, carrier bool) (int, error) {
+	fd, err := openTAPIn(s.ns, s.h, tapIf, mac, carrier)
+	if err != nil {
+		return -1, err
 	}
-	sw := s.byPath[hp.Switch.Device.Path]
-	if err := s.nl(func(nh *netlink.Handle) error {
-		l, err := nh.LinkByName(hp.TapIf)
+	if err := s.nl(func(h *netlink.Handle) error {
+		l, err := h.LinkByName(tapIf)
 		if err != nil {
 			return err
 		}
-		// the switch port's MAC; a BlueField's host PF representor (D71) has no model port behind
-		// it and keeps the TAP's
-		if hp.Peer != nil && hp.Peer.MAC != "" {
-			if mac, err := net.ParseMAC(hp.Peer.MAC); err == nil {
-				if err := nh.LinkSetHardwareAddr(l, mac); err != nil {
-					return err
-				}
-			}
-		}
-		if err := nh.LinkSetNsFd(l, int(sw.ns)); err != nil {
+		if err := h.LinkSetNsFd(l, int(sw.ns)); err != nil {
 			return fmt.Errorf("move into %s: %w", sw.c.Name, err)
 		}
-		moved, err := sw.h.LinkByName(hp.TapIf)
+		moved, err := sw.h.LinkByName(tapIf)
 		if err != nil {
 			return err
 		}
-		return sw.h.LinkSetName(moved, hp.SwitchIf) // the NOS brings it up and into its VLAN
+		return sw.h.LinkSetName(moved, name)
 	}); err != nil {
-		h.f.Close()
+		unix.Close(fd)
+		return -1, err
+	}
+	return fd, nil
+}
+
+// openTAPIn creates a TAP in a namespace, h being netlink there, and returns its non-blocking file
+// descriptor. A device of that name is an error, as it is to a rename: opening a TAP by name
+// takes over one that is there.
+func openTAPIn(ns netns.NsHandle, h *netlink.Handle, name string, mac net.HardwareAddr, carrier bool) (int, error) {
+	if _, err := h.LinkByName(name); err == nil {
+		return -1, fmt.Errorf("TAP %s: %w", name, unix.EEXIST)
+	}
+	type opened struct {
+		fd  int
+		err error
+	}
+	c := make(chan opened, 1)
+	// on a goroutine of its own: when inNS cannot return its thread to the twin's namespace, the
+	// thread is thrown away with the goroutine, and the caller's is not left in the switch's
+	go func() {
+		fd := -1
+		err := inNS(ns, func() error {
+			var err error
+			fd, err = openTAP(name, mac, carrier)
+			return err
+		})
+		if err != nil && fd >= 0 {
+			unix.Close(fd)
+			fd = -1
+		}
+		c <- opened{fd, err}
+	}()
+	o := <-c
+	if o.err != nil {
+		return -1, fmt.Errorf("TAP %s: %w", name, o.err)
+	}
+	return o.fd, nil
+}
+
+// openTAP creates a TAP in the thread's namespace. A TAP cannot be created with a MAC: it has a
+// random one until it is given its own, the next thing done to it. It is created without carrier
+// (Linux 6.3; an older kernel ignores the flag), so a NOS that brings it up between the two has a
+// port without a cable, and nothing is sent from the random MAC.
+func openTAP(name string, mac net.HardwareAddr, carrier bool) (int, error) {
+	req, err := unix.NewIfreq(name)
+	if err != nil {
+		return -1, err
+	}
+	const iffNoCarrier = 0x40 // IFF_NO_CARRIER, <linux/if_tun.h>
+	req.SetUint16(unix.IFF_TAP | unix.IFF_NO_PI | iffNoCarrier)
+	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return -1, fmt.Errorf("/dev/net/tun: %w", err)
+	}
+	fail := func(what string, err error) (int, error) {
+		unix.Close(fd)
+		return -1, fmt.Errorf("%s: %w", what, err)
+	}
+	if err := unix.IoctlIfreq(fd, unix.TUNSETIFF, req); err != nil {
+		return fail("create", err)
+	}
+	if len(mac) == 6 {
+		var ifr struct { // struct ifreq with ifr_hwaddr; the descriptor says which device
+			_      [unix.IFNAMSIZ]byte
+			family uint16
+			addr   [22]byte
+		}
+		ifr.family = unix.ARPHRD_ETHER
+		copy(ifr.addr[:], mac)
+		if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.SIOCSIFHWADDR, uintptr(unsafe.Pointer(&ifr))); errno != 0 {
+			return fail("MAC", errno)
+		}
+	}
+	on := 0
+	if carrier {
+		on = 1
+	}
+	if err := unix.IoctlSetPointerInt(fd, unix.TUNSETCARRIER, on); err != nil {
+		return fail("carrier", err)
+	}
+	return fd, nil
+}
+
+// addHostPort creates a vm host port's TAP in the NOS's namespace under the port's name there,
+// its device with the switch port's MAC, as a BMC's endpoint (D45, D57). Its carrier starts off:
+// syncLinks turns it on while the cable is in and the host is powered.
+func (s *Substrate) addHostPort(hp *HostPortPlan) error {
+	// the switch port's MAC; a BlueField's host PF representor (D71) has no model port behind it
+	// and keeps the TAP's
+	var mac net.HardwareAddr
+	if hp.Peer != nil && hp.Peer.MAC != "" {
+		mac, _ = net.ParseMAC(hp.Peer.MAC)
+	}
+	fd, err := s.openSwitchTAP(s.byPath[hp.Switch.Device.Path], hp.TapIf, hp.SwitchIf, mac, false)
+	if err != nil {
 		return err
 	}
+	h := &hostPort{plan: hp, f: os.NewFile(uintptr(fd), hp.TapIf)} // non-blocking: the runtime's poller reads it
 	s.mu.Lock()
 	s.hosts[hp.Ref] = h
 	s.mu.Unlock()
@@ -590,10 +679,6 @@ func (s *Substrate) addNICOpts(ifname string, mac, devMAC net.HardwareAddr, demu
 	}); err != nil {
 		return nil, fmt.Errorf("TAP %s: %w", ifname, err)
 	}
-	if err := macFilter(fd, mac); err != nil {
-		unix.Close(fd)
-		return nil, fmt.Errorf("TAP %s: %w", ifname, err)
-	}
 	if len(devMAC) == 6 {
 		if err := s.nl(func(h *netlink.Handle) error {
 			l, err := h.LinkByName(ifname)
@@ -605,6 +690,16 @@ func (s *Substrate) addNICOpts(ifname string, mac, devMAC net.HardwareAddr, demu
 			unix.Close(fd)
 			return nil, err
 		}
+	}
+	return s.addNICOn(fd, ifname, mac, demux)
+}
+
+// addNICOn puts a NIC behind an open TAP, and closes the TAP when it cannot. ifname is the TAP's
+// name to the twin.
+func (s *Substrate) addNICOn(fd int, ifname string, mac net.HardwareAddr, demux bool) (*nic, error) {
+	if err := macFilter(fd, mac); err != nil {
+		unix.Close(fd)
+		return nil, fmt.Errorf("TAP %s: %w", ifname, err)
 	}
 	var link stack.LinkEndpoint
 	var dlink *channel.Endpoint
@@ -2333,6 +2428,9 @@ func orNone(s string) string {
 	return s
 }
 
+// closeAtOnce is how many ports Close takes down side by side: each holds a thread while it waits.
+const closeAtOnce = 16
+
 // Close removes everything the substrate made: NICs and their TAPs (closing a TAP's descriptor
 // deletes it, in whichever namespace it is), the twin's namespace (its bridges and cables with
 // it) and then the switch containers.
@@ -2351,15 +2449,24 @@ func (s *Substrate) Close() error {
 	s.mu.Unlock()
 	s.wg.Wait()
 	s.mu.Lock()
+	// the kernel waits for its readers as each TAP's device goes, some 20 ms on a busy host: the
+	// ports go side by side, a few at a time, and share the wait
+	var gone sync.WaitGroup
+	closing := make(chan struct{}, closeAtOnce)
+	drop := func(f func()) {
+		closing <- struct{}{}
+		gone.Go(func() { f(); <-closing })
+	}
 	for _, p := range s.ports {
-		p.close()
+		drop(p.close)
 	}
 	for _, g := range s.gws {
-		g.close()
+		drop(g.close)
 	}
 	for _, h := range s.hosts {
-		h.f.Close()
+		drop(func() { h.f.Close() })
 	}
+	gone.Wait()
 	s.mu.Unlock()
 	s.siteMu.Lock()
 	if s.siteNS.IsOpen() {
