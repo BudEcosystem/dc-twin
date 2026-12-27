@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/BudEcosystem/dc-twin/internal/accessor"
 	"github.com/BudEcosystem/dc-twin/internal/schema"
+	"github.com/BudEcosystem/dc-twin/internal/selector"
 )
 
 // Device is a device as the run's start marker recorded it.
@@ -102,6 +104,22 @@ type History struct {
 	faultBy   map[uint64]*Fault
 	accessors map[string][]point
 	evalSeqs  []uint64 // events after which a condition may change
+
+	// the index (index.go), positions being indexes into Events; matches and selectors fill as
+	// they are asked for, under judging, which JudgeHistory holds
+	judging   sync.Mutex
+	evals     []int32 // positions of evalSeqs
+	pushes    []int32 // positions of what the twin pushed to the stack
+	times     []time.Time
+	ordered   bool // sequence numbers only go up
+	steady    bool // times never go back
+	shape     []int32
+	shapes    []shape
+	all       matched
+	matches   map[filterKey]matched
+	selectors map[string]*selector.Selector // nil: does not parse
+
+	components []string // the names in Run.Principals, sorted
 }
 
 // Build rebuilds a run from its events: the start marker (when present) first. Events outside
@@ -109,7 +127,7 @@ type History struct {
 func Build(events []schema.Event) (*History, error) {
 	h := &History{Devices: map[string]*Device{}, idx: map[uint64]int{}, bySerial: map[string]string{},
 		init: map[string]map[string]any{}, timeline: map[string]map[string][]point{}, faultBy: map[uint64]*Fault{},
-		accessors: map[string][]point{}}
+		accessors: map[string][]point{}, matches: map[filterKey]matched{}, selectors: map[string]*selector.Selector{}}
 	if len(events) == 0 {
 		return nil, fmt.Errorf("no events to judge")
 	}
@@ -129,6 +147,10 @@ func Build(events []schema.Event) (*History, error) {
 		h.Run.ID = fmt.Sprintf("log-%d", first.Seq)
 		h.Run.StartSeq = first.Seq
 	}
+	for comp := range h.Run.Principals {
+		h.components = append(h.components, comp)
+	}
+	sort.Strings(h.components)
 	h.Virtual = h.Run.Clock == "virtual"
 	h.Run.Started = h.time(first)
 	for _, e := range events {
@@ -149,6 +171,7 @@ func Build(events []schema.Event) (*History, error) {
 	for i, e := range h.Events {
 		h.idx[e.Seq] = i
 	}
+	h.indexEvents()
 	h.index()
 	return h, nil
 }
@@ -224,7 +247,7 @@ func (h *History) setInit(path, field string, v any) {
 // the accessor answers and the points at which conditions are evaluated.
 func (h *History) index() {
 	chain := map[uint64][]uint64{} // event seq -> the faults its cause chain reaches
-	for _, e := range h.Events {
+	for i, e := range h.Events {
 		var roots []uint64
 		if e.Cause != 0 {
 			if f := h.faultBy[e.Cause]; f != nil {
@@ -266,6 +289,7 @@ func (h *History) index() {
 		}
 		if h.evalPoint(e) {
 			h.evalSeqs = append(h.evalSeqs, e.Seq)
+			h.evals = append(h.evals, int32(i))
 		}
 	}
 }
@@ -334,7 +358,7 @@ func (h *History) time(e schema.Event) time.Time {
 // At is the time of the event with sequence seq.
 func (h *History) At(seq uint64) time.Time {
 	if i, ok := h.idx[seq]; ok {
-		return h.time(h.Events[i])
+		return h.times[i]
 	}
 	return h.Run.Ended
 }
@@ -427,9 +451,11 @@ func (h *History) Accessor(target string, args map[string]any, seq uint64, ahead
 }
 
 // Principal names who made a request: the stack component whose BMC user or address it was,
-// else the principal the adapter logged.
+// else the principal the adapter logged. When several components match, it is the first by name,
+// so that a run judged twice is judged the same.
 func (h *History) Principal(e schema.Event) string {
-	for comp, p := range h.Run.Principals {
+	for _, comp := range h.components {
+		p := h.Run.Principals[comp]
 		for _, u := range p.Users {
 			if u == e.Source.Principal {
 				return comp
