@@ -13,23 +13,46 @@ const api = async (path, body) => {
 
 // net is the page's network: what a test puts between the console and the twin.
 const net = { via: (url, opt) => fetch(url, opt), open: {}, most: {}, sent: [] };
-async function pageFetch(path, opt) {
+async function pageFetch(path, opt, via = net.via) {
   const what = path.replace(/^\/v1/, '').replace(/\?.*/, '');
   net.sent.push(path);
   net.open[what] = (net.open[what] || 0) + 1; net.most[what] = Math.max(net.most[what] || 0, net.open[what]);
-  try { return await net.via(base + path, opt); } finally { net.open[what]--; }
+  try { return await via(base + path, opt); } finally { net.open[what]--; }
+}
+// browser is one browser's windows: they share its storage, and the six connections it opens to a host.
+function browser() {
+  const kept = {}, queue = []; let open = 0;
+  const next = () => { while (open < 6 && queue.length) { open++; queue.shift()(); } };
+  const via = async (url, opt) => {
+    await new Promise((ok) => { queue.push(ok); next(); });
+    let held = true; const done = () => { if (held) { held = false; open--; next(); } };
+    if (opt.signal) { if (opt.signal.aborted) done(); opt.signal.addEventListener('abort', done); }
+    try {
+      const r = await fetch(url, opt);
+      if (!/event-stream/.test(r.headers.get('Content-Type'))) { const all = await r.arrayBuffer(); done(); return new Response(all, r); } // the browser takes in what the page does not read
+      const rd = r.body.getReader();
+      return new Response(new ReadableStream({
+        async pull(c) { try { const { value, done: end } = await rd.read(); if (end) { done(); c.close(); } else c.enqueue(value); } catch (e) { done(); c.error(e); } },
+        cancel(why) { done(); return rd.cancel(why); },
+      }), r);
+    } catch (e) { done(); throw e; }
+  };
+  return { via, open: () => open, localStorage: { getItem: (k) => kept[k] || null, setItem: (k, v) => { kept[k] = v; } } };
 }
 const el = { style: {}, classList: { add() {}, remove() {} } };
-function page(stall) {
-  const g = { console, setTimeout, clearTimeout, setInterval, clearInterval, performance, URLSearchParams, AbortController, TransformStream, TextDecoderStream, Response,
-    fetch: pageFetch, location: { host: 'twin' }, document: { hidden: false, getElementById: () => el, createElement: () => el, body: { appendChild() {} } } };
+function page(stall, browser = {}) {
+  const document = { hidden: false, heard: [], addEventListener: (what, f) => document.heard.push(f), getElementById: () => el, createElement: () => el, body: { appendChild() {} } };
+  const g = { console, setTimeout, clearTimeout, setInterval, clearInterval, performance, URLSearchParams, AbortController, TransformStream, TextDecoderStream, Response, localStorage: browser.localStorage,
+    fetch: (path, opt) => pageFetch(path, opt, browser.via), location: { host: 'twin' }, document };
   g.window = g; vm.createContext(g);
   for (const f of ['data.js', 'live.js']) {
     let src = fs.readFileSync(`${dir}/js/${f}`, 'utf8');
     if (stall && f === 'live.js') { assert(src.includes('STALL = 20000')); src = src.replace('STALL = 20000', 'STALL = ' + stall); }
     vm.runInContext(src, g);
   }
-  return new g.window.TC.Live(token);
+  const live = new g.window.TC.Live(token);
+  live.show = (on) => { document.hidden = !on; for (const f of document.heard) f(); };
+  return live;
 }
 const until = async (what, ok, ms = 60000) => { for (const t = Date.now(); !ok(); await sleep(20)) if (Date.now() - t > ms) assert.fail('never: ' + what); };
 const idle = (live) => until('an idle console', () => !live.flushT && !live.flushing && !Object.keys(live.dirty).length);
@@ -50,6 +73,15 @@ async function check(live, when) {
   const end = (e) => ({ ref: e.ref, device: e.device, rack: e.rack || '', class: e.class });
   const drawn = (l) => ({ id: l.id, kind: l.kind, fabric: l.fabric, up: l.up, a: end(l.a), b: end(l.b) });
   same(live.links.map(drawn), links.map(drawn), when + ': links');
+}
+
+// The event log of a window is the twin's, each event once and in order.
+async function checkEvents(live, when) {
+  const all = (await api('/events?since=0&reads=false')).map((e) => e.seq);
+  await until(when + ': the last event', () => live.lastSeq >= all[all.length - 1]);
+  const got = live.events.map((e) => e.seq).filter((s) => s <= all[all.length - 1]);
+  const want = all.slice(-got.length), i = got.findIndex((x, i) => x !== want[i]);
+  assert(got.length && i < 0, `${when}: event ${i} of ${got.length} is ${got.slice(i - 2, i + 4)}, not ${want.slice(i - 2, i + 4)}`);
 }
 
 (async () => {
@@ -147,6 +179,55 @@ async function check(live, when) {
   await idle(live); assert(Date.now() - t < 4500, `read again after ${Date.now() - t} ms`);
   await check(live, 'after a hung connection');
 
+  // five windows of one browser are what they were, hidden or not: each has its stream, whatever else happens
+  const b = browser(), wins = Array.from({ length: 8 }, () => page(0, b)), count = (stream) => wins.filter((w) => w.stream === stream).length;
+  const load = async (w) => { let up; w.connect().then((x) => { up = x; }); await until('a window loads', () => up); w.start(); await until('its events', () => /open|polling/.test(w.stream)); };
+  for (const w of wins.slice(0, 5)) await load(w);
+  const [h1, h2] = wins; h1.show(false); h2.show(false); h2.show(true); h2.show(false);
+  await api('/utilisation', { select: dev.path, value: 0.5 });
+  for (const w of wins.slice(0, 5)) await checkEvents(w, 'one of five');
+  assert(count('open') === 5 && !wins.some((w) => w.crowded), 'five windows are left alone');
+
+  // the sixth and seventh have the streams of the two that are hidden, and the eighth, with five shown, asks for events
+  for (const w of wins.slice(5)) await load(w);
+  await until('the hidden make room', () => h1.stream === 'paused' && h2.stream === 'paused');
+  await until('those shown have the streams', () => count('open') === 5 && count('polling') === 1);
+  let acted = 0; for (const [i, w] of wins.entries()) w.call('POST', '/utilisation', { select: dev.path, value: 0.1 + i / 100 }).then((r) => { if (r) acted++; });
+  await until('every window\'s act done', () => acted === wins.length);
+  for (const [i, w] of wins.entries()) if (w !== h1 && w !== h2) { await checkEvents(w, 'window ' + i); await idle(w); await check(w, 'window ' + i); }
+
+  // one with a stream is closed: the one that asked has it. The hidden know nothing until they are shown
+  const hidden = h1, gone = wins[3], seenBefore = hidden.lastSeq;
+  gone.closeStream(); gone.stream = 'gone';
+  await until('the stream taken over', () => count('open') === 5);
+  await api('/cable', { link: link.id, state: 'replace' });
+  await api('/faults/clear', { target: '**' });
+  for (const w of wins) if (w !== hidden && w !== h2 && w !== gone) { await checkEvents(w, 'after streams moved'); await until('the cable back', () => !w.pulled.has(link.id)); }
+  assert(hidden.lastSeq === seenBefore && hidden.pulled.has(link.id), 'a hidden window asks for no events');
+  hidden.show(true); assert(hidden.behind, 'it says that it is catching up');
+  await until('the hidden window caught up', () => !hidden.behind);
+  assert(!hidden.pulled.has(link.id) && !hidden.faultViews.length, 'and has when it says no more');
+  await checkEvents(hidden, 'the hidden window, shown'); await idle(hidden); await check(hidden, 'the hidden window, shown');
+  // hidden all together, through more events than one answer to a load holds
+  for (const w of wins) w.show(false);
+  const [last] = (await api('/events?since=0&limit=1&reads=false')); let more;
+  for (let i = 1; !more || more.length <= 1500; i++) { await api('/utilisation', { select: '**', value: (i % 9) / 10 }); more = await api(`/events?since=${last.seq}&reads=false`); assert(i < 100, 'events'); }
+  for (const w of wins) w.show(true);
+  for (const w of wins) await checkEvents(w, 'after all were hidden');
+  hidden.show(false); // through the apply below, and the others are not
+
+  // a stream whose missed events cannot be read is begun again, and leaves no connection behind
+  const one = browser(), flaky = page(0, { ...one, via: (url, opt) => (failing && url.includes('/events?') ? (failing--, Promise.reject(new Error('lost'))) : one.via(url, opt)) }); let failing = 0;
+  assert(await flaky.connect()); failing = 2; flaky.crowded = true; flaky.openStream();
+  await until('the stream open', () => flaky.stream === 'open'); await idle(flaky);
+  assert.strictEqual(failing, 0); assert.strictEqual(one.open(), 1, 'one stream, one connection');
+  // the same of a window left alone: what it missed is not given up for an event that came since
+  flaky.crowded = false; flaky.closeStream(); await api('/utilisation', { select: dev.path, value: 0.6 });
+  const had = flaky.lastSeq; failing = 1; flaky.openStream(); await until('the read that fails', () => !failing);
+  await api('/utilisation', { select: dev.path, value: 0.7 }); await until('an event since', () => flaky.lastSeq > had);
+  flaky.openStream(); await checkEvents(flaky, 'after a read that failed');
+  flaky.closeStream();
+
   // someone else's apply: another floor, another engine, and versions this one never gave out
   let was = null; live.onRestart = (x) => { was = x; };
   const rack = Object.values(live.racks).find((r) => r.f === 'cpu') || Object.values(live.racks)[0], etag = live.etag, seen = live.lastSeq;
@@ -158,5 +239,10 @@ async function check(live, when) {
   assert(was.etag === etag && live.etag !== etag, 'the designer is told the file changed');
   assert(live.lastSeq > 0 && live.events[0].seq === 1, `the new event log is read from its start (was at ${seen}, now ${live.lastSeq})`);
   await check(live, 'after another client applied');
+  hidden.show(true);
+  for (const w of wins) {
+    await until('the new estate in every window', () => !w.racks[rack.name] && !w.reloading && /open|polling/.test(w.stream)); await idle(w);
+    await checkEvents(w, 'a window after the apply'); await check(w, 'a window after the apply');
+  }
   process.exit(0);
 })().catch((e) => { console.error(e.message.slice(0, 2000), '\n', (e.stack || '').split('\n').filter((l) => l.includes('live')).join('\n')); process.exit(1); });

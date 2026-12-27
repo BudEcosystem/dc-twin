@@ -179,6 +179,24 @@ before.
   answers `GET /v1/devices?select=**&view=console` with the full list, an array, which is how a
   client tells.
 
+### Several windows of one browser
+
+A browser opens six HTTP/1.1 connections to a host for all its tabs and windows together, and an
+event stream keeps one for as long as it is open. So `GET /v1/events/stream` takes an opt-in
+`client=<name>`, any string, and a client may hold five streams under one name.
+
+- **The sixth is refused** with `429` and `{error, events}`: `events` are what `GET /v1/events`
+  answers to the same `since`, `limit` and filters, so a window that asks again now and then misses
+  nothing. The client's open streams are each sent a comment line, `: crowded`, and so is each one
+  it opens after that while it has any: a window that can do without its stream closes it.
+- **`page=<name>`** says which window a stream is of. Its next stream ends the one before, whose
+  connection may have been cut off without a word.
+- Without `client` a stream is never counted, refused, told or ended.
+
+The console names its browser (a random string kept in the browser's storage) unless it was loaded
+over HTTP/2 or HTTP/3, which have no such limit. Its windows change nothing until the browser is
+crowded; from then on a hidden one has no stream.
+
 ## Implementation language
 
 The core and in-tree packs are written in **Go** ([D12](11-decisions.md)), the language of

@@ -41,7 +41,16 @@ before the cabling has come. When the event stream drops, and when it is back, w
 for at once. One refresh is in flight at a time. One that fails is made again a second later, and one
 on which no byte has come for 20 s is given up and made again. Every 5 minutes both are read in full,
 so that nothing held wrongly lasts. When the version turns out to be of an estate that has since
-restarted (someone else's apply, a new twin), the page reads everything again. A field of a device
+restarted (someone else's apply, a new twin), the page reads everything again.
+
+Up to five tabs and windows of one browser each have an event stream. With more, the browser's
+connections run out (it opens only six to a twin for all of them together, and a stream keeps one),
+so from the sixth on a hidden tab closes its stream, and when shown it reads the events it missed
+and what changed; until it has, the top bar says `catching up`. Of the visible ones, a sixth asks for
+the events every 2 s, which the top bar shows as `stream polling`, until one of the five is closed
+or hidden ([09 — Several windows of one browser](../docs/spec/09-runtime.md#several-windows-of-one-browser)).
+
+A field of a device
 that `js/live.js` comes to draw has to be in the twin's console view too (`internal/engine/console.go`); a test fails until it is.
 
 When feeds A and B each reach the racks through a UPS (`facility.power.topology`), the floor draws

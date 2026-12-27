@@ -11,12 +11,27 @@ window.TC = window.TC || {};
 TC.Live = (() => {
   const { formatKey, formatTag, fmtClock, SEVN } = TC.data;
   const STREAM_LIMIT = 3000;
+  const CROWDED_POLL = 2000; // ms between asks for events by a window that is refused a stream
   const STALL = 20000; // ms without a byte after which a refresh is given up
   const WHOLE = 300000; // ms between full rereads: should what is held ever differ from the twin's, it does not last
 
   // What the console draws of the devices and the cabling, and with &since= only what changed. A twin
   // from before versions reads only select, and answers with the whole list.
   const DEVICES = '/devices?select=**&view=console', LINKS = '/links?view=console';
+
+  // A browser opens six HTTP/1.1 connections to a twin for all its windows together, and an event
+  // stream keeps one: with six streams nothing else gets through, acts included. So each stream says
+  // which browser it is of, and the twin refuses the sixth. HTTP/2 has no such limit. With no
+  // storage to keep the name in, nothing is said and the stream is not counted.
+  function browserName() {
+    try {
+      const nav = performance.getEntriesByType('navigation')[0];
+      if (nav && /^h[23]/.test(nav.nextHopProtocol)) return null;
+      const k = 'dctwin-browser';
+      if (!localStorage.getItem(k)) localStorage.setItem(k, Math.random().toString(36).slice(2));
+      return localStorage.getItem(k);
+    } catch (e) { return null; }
+  }
 
   const fmtV = (v) => (typeof v === 'number' ? (Number.isInteger(v) ? String(v) : v.toFixed(Math.abs(v) < 10 ? 2 : 1)) : v === undefined || v === null ? '∅' : typeof v === 'object' ? JSON.stringify(v) : String(v));
   const isRead = (e) => !!(e.request && /\.read$/.test(e.request.canonical || ''));
@@ -50,18 +65,22 @@ TC.Live = (() => {
       this.status = null; this.statusAt = 0; this.rtt = 0; this.down = false; this.stream = 'connecting';
       this.layout = { halls: [] }; this.catalogue = { faults: [], formats: [] }; this.domains = []; this.faultViews = []; this.fac = { feeds: [], loops: [], racks: [] }; this.links = [];
       this.views = {}; this.rows = []; this.racks = {}; this.devs = {}; this.byRack = {}; this.rackByPath = {};
-      this.events = []; this.seen = new Set(); this.depth = new Map(); this.lastSeq = 0; this.es = null;
+      this.events = []; this.seen = new Set(); this.depth = new Map(); this.lastSeq = 0; this.unread = null; this.es = null;
       this.pulses = {}; this.pulled = new Set(); this.loop = []; this.cdu = null; this.cdus = []; this.feeds = {}; this.netRack = null;
       this.chaos = { on: false, rate: 2 }; this.reqs = {}; this.rf = {}; this.ports = {}; this.isNot = {}; this.reads = false;
       this.scn = { running: false, result: null, err: null }; this.example = EXAMPLE; this.scnText = EXAMPLE; this.adapters = [];
       this.estate = { name: '…', seed: null, packs: null, hall: 'HALL', hallName: 'hall', site: 'site' };
       this.linksRead = false;
       this.dirty = {}; this.flushT = null; this.flushing = false; this.gen = 0; // what the next refresh reads
+      this.page = Math.random().toString(36).slice(2); this.crowded = false; this.behind = false; // see makeRoom
     }
 
     // ---------------------------------------------------------------- the API
     async api(method, path, body, type, watch) {
       const opt = { method, headers: { Authorization: 'Bearer ' + this.token }, signal: watch && watch.signal };
+      // Many windows on few connections: identical requests do not wait for each other to fill the
+      // browser's cache, and refreshes come after acts and page loads.
+      if (this.crowded) { opt.cache = 'no-store'; if (watch) opt.priority = 'low'; }
       if (body !== undefined) { opt.headers['Content-Type'] = type === 'yaml' ? 'application/yaml' : 'application/json'; opt.body = type === 'yaml' ? body : JSON.stringify(body); }
       let r = await fetch('/v1' + path, opt);
       if (watch) r = watch.body(r);
@@ -129,7 +148,7 @@ TC.Live = (() => {
     async readAgain() {
       await this.pollStatus(true);
       this.gen++; // what is still being read is of the estate before
-      Object.assign(this, { views: {}, run: '', devVer: '', links: [], linkVer: '', linksRead: false, dirty: {}, events: [], seen: new Set(), depth: new Map(), lastSeq: 0, reqs: {}, rf: {}, ports: {}, isNot: {}, plan: null, planKey: null });
+      Object.assign(this, { views: {}, run: '', devVer: '', links: [], linkVer: '', linksRead: false, dirty: {}, events: [], seen: new Set(), depth: new Map(), lastSeq: 0, unread: null, reqs: {}, rf: {}, ports: {}, isNot: {}, plan: null, planKey: null });
       await this.load();
       this.openStream();
       this.changed();
@@ -140,6 +159,7 @@ TC.Live = (() => {
       setInterval(() => { if (!document.hidden) this.mark('devices', 'facility', 'storage'); }, 5000);
       setInterval(() => { if (!document.hidden) this.mark('devices', 'links', 'whole'); }, WHOLE);
       setInterval(() => { if (!document.hidden) this.mark('links'); }, 15000);
+      document.addEventListener('visibilitychange', () => this.shownOrHidden());
       setInterval(() => this.changed(), 1000); // the clock and the event flashes move without data
     }
     changed() { this.onChange(); }
@@ -240,8 +260,8 @@ TC.Live = (() => {
       this.flushAt = Date.now() + wait;
       this.flushT = setTimeout(async () => {
         this.flushT = null; this.flushing = true;
-        const ok = await this.flush().catch(() => false);
-        this.flushing = false;
+        const { behind } = this, ok = await this.flush().catch(() => false);
+        this.flushing = false; if (ok && behind) { this.behind = false; this.changed(); }
         if (Object.keys(this.dirty).length) this.schedule(ok ? 300 : 1000);
       }, wait);
     }
@@ -329,28 +349,62 @@ TC.Live = (() => {
       }
       return true;
     }
-    async backfill(since) {
-      const q = new URLSearchParams({ since: String(since), limit: '1500' }); if (!this.reads) q.set('reads', 'false');
-      const evs = await this.api('GET', '/events?' + q).catch(() => null);
-      for (const e of evs || []) this.add(e, false);
+    // The event that what is missing comes after: the newest held, or where a read that failed was to
+    // begin, as the stream may have brought later ones since.
+    from() { return this.unread ?? this.lastSeq; }
+    // The events after one, the newest limit of them. False when they could not be read.
+    async backfill(since, limit = 1500) {
+      const gen = this.gen, q = new URLSearchParams({ since: String(since), limit: String(limit) }); if (!this.reads) q.set('reads', 'false');
+      let evs; try { evs = await (this.crowded ? this.poll('/events?' + q) : this.api('GET', '/events?' + q)); } catch (e) { if (gen === this.gen) this.unread = Math.min(since, this.from()); return false; }
+      if (gen !== this.gen) return false; // the estate has been read again since: its events are others
+      this.addMissed(evs, since, false);
       this.changed();
+      return true;
     }
+    addMissed(evs, since, fresh) {
+      const late = this.lastSeq > since;
+      for (const e of evs || []) this.add(e, fresh);
+      if (late) this.events.sort((a, b) => a.seq - b.seq);
+      if (since <= this.from()) this.unread = null;
+    }
+    markAll() { this.mark('devices', 'faults', 'domains', 'facility', 'links', 'storage'); }
     // The event stream (server-sent events) is read with fetch, so the token goes in a header and
     // never in a URL a proxy in front would log. It reconnects when it drops, a second later and
     // then twice as long each time it fails, up to 15 s, so a twin that is down is not hammered.
     openStream() {
       this.closeStream();
+      if (this.crowded && document.hidden) { this.stream = 'paused'; return; }
       const ctl = new AbortController(); this.es = ctl; this.stream = 'connecting';
       const q = new URLSearchParams(); if (!this.reads) q.set('reads', 'false');
       let wait = 1000;
       const run = async () => {
+        // read each time: windows opened together settle on one name. The rest is for when it is refused
+        const gen = this.gen, from = this.from(), name = browserName(); if (name) for (const [k, v] of Object.entries({ client: name, page: this.page, since: from, limit: STREAM_LIMIT })) q.set(k, v);
         try {
           const r = await fetch('/v1/events/stream?' + q, { headers: { Authorization: 'Bearer ' + this.token }, cache: 'no-store', signal: ctl.signal });
+          if (r.status === 429) { // refused: the events come with the answer
+            const { events } = await r.json(), polling = this.stream === 'polling';
+            this.makeRoom();
+            if (ctl.signal.aborted) return;
+            if (gen !== this.gen) throw new Error('the estate has been read again since');
+            this.addMissed(events, from, polling);
+            this.stream = 'polling'; wait = 1000;
+            if (!polling || (events || []).length >= STREAM_LIMIT) this.markAll(); // as below, or older events were left out
+            this.changed();
+            // the first time soon: a hidden window may have made room by then
+            setTimeout(() => { if (!ctl.signal.aborted) run(); }, polling ? CROWDED_POLL : 500);
+            return;
+          }
           if (!r.ok || !r.body) throw new Error(`${r.status}`);
-          this.stream = 'open'; wait = 1000; this.backfill(this.lastSeq);
+          const missed = this.backfill(this.from(), this.crowded ? STREAM_LIMIT : undefined);
+          // A window that was hidden may have missed many. They come before those of the stream, which
+          // waits meanwhile: as many as the log holds, what is left out would have been dropped by now.
+          if (this.crowded && !await missed) { r.body.cancel(); throw new Error('the events were not read'); }
+          if (ctl.signal.aborted) return;
+          this.stream = 'open'; wait = 1000;
           // nothing is lost while the stream is open, but what happened while it was not is known only
           // from the twin's state: some of it has no event left to backfill, and backfill marks nothing
-          this.mark('devices', 'faults', 'domains', 'facility', 'links', 'storage');
+          this.markAll();
           const rd = r.body.pipeThrough(new TextDecoderStream()).getReader();
           let buf = '';
           for (;;) {
@@ -359,6 +413,7 @@ TC.Live = (() => {
             buf += value;
             let i;
             while ((i = buf.indexOf('\n\n')) >= 0) {
+              if (buf.startsWith(': crowded')) this.makeRoom();
               const data = buf.slice(0, i).split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trimStart()).join('\n');
               buf = buf.slice(i + 2);
               if (!data) continue; // a keep-alive
@@ -369,11 +424,22 @@ TC.Live = (() => {
         } catch (x) { /* dropped or refused: reconnect below */ }
         if (ctl.signal.aborted) return;
         this.stream = 'reconnecting'; this.changed();
-        this.mark('devices', 'faults', 'domains', 'facility', 'links', 'storage'); // tried each second until the twin is back, which is before the stream is
+        this.markAll(); // tried each second until the twin is back, which is before the stream is
         setTimeout(() => { if (!ctl.signal.aborted) run(); }, wait);
         wait = Math.min(wait * 2, 15000);
       };
       run();
+    }
+    // The twin says this browser wants more streams than it has connections for. From now on a
+    // window has one only while it is shown, and takes up where it left off when it is shown again;
+    // one shown that is refused a stream asks again and again, and gets the events with each refusal.
+    makeRoom() { this.crowded = true; if (document.hidden) this.openStream(); }
+    shownOrHidden() {
+      if (!this.crowded || this.applying) return; // an apply opens the stream when the estate is back
+      this.openStream();
+      if (document.hidden) return;
+      this.behind = true; this.changed(); // said on the page until the floor has been read again
+      this.markAll(); this.schedule(0);
     }
     closeStream() { if (this.es) this.es.abort(); this.es = null; }
     onKinds(k) { const want = !!k.read; if (want !== this.reads) { this.reads = want; this.openStream(); if (want) this.backfill(0); } }

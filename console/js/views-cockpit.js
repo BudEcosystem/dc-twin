@@ -61,7 +61,7 @@ TC.views = TC.views || {};
       h('div', { style: `display:flex;align-items:center;gap:10px;font:11px ${MONO};color:#757575;flex:none;white-space:nowrap` },
         h('span', { title: src.kind === 'live' ? 'round trip of the last GET /v1/status' : 'projection lag', style: 'display:flex;align-items:center;gap:6px' }, h('span', { style: `width:6px;height:6px;border-radius:50%;background:${src.kind === 'live' && src.down ? '#ec7575' : lag > 80 ? '#d1b854' : '#479d5f'}` }), src.kind === 'live' ? (src.down ? 'twin not answering' : `api ${lag} ms`) : `lag ${lag} ms`),
         h('span', { style: `color:${inc ? '#ec7575' : '#757575'}`, title: 'twin incidents: a result shown while the twin has an incident is not a result' }, `${inc} incidents`),
-        src.kind === 'live' && src.stream !== 'open' ? h('span', { style: 'color:#d1b854', title: 'the event stream' }, `stream ${src.stream}`) : null),
+        src.kind === 'live' && (src.behind || src.stream !== 'open') ? h('span', { style: 'color:#d1b854', title: 'the event stream' }, src.behind ? 'catching up' : `stream ${src.stream}`) : null),
       h('span', { title: st.title, style: `font-size:11px;color:${src.kind === 'live' ? '#5b9dff' : '#d4a853'};border:1px solid ${src.kind === 'live' ? '#5b9dff66' : '#d4a85366'};border-radius:999px;padding:1px 9px;flex:none;white-space:nowrap` }, st.text),
       h('div', { style: `display:flex;align-items:center;gap:8px;font:12px ${MONO};color:#b3b3b3;flex:none` },
         h('span', { style: 'color:#757575' }, src.clockLabel ? src.clockLabel() : 'wall'), h('span', { style: 'color:#edeef0' }, src.clock()),
