@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -52,10 +53,10 @@ spec:
 
 // updateBMC is a BlueField BMC of its own twin, served by handler over plain HTTP.
 type updateBMC struct {
-	f    *front
-	srv  *httptest.Server
-	done chan struct{} // a request's handler has returned
-	auth string
+	f       *front
+	srv     *httptest.Server
+	waiting sync.Map // a sender's address: the channel closed once its request's handler has returned
+	auth    string
 }
 
 func newUpdateBMC(t *testing.T, handler func(*front, http.ResponseWriter, *http.Request)) *updateBMC {
@@ -82,15 +83,38 @@ func newUpdateBMC(t *testing.T, handler func(*front, http.ResponseWriter, *http.
 		t.Fatal(err)
 	}
 	t.Cleanup(tw.Down)
-	b := &updateBMC{f: tw.Adapter("bluefield").(*Adapter).fronts["site-1/hall-a/w01/server-01/bf3-0"], done: make(chan struct{}, 1)}
+	b := &updateBMC{f: tw.Adapter("bluefield").(*Adapter).fronts["site-1/hall-a/w01/server-01/bf3-0"]}
 	b.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer func() { b.done <- struct{}{} }()
+		done, ok := b.waiting.LoadAndDelete(r.RemoteAddr)
+		if !ok { // another program's: the BMC would log it
+			http.Error(w, "not the test's", http.StatusNotFound)
+			return
+		}
+		defer close(done.(chan struct{}))
 		handler(b.f, w, r)
 	}))
 	t.Cleanup(b.srv.Close)
 	id := b.f.dev.Identity
 	b.auth = base64.StdEncoding.EncodeToString([]byte(id.BMCUser + ":" + id.BMCPassword))
 	return b
+}
+
+// A request that no send waits for, such as another program's that finds the port, neither holds
+// the server open nor reaches the BMC, whose log is compared.
+func TestUpdateBMCIsNotHeldByOtherRequests(t *testing.T) {
+	b := newUpdateBMC(t, func(f *front, w http.ResponseWriter, r *http.Request) { f.ServeHTTP(w, r) })
+	seq := b.f.a.eng.Seq()
+	c := &http.Client{Timeout: 10 * time.Second}
+	for i := 0; i < 3; i++ {
+		resp, err := c.Get(b.srv.URL + "/redfish/v1/Systems")
+		if err != nil {
+			t.Fatalf("request %d: %v", i+1, err)
+		}
+		resp.Body.Close()
+	}
+	if requests, _ := b.events(t, seq); len(requests) != 0 {
+		t.Errorf("the BMC logged %v", requests)
+	}
 }
 
 // push is one request as a client sends it.
@@ -111,6 +135,8 @@ func (b *updateBMC) send(t *testing.T, p push) string {
 	}
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(time.Minute))
+	done := make(chan struct{})
+	b.waiting.Store(c.LocalAddr().String(), done)
 	fmt.Fprintf(c, "POST %s HTTP/1.1\r\nHost: bmc\r\nConnection: close\r\nAuthorization: Basic %s\r\nContent-Type: %s\r\n", p.path, b.auth, p.contentType)
 	body, all := p.body(), p.send < 0
 	if !all {
@@ -143,7 +169,7 @@ func (b *updateBMC) send(t *testing.T, p push) string {
 	}
 	if p.disconnect {
 		c.Close()
-		<-b.done
+		<-done
 		return "disconnected"
 	}
 	if !all {
@@ -153,7 +179,7 @@ func (b *updateBMC) send(t *testing.T, p push) string {
 	if len(answer) == 0 {
 		t.Fatalf("%s: no answer: %v", p.name, err)
 	}
-	<-b.done
+	<-done
 	return regexp.MustCompile(`Date: .*\r\n`).ReplaceAllString(string(answer), "")
 }
 
