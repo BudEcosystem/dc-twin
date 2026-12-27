@@ -333,8 +333,8 @@ func (z *cumulus) provision(ctx context.Context, resolve func() (clSource, bool)
 			z.fail(src, fmt.Sprintf("%s: %s failed (%s) after %d attempts", src.method, src.url, reason, try))
 			return outFailed
 		}
-		z.log.printf("%s: %s failed (%s). Retrying in %s", src.method, src.url, reason, z.c.interval)
-		if sleep(ctx, z.c.interval) != nil {
+		z.log.printf("%s: %s failed (%s). Retrying in %s", src.method, src.url, reason, z.c.retry)
+		if sleep(ctx, z.c.retry) != nil {
 			return outStopped
 		}
 	}

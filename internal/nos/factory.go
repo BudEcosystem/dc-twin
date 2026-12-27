@@ -21,6 +21,10 @@ type Factory struct {
 	// BootTime is how long the NOS takes from power-on to its management port's DHCP;
 	// InstallTime how long ONIE's install takes. Both already scaled by spec.timeScale.
 	BootTime, InstallTime time.Duration
+	// ZTPInterval is how often its ZTP looks for its lease and its script: every 10 s on a real
+	// switch, scaled as BootTime is. How long it looks, and its pause after a failure, are not
+	// scaled: the servers it asks run at their own speed.
+	ZTPInterval time.Duration
 	// Images are the installers ONIE's discovery recognises (D75).
 	Images []Image
 }
