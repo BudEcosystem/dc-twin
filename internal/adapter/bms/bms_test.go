@@ -357,8 +357,8 @@ func TestNICoConsumerMirror(t *testing.T) {
 	}
 }
 
-// The stack's broker may come up after the twin: Start returns after ConnectWait, the client
-// keeps retrying, the report says nothing connected, and Stop does not hang.
+// The stack's broker may come up after the twin: Start returns, the client keeps
+// retrying, the report says nothing connected, and Stop does not hang.
 func TestBrokerNotUpYet(t *testing.T) {
 	est, reg := loadLab(t)
 	l, err := net.Listen("tcp", "127.0.0.1:0")
