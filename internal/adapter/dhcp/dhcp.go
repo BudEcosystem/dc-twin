@@ -58,6 +58,7 @@ type Adapter struct {
 	leaseTime time.Duration
 	// stagger spreads the first DISCOVERs of a start over a window, by a hash of each MAC, so a
 	// thousand endpoints do not all transmit in one instant (a hall's BMCs coming up do not).
+	// A window other than defaultStagger is used as it is.
 	stagger time.Duration
 
 	mu        sync.Mutex
@@ -102,9 +103,13 @@ type netState struct {
 	nosPorts int // NVOS management ports on it
 }
 
+// defaultStagger is the start window of the endpoints a stack's DHCP server answers, and the
+// longest one of those the twin's own answers.
+const defaultStagger = 2 * time.Second
+
 // New returns the adapter with RFC defaults.
 func New() *Adapter {
-	return &Adapter{retransmit: 4 * time.Second, leaseTime: time.Hour, stagger: 2 * time.Second}
+	return &Adapter{retransmit: 4 * time.Second, leaseTime: time.Hour, stagger: defaultStagger}
 }
 
 func (a *Adapter) Name() string { return "dhcp" }
@@ -205,7 +210,7 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 		OnBoot:  []func(d *model.Device, target string){a.onBoot},
 	})
 	for _, ep := range a.endpoints {
-		a.startEndpoint(ep, a.spread(ep.mac))
+		a.startEndpoint(ep, a.spread(ep))
 	}
 	if len(a.nosEPs) > 0 {
 		// subscribed before the first look at the trays' power, so no power-on falls between
@@ -218,14 +223,27 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 	return nil
 }
 
-// spread is a MAC's deterministic place in the start window.
-func (a *Adapter) spread(mac net.HardwareAddr) time.Duration {
-	if a.stagger <= 0 {
+// window is the start window an endpoint's first DISCOVER falls in. The twin's own DHCP server
+// needs no more than a millisecond an endpoint, so a small estate's BMCs do not wait for a large
+// one's window; a stack's server gets the default one whatever the estate's size.
+func (a *Adapter) window(ep *endpoint) time.Duration {
+	if a.stagger != defaultStagger || !ep.twinServed() {
+		return a.stagger
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return min(a.stagger, time.Duration(len(a.endpoints)+len(a.nosEPs))*time.Millisecond)
+}
+
+// spread is an endpoint's place in its start window, by a hash of its MAC.
+func (a *Adapter) spread(ep *endpoint) time.Duration {
+	w := a.window(ep)
+	if w <= 0 {
 		return 0
 	}
 	h := fnv.New64a()
-	h.Write(mac)
-	return time.Duration(h.Sum64() % uint64(a.stagger))
+	h.Write(ep.mac)
+	return time.Duration(h.Sum64() % uint64(w))
 }
 
 // openNetwork opens a network's server leg and one relay per segment.
@@ -490,7 +508,7 @@ func (a *Adapter) onBMCUp(d *model.Device) {
 	ep := a.endpoints[d.Path]
 	a.mu.Unlock()
 	if ep != nil {
-		a.startEndpoint(ep, a.spread(ep.mac)/4)
+		a.startEndpoint(ep, a.spread(ep)/4)
 	}
 }
 
