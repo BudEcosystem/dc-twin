@@ -137,6 +137,7 @@ func Compile(est *schema.Estate, reg *pack.Registry, opt Options) (*Result, erro
 	c.facilityDevices(site)
 	c.fabrics()
 	c.cabling()
+	c.oobIslands()
 	c.powerInputs()
 	c.powerChain()
 	c.networks()

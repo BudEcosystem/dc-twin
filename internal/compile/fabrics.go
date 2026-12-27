@@ -2,6 +2,7 @@ package compile
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -406,6 +407,76 @@ func (c *compiler) genOOB(f *model.Fabric, place *model.Rack, factory bool) {
 		}
 		f.Racks = appendRack(f.Racks, r)
 	}
+}
+
+// oobIslands warns of an OOB fabric's racks that cannot reach what the site attaches to it. genOOB
+// starts another aggregation switch when the rack places before it have used one up, and cables
+// nothing between the two (the template has no tier above them). Model switches are one flat
+// network whatever their cables; real ones forward over theirs, so behind an aggregation switch
+// with no way to an attached DHCP server no management switch and no BMC ever leases.
+func (c *compiler) oobIslands() {
+	at := c.attachedSwitches()
+	if len(at) == 0 {
+		return
+	}
+	uplinks := map[*model.Device][]*model.Device{} // the switches a switch is cabled to, but not by a management port
+	for _, l := range c.m.Links {
+		if a, b := l.A, l.B; a.Device.BaseClass == "switch" && b.Device.BaseClass == "switch" && a.Role != "management" && b.Role != "management" {
+			uplinks[a.Device], uplinks[b.Device] = append(uplinks[a.Device], b.Device), append(uplinks[b.Device], a.Device)
+		}
+	}
+	reached := map[*model.Device]bool{}
+	for len(at) > 0 {
+		d := at[0]
+		at = at[1:]
+		if !reached[d] {
+			reached[d] = true
+			at = append(at, uplinks[d]...)
+		}
+	}
+	for _, fs := range c.est.Spec.Fabrics {
+		f := c.m.Fabrics[fs.Name]
+		if f == nil || f.NOS == "none" || c.reg.Templates[f.Template].Spec.Generator != "oob" {
+			continue
+		}
+		var with []string
+		for _, agg := range f.Devices {
+			if reached[agg] {
+				with = append(with, agg.Name)
+			}
+		}
+		if len(with) == 0 {
+			continue // the site attaches nothing to this fabric
+		}
+		for _, agg := range f.Devices {
+			if reached[agg] {
+				continue
+			}
+			var racks []string
+			for _, r := range c.m.Racks {
+				if slices.ContainsFunc(uplinks[agg], func(d *model.Device) bool { return d.Rack == r }) {
+					racks = append(racks, r.Name)
+				}
+			}
+			c.warnf("fabric %s: racks %s are cabled to %s, which has no link to %s and nothing of the site attached: their switches and BMCs cannot reach the site's DHCP server. Every declared row counts as %d rack places, used or not: put these racks in fewer rows, cable the aggregation switches to each other (spec.cabling.add), or attach a server to %s too",
+				f.Name, strings.Join(racks, ", "), agg.Name, strings.Join(with, ", "), maxPositions, agg.Name)
+		}
+	}
+}
+
+// attachedSwitches are the switches spec.adapters.network.attach names, by path or a path's end.
+// One that names none is the substrate's to refuse, at up.
+func (c *compiler) attachedSwitches() []*model.Device {
+	var out []*model.Device
+	for _, at := range c.est.Spec.Adapters.Network.Attach {
+		dev, _, _ := strings.Cut(at.Port, ":")
+		for _, d := range c.m.Devices {
+			if d.Path == dev || strings.HasSuffix(d.Path, "/"+dev) {
+				out = append(out, d)
+			}
+		}
+	}
+	return out
 }
 
 func appendRack(rs []*model.Rack, r *model.Rack) []*model.Rack {
