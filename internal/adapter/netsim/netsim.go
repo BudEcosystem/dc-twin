@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -372,6 +373,18 @@ func (n *Net) Endpoint(device, kind string) string {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return n.Endpoints[device][kind]
+}
+
+// Directory is a copy of the endpoints open now (Endpoints is written as they open, while the twin
+// runs too), for a reader to encode.
+func (n *Net) Directory() map[string]map[string]string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make(map[string]map[string]string, len(n.Endpoints))
+	for d, kinds := range n.Endpoints {
+		out[d] = maps.Clone(kinds)
+	}
+	return out
 }
 
 // Route makes a site address (ip:port, or a hostname:port) reach a local endpoint through the

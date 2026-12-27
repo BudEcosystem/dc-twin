@@ -496,7 +496,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	case p == "/domains" && r.Method == http.MethodGet:
 		writeJSON(w, eng.Domains())
 	case p == "/endpoints" && r.Method == http.MethodGet:
-		writeJSON(w, map[string]any{"gateway": s.T.Net.Gateway, "endpoints": s.T.Net.Endpoints, "routes": s.T.Net.Routes()})
+		writeJSON(w, map[string]any{"gateway": s.T.Net.Gateway, "endpoints": s.T.Net.Directory(), "routes": s.T.Net.Routes()})
 	case p == "/report" && r.Method == http.MethodGet:
 		rep := report.Build(s.T, nil)
 		if q.Get("format") == "text" {
