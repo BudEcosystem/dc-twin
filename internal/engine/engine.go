@@ -8,6 +8,7 @@ import (
 	"container/heap"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"math/rand"
 	"slices"
 	"sort"
@@ -35,8 +36,8 @@ type Engine struct {
 	seq    uint64
 	events []schema.Event // retained window
 	retain int
-	log    *eventLog // the committed log on disk, within its retention (eventlog.go)
-	subs   map[int]chan schema.Event
+	log    *eventLog                            // the committed log on disk, within its retention (eventlog.go)
+	subs   map[string]map[int]chan schema.Event // by the path whose events they get ("": every event)
 	subSeq int
 	subMu  sync.Mutex
 
@@ -93,7 +94,7 @@ type anchor struct {
 // New creates an engine over a compiled model. logPath may be empty.
 func New(m *model.Model, reg *pack.Registry, logPath string) (*Engine, error) {
 	e := &Engine{M: m, Reg: reg, virtual: m.Clock == "virtual", scale: m.Estate.Spec.TimeScale,
-		cancelled: map[uint64]bool{}, retain: 200000, subs: map[int]chan schema.Event{},
+		cancelled: map[uint64]bool{}, retain: 200000, subs: map[string]map[int]chan schema.Event{},
 		health: map[string]string{}, sensorSt: map[string]string{}, anchors: map[string]anchor{},
 		domains: map[string]string{}, flowLost: map[string]time.Time{}, rng: rand.New(rand.NewSource(m.Seed)),
 		stop: make(chan struct{}), transition: map[string]uint64{}, fwTasks: map[string][]fwTask{},
@@ -372,13 +373,15 @@ func (e *Engine) commit(ev schema.Event) uint64 {
 		e.incidents = append(e.incidents, ev)
 	}
 	e.subMu.Lock()
-	for id, ch := range e.subs {
-		select {
-		case ch <- ev:
-		default:
-			// a subscriber that cannot keep up is dropped rather than slowing the engine
-			close(ch)
-			delete(e.subs, id)
+	for path := range upward(ev.Path) {
+		for id, ch := range e.subs[path] {
+			select {
+			case ch <- ev:
+			default:
+				// a subscriber that cannot keep up is dropped rather than slowing the engine
+				close(ch)
+				e.forget(path, id)
+			}
 		}
 	}
 	e.subMu.Unlock()
@@ -422,20 +425,57 @@ func (e *Engine) Commit(ev schema.Event) uint64 {
 
 // Subscribe returns a channel of committed events from now on.
 func (e *Engine) Subscribe(buf int) (int, <-chan schema.Event) {
+	return e.SubscribeUnder("", buf)
+}
+
+// SubscribeUnder is Subscribe for the events at a path and under it: a device's, its components',
+// its ports' and those of a device in it. It is for subscribers there are many of: a commit wakes
+// everyone it hands an event to while it holds the engine's lock, and does not look at the others.
+func (e *Engine) SubscribeUnder(path string, buf int) (int, <-chan schema.Event) {
 	e.subMu.Lock()
 	defer e.subMu.Unlock()
-	e.subSeq++
 	ch := make(chan schema.Event, buf)
-	e.subs[e.subSeq] = ch
-	return e.subSeq, ch
+	return e.subscribe(path, ch), ch
+}
+
+// subscribe adds a subscriber; the caller holds subMu.
+func (e *Engine) subscribe(path string, ch chan schema.Event) int {
+	if e.subs[path] == nil {
+		e.subs[path] = map[int]chan schema.Event{}
+	}
+	e.subSeq++
+	e.subs[path][e.subSeq] = ch
+	return e.subSeq
+}
+
+// forget removes a subscriber whose channel is closed; the caller holds subMu.
+func (e *Engine) forget(path string, id int) {
+	if delete(e.subs[path], id); len(e.subs[path]) == 0 {
+		delete(e.subs, path)
+	}
 }
 
 func (e *Engine) Unsubscribe(id int) {
 	e.subMu.Lock()
 	defer e.subMu.Unlock()
-	if ch, ok := e.subs[id]; ok {
-		close(ch)
-		delete(e.subs, id)
+	for path, subs := range e.subs {
+		if ch, ok := subs[id]; ok {
+			close(ch)
+			e.forget(path, id)
+			return
+		}
+	}
+}
+
+// upward is a path, then each path it is under, and last "", which every path is under.
+func upward(path string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for i := len(path); i > 0; i-- {
+			if (i == len(path) || path[i] == '/' || path[i] == ':') && !yield(path[:i]) {
+				return
+			}
+		}
+		yield("")
 	}
 }
 
@@ -446,27 +486,44 @@ func (e *Engine) Unsubscribe(id int) {
 // The events come from the retained window; if some have left it already, that is an incident in
 // source's name and lost is true: the subscriber must look at the state as it is instead.
 func (e *Engine) Resubscribe(source string, last uint64, buf int) (id int, events <-chan schema.Event, lost bool) {
+	return e.ResubscribeUnder("", source, last, buf)
+}
+
+// ResubscribeUnder is Resubscribe for a subscriber of SubscribeUnder. It cannot tell whether an
+// event that has left the window was under the path, and says that it was.
+func (e *Engine) ResubscribeUnder(path, source string, last uint64, buf int) (id int, events <-chan schema.Event, lost bool) {
 	e.mu.RLock() // no commit falls between the window and the subscription
 	missed := e.events[sort.Search(len(e.events), func(i int) bool { return e.events[i].Seq > last }):]
 	ch := make(chan schema.Event, 2*buf)
-	for _, ev := range missed[:min(len(missed), buf)] {
-		ch <- ev
+	more := false // whether it is further behind than buf
+	for i := range missed {
+		if !under(missed[i].Path, path) {
+			continue
+		}
+		if more = len(ch) == buf; more {
+			break
+		}
+		ch <- missed[i]
 	}
-	e.subMu.Lock()
-	e.subSeq++
-	id = e.subSeq
-	if len(missed) > buf {
+	if more {
 		close(ch)
 	} else {
-		e.subs[id] = ch
+		e.subMu.Lock()
+		id = e.subscribe(path, ch)
+		e.subMu.Unlock()
 	}
-	e.subMu.Unlock()
 	e.mu.RUnlock()
 	if len(missed) > 0 && missed[0].Seq > last+1 {
 		lost = true
 		e.Incident(source, fmt.Sprintf("fell behind the log: %d events it had not handled are no longer in memory", missed[0].Seq-last-1))
 	}
 	return id, ch, lost
+}
+
+// under is whether upward(path) comes by top.
+func under(path, top string) bool {
+	rest, ok := strings.CutPrefix(path, top)
+	return ok && (top == "" || rest == "" || rest[0] == '/' || rest[0] == ':')
 }
 
 // Events returns retained events with seq > since that pass the filter.
