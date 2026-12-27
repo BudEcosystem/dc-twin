@@ -60,7 +60,7 @@ func TestChaosHitsItsRateAtEveryStep(t *testing.T) {
 // One long step holds as many faults of each device as its time asks for, not one at most.
 func TestALongStepHoldsSeveralFaultsOfADevice(t *testing.T) {
 	const fault, rate, hours = "generic/bmc/reset", 1, 10
-	e := mixedHall(t)
+	e := virtualNVL(t)
 	on, err := e.FaultTargets("**", fault)
 	if err != nil {
 		t.Fatal(err)
