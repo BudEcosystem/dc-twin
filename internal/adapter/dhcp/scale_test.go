@@ -95,9 +95,14 @@ func scaleRun(t *testing.T, burst bool) {
 		t.Fatalf("%d BMC endpoints, want ≥ 1,000", len(a.endpoints))
 	}
 	took := waitLeased(t, a, 90*time.Second)
+	var window time.Duration
+	for _, ep := range a.endpoints {
+		window = a.window(ep)
+		break
+	}
 	t.Logf("SCALE: %d BMCs on %d segments leased from %s through the twin relays in %s (estate up and %d sockets opened in %s; first DISCOVERs spread over %s)",
 		len(a.endpoints), len(a.nets["oob"].order), a.nets["oob"].up.label, took.Round(time.Millisecond), len(a.endpoints)+len(a.nets["oob"].order)+2,
-		startup.Round(time.Millisecond), a.stagger)
+		startup.Round(time.Millisecond), window)
 	if took > 60*time.Second {
 		t.Errorf("leasing took %s, over the 60 s target", took)
 	}

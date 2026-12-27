@@ -56,6 +56,10 @@ func TestNMXCAtNVOSAddress(t *testing.T) {
 	})
 
 	target := fmt.Sprintf("%s:%d", lease, Port)
+	// the adapter routes the address when it hears of the lease, as this test does
+	waitFor(t, "NMX-C routed at "+target, func() bool {
+		return tw.Net.Routes()[target] == tw.Net.Endpoint(tray, "nmx-c")
+	})
 	viaGateway := func(ctx context.Context, addr string) (net.Conn, error) {
 		c, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", tw.Net.Gateway)
 		if err != nil {

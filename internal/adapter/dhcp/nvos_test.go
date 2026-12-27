@@ -24,7 +24,13 @@ func TestNVOSLeasesWhileTrayIsOn(t *testing.T) {
 	if len(a.nosEPs) != 18 {
 		t.Fatalf("%d NVOS endpoints, want the lab's 18 switch trays' mgmt0", len(a.nosEPs))
 	}
-	waitFor(t, 30*time.Second, "every NVOS management port leased", func() bool { return len(a.NVOSLeases()) == len(a.nosEPs) })
+	// the event is committed just after NVOSLeases has the address
+	waitFor(t, 30*time.Second, "every NVOS management port's lease committed", func() bool {
+		return len(tw.Engine.Events(0, func(e schema.Event) bool {
+			return a.nosEPs[e.Path] != nil && e.State != nil && e.State.Field == "lease"
+		})) == len(a.nosEPs)
+	})
+	waitLeased(t, a, 30*time.Second) // a tray's BMC may be leased after its NVOS
 	bmcLeases := leases(tw, a)
 	nos := a.NVOSLeases()
 	seen := map[string]string{}

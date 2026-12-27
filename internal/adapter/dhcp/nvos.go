@@ -127,7 +127,7 @@ func (a *Adapter) nvosPower(eps []*endpoint, initial bool) {
 	for _, ep := range eps {
 		switch {
 		case up && !ep.running():
-			stagger := a.spread(ep.mac)
+			stagger := a.spread(ep)
 			if !initial {
 				stagger /= 4
 			}
