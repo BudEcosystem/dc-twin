@@ -68,15 +68,24 @@ type Container struct {
 	Pid      int
 }
 
+// EngineSocket is the Engine's unix socket: DOCKER_HOST's, or /var/run/docker.sock.
+func EngineSocket() (string, error) {
+	h := os.Getenv("DOCKER_HOST")
+	if h == "" {
+		return "/var/run/docker.sock", nil
+	}
+	if !strings.HasPrefix(h, "unix://") {
+		return "", fmt.Errorf("DOCKER_HOST %s: only a unix socket is supported", h)
+	}
+	return strings.TrimPrefix(h, "unix://"), nil
+}
+
 // NewDocker returns a runtime on DOCKER_HOST (unix only) or /var/run/docker.sock, and checks it
 // answers.
 func NewDocker() (*Docker, error) {
-	sock := "/var/run/docker.sock"
-	if h := os.Getenv("DOCKER_HOST"); h != "" {
-		if !strings.HasPrefix(h, "unix://") {
-			return nil, fmt.Errorf("DOCKER_HOST %s: only a unix socket is supported", h)
-		}
-		sock = strings.TrimPrefix(h, "unix://")
+	sock, err := EngineSocket()
+	if err != nil {
+		return nil, err
 	}
 	if _, err := os.Stat(sock); err != nil {
 		return nil, fmt.Errorf("no Docker Engine socket at %s: %w", sock, err)

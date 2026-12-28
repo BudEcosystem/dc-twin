@@ -3,8 +3,10 @@ package twin
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/BudEcosystem/dc-twin/internal/model"
+	"github.com/BudEcosystem/dc-twin/internal/schema"
 )
 
 func TestLabEstateComesUp(t *testing.T) {
@@ -192,5 +195,62 @@ func TestSiteGatewayRoutesStackServices(t *testing.T) {
 	if _, err := Up("../../examples/estates/lab-model.yaml", Options{StateDir: t.TempDir(), Adapters: []string{},
 		Outputs: map[string]string{"siteServices": "dpu-api@not-an-address=127.0.0.1:1"}}); err == nil || !strings.Contains(err.Error(), "siteServices") {
 		t.Fatalf("a malformed siteServices output: %v", err)
+	}
+}
+
+// fakeHold counts what is asked of it.
+type fakeHold struct{ kept, released int }
+
+func (h *fakeHold) Keep()    { h.kept++ }
+func (h *fakeHold) Release() { h.released++ }
+
+// A network substrate's hold is taken before anything is started or written: an estate another
+// twin holds leaves that twin's state directory as it was. A hold taken is released once, when
+// the estate does not come up or when it is down.
+func TestNetworkHold(t *testing.T) {
+	const estate = "../../examples/estates/lab-model.yaml"
+	defer RegisterNetworkHold("", nil)
+
+	dir := filepath.Join(t.TempDir(), "state")
+	RegisterNetworkHold("", func(*model.Model, *schema.Estate, string, *slog.Logger) (Hold, error) {
+		return nil, errors.New("held by pid 1")
+	})
+	if tw, err := Up(estate, Options{StateDir: dir, Adapters: []string{}}); err == nil || !strings.Contains(err.Error(), "held by pid 1") {
+		if err == nil {
+			tw.Down()
+		}
+		t.Fatalf("%v, want it refused", err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Errorf("a refused start touched the state directory (%v)", err)
+	}
+
+	h := &fakeHold{}
+	RegisterNetworkHold("", func(*model.Model, *schema.Estate, string, *slog.Logger) (Hold, error) { return h, nil })
+	if err := os.WriteFile(dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Up(estate, Options{StateDir: dir, Adapters: []string{}}); err == nil {
+		t.Fatal("came up with a file for a state directory")
+	}
+	if h.released != 1 {
+		t.Errorf("released %d times after a start that failed, want once", h.released)
+	}
+
+	*h = fakeHold{}
+	tw, err := Up(estate, Options{StateDir: t.TempDir(), Adapters: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.released != 0 {
+		t.Error("released while the estate is up")
+	}
+	release := tw.Keep()
+	tw.Down()
+	if h.kept != 1 || h.released != 1 {
+		t.Errorf("%+v after Down, want it kept and released once", *h)
+	}
+	if release(); h.released != 2 {
+		t.Errorf("%+v, want the release Keep gave to be one more", *h)
 	}
 }
