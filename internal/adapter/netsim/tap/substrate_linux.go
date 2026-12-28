@@ -753,8 +753,7 @@ func (s *Substrate) addNICOn(fd int, ifname string, mac net.HardwareAddr, demux 
 // macFilter gives the TAP the receive filter a NIC has in hardware: frames to its own MAC and to
 // any group address (broadcast, multicast) reach the stack; unicast for another MAC (a bridge
 // flooding an unknown destination) is dropped in the kernel (TUNSETTXFILTER, TUN_FLT_ALLMULTI).
-// Besides being what a NIC does, it is load-bearing: gVisor's readv dispatcher, which a TAP's
-// descriptor gets, stops reading for good on the first frame not addressed to it.
+// It is what a NIC does, and spares the stack those frames.
 //
 // A shared port's NIC (demux.go) passes its sharing client's MAC as well.
 func macFilter(fd int, macs ...net.HardwareAddr) error {

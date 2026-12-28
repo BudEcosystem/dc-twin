@@ -189,14 +189,15 @@ func TestSwitchPortSeen(t *testing.T) {
 	}
 }
 
-// Close takes every port down, whatever its kind, a few at a time.
+// Close takes every port down, whatever its kind, a few at a time, and leaves no descriptor of a
+// NIC behind: every apply is a Close, in a process that goes on.
 func TestCloseTakesPortsDown(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root (CAP_NET_ADMIN) to make network namespaces")
 	}
 	_, s, sw := switchLab(t)
 	s.siteNS = netns.None()
-	fds := openFDs(t)
+	fds, events := openFDs(t), eventFDs(t)
 	for i := 1; i <= 3*closeAtOnce; i++ {
 		must(t, s.addEndpoint(endpoint(sw, i)))
 		must(t, s.addHostPort(&HostPortPlan{Ref: fmt.Sprint(i), TapIf: fmt.Sprintf("h%05x", i), SwitchIf: fmt.Sprintf("host%d", i), Switch: sw.plan}))
@@ -207,7 +208,13 @@ func TestCloseTakesPortsDown(t *testing.T) {
 	h, err := netlink.NewHandleAt(sw.ns)
 	must(t, err)
 	defer h.Close()
+	if eventFDs(t) == events {
+		t.Fatal("the NICs hold no eventfd: this test shows nothing of them")
+	}
 	must(t, s.Close())
+	if n := eventFDs(t); n != events {
+		t.Errorf("%d eventfds open after Close, %d before the ports", n, events)
+	}
 	links, err := h.LinkList()
 	must(t, err)
 	for _, l := range links {
@@ -394,12 +401,21 @@ func noThreadIn(t *testing.T, ns netns.NsHandle) {
 
 // openFDs counts the test's open TAPs and namespaces.
 func openFDs(t *testing.T) int {
+	return countFDs(t, func(to string) bool { return to == "/dev/net/tun" || strings.HasPrefix(to, "net:") })
+}
+
+// eventFDs counts the test's open eventfds: gVisor stops a NIC's reader with one.
+func eventFDs(t *testing.T) int {
+	return countFDs(t, func(to string) bool { return strings.Contains(to, "eventfd") })
+}
+
+func countFDs(t *testing.T, is func(to string) bool) int {
 	t.Helper()
 	fds, err := filepath.Glob("/proc/self/fd/*")
 	must(t, err)
 	n := 0
 	for _, f := range fds {
-		if to, _ := os.Readlink(f); to == "/dev/net/tun" || strings.HasPrefix(to, "net:") {
+		if to, _ := os.Readlink(f); is(to) {
 			n++
 		}
 	}

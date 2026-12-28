@@ -1,6 +1,6 @@
 module github.com/BudEcosystem/dc-twin
 
-go 1.26.0
+go 1.26.3
 
 require (
 	github.com/bmc-toolbox/bmclib/v2 v2.3.5
@@ -18,7 +18,7 @@ require (
 	github.com/vishvananda/netlink v1.3.1
 	github.com/vishvananda/netns v0.0.5
 	go.yaml.in/yaml/v3 v3.0.4
-	gvisor.dev/gvisor v0.0.0-20260519190036-266ba6c868f3 // the go branch: gVisor's Go-buildable tree (its master builds with Bazel)
+	gvisor.dev/gvisor v0.0.0-20260930190546-1a018f78078b // the go branch: gVisor's Go-buildable tree (its master builds with Bazel)
 	k8s.io/api v0.37.1
 	k8s.io/apimachinery v0.37.1
 	k8s.io/client-go v0.37.1
