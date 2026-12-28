@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -191,7 +192,9 @@ var switchCaps = []string{"NET_ADMIN", "NET_RAW", "NET_BIND_SERVICE", "SYS_ADMIN
 // Run creates and starts a container (with no network unless it joins a switch's), removing any
 // leftover of the same name first.
 func (d *Docker) Run(ctx context.Context, s Spec) (*Container, error) {
-	_ = d.Remove(ctx, s.Name)
+	if err := d.removeLeftover(ctx, s.Name); err != nil {
+		return nil, err
+	}
 	// Init: the engine's init (Docker's tini, Podman's catatonit) is PID 1 and reaps every orphan.
 	// A switch's start script ends in exec sleep, and FRR's daemons daemonise to PID 1: without a
 	// reaper a daemon that exits stays a zombie, which frrinit.sh's stop takes for running (kill
@@ -254,7 +257,9 @@ func (d *Docker) Run(ctx context.Context, s Spec) (*Container, error) {
 // binfmt_misc for amd64 fails here, with exec format error, rather than in a switch that never
 // boots.
 func (d *Docker) CanRun(ctx context.Context, name, image, platform string) error {
-	_ = d.Remove(ctx, name)
+	if err := d.removeLeftover(ctx, name); err != nil {
+		return err
+	}
 	q := "name=" + url.QueryEscape(name)
 	if platform != "" {
 		q += "&platform=" + url.QueryEscape(platform)
@@ -391,4 +396,37 @@ func (d *Docker) Remove(ctx context.Context, id string) error {
 		return nil
 	}
 	return err
+}
+
+// leftoverGrace is how long removeLeftover tries again after a first refusal.
+var leftoverGrace = 10 * time.Second
+
+// removeLeftover removes what an earlier start left under a name about to be used. The engine goes
+// on with a create whose caller is gone (a twin interrupted as it started), and while it does it
+// can refuse the removal: Podman with "refusing to remove ... as it exists in libpod", Docker while
+// another removal is in progress. That passes, so a refusal is tried again for leftoverGrace.
+func (d *Docker) removeLeftover(ctx context.Context, name string) error {
+	err := d.Remove(ctx, name)
+	if err == nil {
+		return nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, leftoverGrace)
+	defer cancel()
+	for wait := 100 * time.Millisecond; ; wait = min(2*wait, time.Second) {
+		select {
+		case <-rctx.Done():
+			if ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
+				return fmt.Errorf("remove the container %s an earlier start left: %w (the engine's last answer: %w)", name, ctx.Err(), err)
+			}
+			return fmt.Errorf("remove the container %s an earlier start left: %w", name, err)
+		case <-time.After(wait):
+		}
+		again := d.Remove(rctx, name)
+		if again == nil {
+			return nil
+		}
+		if rctx.Err() == nil {
+			err = again // not the end of the wait itself, which says nothing of why
+		}
+	}
 }
