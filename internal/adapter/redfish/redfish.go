@@ -116,6 +116,37 @@ func Hostname(d *model.Device) string {
 	return strings.Join(parts, "-") + "-bmc"
 }
 
+// Check refuses an estate whose BMCs' captured trees this host does not have (adapter.Checker).
+func (a *Adapter) Check(m *model.Model, rt *adapter.Runtime) error {
+	missing := map[string]string{}
+	for _, d := range m.Devices {
+		if !d.HasBMC() || d.Dialect == "" || missing[d.Dialect] != "" {
+			continue
+		}
+		spec, _ := rt.Reg.Dialect(d.Dialect)
+		if spec == nil {
+			missing[d.Dialect] = fmt.Sprintf("dialect %s not found", d.Dialect)
+		} else if spec.Spec.Backend == "mockup" {
+			if _, err := twin.AssetPath(rt.Reg, spec.Spec.Mockup); err != nil {
+				missing[d.Dialect] = err.Error()
+			}
+		}
+	}
+	if len(missing) > 0 {
+		return adapter.Elsewhere{Err: unavailable(missing)}
+	}
+	return nil
+}
+
+func unavailable(missing map[string]string) error {
+	var msgs []string
+	for k, v := range missing {
+		msgs = append(msgs, k+": "+v)
+	}
+	sort.Strings(msgs)
+	return fmt.Errorf("redfish dialects unavailable: %s", strings.Join(msgs, "; "))
+}
+
 func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 	a.rt, a.eng, a.stopping = rt, rt.Engine, ctx
 	a.sessions = rt.Engine.Sessions
@@ -219,11 +250,7 @@ func (a *Adapter) Start(ctx context.Context, rt *adapter.Runtime) error {
 		a.route(b)
 	}
 	if len(a.missing) > 0 {
-		var msgs []string
-		for k, v := range a.missing {
-			msgs = append(msgs, k+": "+v)
-		}
-		return fmt.Errorf("redfish dialects unavailable: %s", strings.Join(msgs, "; "))
+		return unavailable(a.missing)
 	}
 	// leases move a BMC's site address: route it through the gateway. The dhcp adapter may have
 	// started first and lease meanwhile: an address given after a BMC's turn above and before the

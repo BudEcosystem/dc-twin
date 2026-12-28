@@ -33,6 +33,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/BudEcosystem/dc-twin/internal/adapter"
 	"github.com/BudEcosystem/dc-twin/internal/adapter/dhcp"
 	"github.com/BudEcosystem/dc-twin/internal/compile"
 	"github.com/BudEcosystem/dc-twin/internal/model"
@@ -214,6 +215,18 @@ func Hostname(d *model.Device) string {
 	return d.Name
 }
 
+// a plan that cannot be made refuses the estate before anything starts, and at `dctwin validate`
+func init() {
+	twin.RegisterNetworkPlan("tap", func(m *model.Model, est *schema.Estate, outputs map[string]string) error {
+		_, err := BuildPlan(m, est, outputs, compile.HostArch())
+		return err
+	})
+}
+
+// onHost marks a refusal of something that is the Docker host's to name (a directory on it, its
+// architecture, its environment): the estate may be right on another.
+func onHost(f string, a ...any) error { return adapter.Elsewhere{Err: fmt.Errorf(f, a...)} }
+
 // BuildPlan derives the wiring. hostArch is the host's architecture in the spec's spelling.
 func BuildPlan(m *model.Model, est *schema.Estate, outputs map[string]string, hostArch string) (*Plan, error) {
 	opts := est.Spec.Adapters.Network
@@ -231,6 +244,9 @@ func BuildPlan(m *model.Model, est *schema.Estate, outputs map[string]string, ho
 		p.Registry = os.Getenv("DCTWIN_REGISTRY")
 	}
 	if err := nos.ValidRegistry(p.Registry); err != nil {
+		if opts.NOS.Registry == "" {
+			return nil, onHost("spec.adapters.network.nos.registry: %w", err) // DCTWIN_REGISTRY's
+		}
 		return nil, fmt.Errorf("spec.adapters.network.nos.registry: %w", err)
 	}
 	// the Cumulus release generic/nvue-frr's switches run: their NVUE's grammar and build
@@ -267,7 +283,7 @@ func BuildPlan(m *model.Model, est *schema.Estate, outputs map[string]string, ho
 		emulated := false
 		if !e.RunsOn(hostArch) {
 			if !e.RunsEmulated(hostArch) {
-				return nil, fmt.Errorf("switch %s: nos %s's image is not built for %s", d.Path, name, hostArch)
+				return nil, onHost("switch %s: nos %s's image is not built for %s", d.Path, name, hostArch)
 			}
 			emulated = true // checked against the Docker host at up (nos.Docker.CanRun)
 		}
@@ -304,7 +320,7 @@ func BuildPlan(m *model.Model, est *schema.Estate, outputs map[string]string, ho
 		sp.Config.Profile, sp.Config.MAC = d.ProfileName, switchMAC(d)
 		if dir := opts.NOS.HBNBinaries; dir != "" {
 			if !filepath.IsAbs(dir) {
-				return nil, fmt.Errorf("spec.adapters.network.nos.hbnBinaries %q: an absolute path on the Docker host", dir)
+				return nil, onHost("spec.adapters.network.nos.hbnBinaries %q: an absolute path on the Docker host", dir)
 			}
 			sp.Binds = append(sp.Binds, dir+":/opt/forge/bin:ro")
 		}
@@ -812,7 +828,7 @@ func planFactory(p *Plan, m *model.Model, est *schema.Estate, byDev map[*model.D
 	}
 	if dir != "" {
 		if !filepath.IsAbs(dir) {
-			return fmt.Errorf("%s %q: an absolute path on the Docker host", from, dir)
+			return onHost("%s %q: an absolute path on the Docker host", from, dir)
 		}
 		p.Day0Binaries = dir
 	} else if exe, err := os.Executable(); err == nil {

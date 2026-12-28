@@ -8,8 +8,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"runtime"
-	"sort"
 	"strings"
 	"sync"
 
@@ -62,6 +60,19 @@ func RegisterNetworkSubstrate(name string, f NetworkSubstrate) {
 	regMu.Lock()
 	defer regMu.Unlock()
 	netSubstrates[name] = f
+}
+
+// NetworkPlan checks what a network substrate would build for an estate, starting nothing: its
+// error is the one the substrate would refuse the estate with.
+type NetworkPlan func(m *model.Model, est *schema.Estate, outputs map[string]string) error
+
+var netPlans = map[string]NetworkPlan{}
+
+// RegisterNetworkPlan adds a network substrate's plan check under the substrate's name.
+func RegisterNetworkPlan(name string, f NetworkPlan) {
+	regMu.Lock()
+	defer regMu.Unlock()
+	netPlans[name] = f
 }
 
 // NOSSwitches are the switches a real NOS serves: those a fabric with a real nos generated, and
@@ -143,65 +154,18 @@ func UpEstate(est *schema.Estate, file string, reg *pack.Registry, opt Options) 
 	if err != nil {
 		return nil, err
 	}
-	names := opt.Adapters
-	if len(names) == 0 {
-		regMu.Lock()
-		for k := range factories {
-			names = append(names, k)
-		}
-		regMu.Unlock()
-		sort.Strings(names)
+	names, insts, err := newAdapters(opt.Adapters)
+	if err != nil {
+		return nil, err
 	}
-	var insts []adapter.Adapter
-	for _, name := range names {
-		regMu.Lock()
-		f := factories[name]
-		regMu.Unlock()
-		if f == nil {
-			return nil, fmt.Errorf("no adapter %q", name)
-		}
-		insts = append(insts, f())
-	}
-	nosSwitches := NOSSwitches(res.Model)
-	var subs []adapter.Substrate
-	for _, a := range insts {
-		if s, ok := a.(adapter.Substrate); ok {
-			subs = append(subs, s)
-		}
-	}
-	claims := map[string]string{}
-	for _, d := range res.Model.Devices {
-		if _, ok := nosSwitches[d]; ok && d.Fidelity == "vm" {
-			continue // its NOS runs it, on the network substrate (below)
-		}
-		if d.Fidelity == "vm" {
-			// a vm device runs only where an enabled substrate adapter accepts it (09), and in
-			// exactly one: the one claimed for it, which alone plans it (a BlueField's Arm in the
-			// bluefield adapter even with the vm adapter enabled)
-			s, why := adapter.ClaimSubstrate(est, d, subs, opt.AllowTCG)
-			if why != nil {
-				return nil, fmt.Errorf("%s is at vm fidelity and cannot run here: %v; run it at model fidelity, or where QEMU can run its guest (09)", d.Path, why)
-			}
-			claims[d.Path] = s.Name()
-		}
-		if d.Fidelity == "hardware" {
-			return nil, fmt.Errorf("%s is at hardware fidelity: no hardware bridge is configured on this host (07)", d.Path)
-		}
+	outputs := stackOutputs(est, opt)
+	claims, refused := refusals(est, res.Model, reg, names, insts, outputs, opt.AllowTCG)
+	if len(refused) > 0 {
+		return nil, refused[0]
 	}
 	substrate := est.Spec.Adapters.Network.Substrate
-	switch substrate {
-	case "", "loopback":
+	if substrate == "loopback" {
 		substrate = ""
-	case "tap":
-	default:
-		return nil, fmt.Errorf("spec.adapters.network.substrate %q: loopback or tap", substrate)
-	}
-	for _, f := range res.Model.Fabrics {
-		if f.NOS != "none" && substrate != "tap" {
-			// a real NOS's ports are veths the tap substrate wires into its namespace (D20); the
-			// loopback substrate has no link layer to give it (D34)
-			return nil, fmt.Errorf("fabric %s runs nos %s: a real NOS needs spec.adapters.network.substrate: tap (a Linux host with a NOS runtime, D20); on the loopback substrate use nos: none (model switches)", f.Name, f.NOS)
-		}
 	}
 	if opt.StateDir == "" {
 		opt.StateDir = filepath.Join(os.TempDir(), "dc-twin", est.Metadata.Name)
@@ -244,15 +208,6 @@ func UpEstate(est *schema.Estate, file string, reg *pack.Registry, opt Options) 
 	if err := n.StartGateway(opt.GatewayAddr); err != nil {
 		return nil, err
 	}
-	outputs := map[string]string{}
-	for _, s := range est.Spec.Stacks {
-		for k, v := range s.Outputs {
-			outputs[k] = v
-		}
-	}
-	for k, v := range opt.Outputs {
-		outputs[k] = v
-	}
 	// The stack's services at their site addresses (siteServices) are the site's, not one
 	// adapter's: the site gateway routes a stack process to them as a vm guest's segment gateway
 	// routes the guest, so DPF and a DPU (or NICo and a booting host) name a service by one address.
@@ -279,10 +234,6 @@ func UpEstate(est *schema.Estate, file string, reg *pack.Registry, opt Options) 
 		regMu.Lock()
 		build := netSubstrates[substrate]
 		regMu.Unlock()
-		if build == nil {
-			t.Down()
-			return nil, fmt.Errorf("spec.adapters.network.substrate %s: not available on %s (the TAP substrate is Linux only, D20, and is linked in by importing package tap); use the loopback substrate here", substrate, runtime.GOOS)
-		}
 		l2, err := build(ctx, NetworkArgs{Estate: est, Engine: eng, Net: n, StateDir: opt.StateDir, Outputs: outputs, Log: opt.Log})
 		if err != nil {
 			t.Down()

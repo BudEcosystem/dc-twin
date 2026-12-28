@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/BudEcosystem/dc-twin/internal/adapter"
 	"github.com/BudEcosystem/dc-twin/internal/adapter/vm"
 	"github.com/BudEcosystem/dc-twin/internal/compile"
 	"github.com/BudEcosystem/dc-twin/internal/control"
@@ -155,6 +156,24 @@ func validate(args []string) error {
 		return err
 	}
 	m := res.Model
+	// what up would refuse, in its words: an error where no host could start the file, a warning
+	// where another host, substrate or set of adapters would
+	refused, err := twin.Refusals(est, m, reg, twin.Options{AllowTCG: allowTCG})
+	if err != nil {
+		return err
+	}
+	warnings := append([]string{}, res.Warnings...)
+	var never []string
+	for _, r := range refused {
+		if errors.As(r, new(adapter.Elsewhere)) {
+			warnings = append(warnings, "up refuses this estate here: "+r.Error())
+		} else {
+			never = append(never, r.Error())
+		}
+	}
+	if len(never) > 0 {
+		return &compile.Error{Problems: never}
+	}
 	byClass, byFid := map[string]int{}, map[string]int{}
 	for _, d := range m.Devices {
 		byClass[d.Class]++
@@ -165,7 +184,7 @@ func validate(args []string) error {
 	for _, l := range res.Lock.Packs {
 		fmt.Printf("  pack %s@%s %s\n", l.Name, l.Version, l.Digest[:19])
 	}
-	for _, w := range res.Warnings {
+	for _, w := range warnings {
 		fmt.Println("  warning:", w)
 	}
 	return nil

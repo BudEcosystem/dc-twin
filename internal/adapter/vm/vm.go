@@ -136,6 +136,24 @@ func (a *Adapter) Accepts(est *schema.Estate, d *model.Device, allowTCG bool) er
 	return nil
 }
 
+// Check refuses a siteNetwork output that Start could not read (adapter.Checker): the guests'
+// router would be on it.
+func (a *Adapter) Check(m *model.Model, rt *adapter.Runtime) error {
+	s := strings.TrimSpace(rt.Outputs[siteNetworkOutput])
+	if s == "" {
+		return nil
+	}
+	for _, by := range rt.Claims {
+		if by == a.Name() {
+			if _, err := netsim.ParseSiteNetwork(s); err != nil {
+				return fmt.Errorf("the stack's %s output: %w", siteNetworkOutput, err)
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
 // machine is one device's virtual machine and its observer.
 type machine struct {
 	a      *Adapter
