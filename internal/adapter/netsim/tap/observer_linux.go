@@ -104,7 +104,8 @@ func (o *observer) pollWith(ctx context.Context, bgp bool) {
 					continue
 				}
 				// the port's state as a switch's CLI gives it: admin down, or up with or without
-				// carrier (a TAP's kernel operstate stays "unknown" until its carrier first changes)
+				// carrier (not the kernel's operstate, which is "unknown" for a TAP whose carrier has
+				// never changed: a BMC's port on a kernel older than 6.3, see openTAP)
 				st := "down"
 				switch {
 				case a.Flags&net.FlagUp == 0:
