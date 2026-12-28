@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/BudEcosystem/dc-twin/internal/adapter"
+	"github.com/BudEcosystem/dc-twin/internal/adapter/netsim"
 	"github.com/BudEcosystem/dc-twin/internal/engine"
 	"github.com/BudEcosystem/dc-twin/internal/identity"
 	"github.com/BudEcosystem/dc-twin/internal/model"
@@ -312,6 +313,7 @@ func (a *Adapter) Report() adapter.Report {
 // follow keeps a connection to the guest's console while its machine runs, and reads it.
 func (g *guest) follow(ctx context.Context) {
 	defer g.a.wg.Done()
+	var wait time.Duration
 	for ctx.Err() == nil {
 		c, err := net.DialTimeout("unix", g.sock, time.Second)
 		if err != nil {
@@ -325,12 +327,19 @@ func (g *guest) follow(ctx context.Context) {
 		g.mu.Lock()
 		g.conn = c
 		g.mu.Unlock()
+		opened := time.Now()
 		g.read(c)
 		c.Close()
 		g.mu.Lock()
 		g.conn = nil
 		g.mu.Unlock()
 		g.detach("the machine's console closed (the machine stopped)")
+		// a socket that accepts and closes at once is not dialled as fast as it answers
+		wait = netsim.RedialWait(wait, time.Since(opened))
+		select {
+		case <-ctx.Done():
+		case <-time.After(wait):
+		}
 	}
 }
 
