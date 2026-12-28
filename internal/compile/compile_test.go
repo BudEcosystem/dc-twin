@@ -2,6 +2,7 @@ package compile
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -155,5 +156,50 @@ func TestDSXDay0OOBRows(t *testing.T) {
 	}
 	if len(aggs) != 2 {
 		t.Errorf("aggregation switches with management ports: %v, want 2", aggs)
+	}
+
+	// nothing links the two, and the site's servers are at the first: the third row's racks, behind
+	// the second, are named; the others are not
+	islands := func(change func(sp *schema.EstateSpec)) (out []string) {
+		x := *est
+		change(&x.Spec)
+		res, err := Compile(&x, reg, Options{HostArch: "aarch64"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range res.Warnings {
+			if strings.Contains(w, "cannot reach the site's DHCP server") {
+				out = append(out, w)
+			}
+		}
+		return out
+	}
+	ws := islands(func(*schema.EstateSpec) {})
+	if len(ws) != 1 || !strings.HasPrefix(ws[0], "fabric oob: racks r25, r26, r27, r28, r29, r30, r31, r32, r33, r34, r35, r36 are cabled to oob-agg-2, which has no link to oob-agg-1 ") {
+		t.Errorf("warnings: %q", ws)
+	}
+	attach := est.Spec.Adapters.Network.Attach
+	for name, change := range map[string]func(sp *schema.EstateSpec){
+		"the two are cabled": func(sp *schema.EstateSpec) {
+			sp.Cabling = &schema.Cabling{Add: []schema.CableSpec{{A: "site-1/hall-a/n01/oob-agg-1:eth63", B: "site-1/hall-a/n01/oob-agg-2:eth63"}}}
+		},
+		"a server is at each": func(sp *schema.EstateSpec) {
+			second := attach[0]
+			second.Port = "oob-agg-2:eth128"
+			sp.Adapters.Network.Attach = append(slices.Clone(attach), second)
+		},
+		"nothing is attached": func(sp *schema.EstateSpec) { sp.Adapters.Network.Attach = nil },
+		"model switches, one flat network": func(sp *schema.EstateSpec) {
+			sp.Fabrics = slices.Clone(sp.Fabrics)
+			for i := range sp.Fabrics {
+				if sp.Fabrics[i].Name == "oob" {
+					sp.Fabrics[i].NOS, sp.Fabrics[i].BringUp, sp.Fabrics[i].Factory = "none", "", nil
+				}
+			}
+		},
+	} {
+		if ws := islands(change); len(ws) != 0 {
+			t.Errorf("%s: %q", name, ws)
+		}
 	}
 }
