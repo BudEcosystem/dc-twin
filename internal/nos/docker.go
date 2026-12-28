@@ -192,9 +192,6 @@ var switchCaps = []string{"NET_ADMIN", "NET_RAW", "NET_BIND_SERVICE", "SYS_ADMIN
 // Run creates and starts a container (with no network unless it joins a switch's), removing any
 // leftover of the same name first.
 func (d *Docker) Run(ctx context.Context, s Spec) (*Container, error) {
-	if err := d.removeLeftover(ctx, s.Name); err != nil {
-		return nil, err
-	}
 	// Init: the engine's init (Docker's tini, Podman's catatonit) is PID 1 and reaps every orphan.
 	// A switch's start script ends in exec sleep, and FRR's daemons daemonise to PID 1: without a
 	// reaper a daemon that exits stays a zombie, which frrinit.sh's stop takes for running (kill
@@ -230,22 +227,18 @@ func (d *Docker) Run(ctx context.Context, s Spec) (*Container, error) {
 	if !strings.HasPrefix(s.NetworkMode, "container:") {
 		body["Hostname"] = s.Hostname // a container in another's namespace has its hostname
 	}
-	q := "name=" + url.QueryEscape(s.Name)
-	if s.Platform != "" {
-		q += "&platform=" + url.QueryEscape(s.Platform)
-	}
-	var created struct{ Id string }
-	if _, err := d.call(ctx, "POST", "/containers/create?"+q, body, &created); err != nil {
+	id, err := d.create(ctx, s.Name, s.Platform, body)
+	if err != nil {
 		return nil, fmt.Errorf("create %s from %s: %w", s.Name, s.Image, err)
 	}
-	if _, err := d.call(ctx, "POST", "/containers/"+created.Id+"/start", nil, nil); err != nil {
-		_ = d.Remove(ctx, created.Id)
+	if _, err := d.call(ctx, "POST", "/containers/"+id+"/start", nil, nil); err != nil {
+		_ = d.Remove(ctx, id)
 		return nil, fmt.Errorf("start %s: %w", s.Name, err)
 	}
-	c := &Container{ID: created.Id, Name: s.Name}
+	c := &Container{ID: id, Name: s.Name}
 	pid, err := d.Pid(ctx, c.ID)
 	if err != nil {
-		_ = d.Remove(ctx, created.Id)
+		_ = d.Remove(ctx, id)
 		return nil, err
 	}
 	c.Pid = pid
@@ -257,23 +250,16 @@ func (d *Docker) Run(ctx context.Context, s Spec) (*Container, error) {
 // binfmt_misc for amd64 fails here, with exec format error, rather than in a switch that never
 // boots.
 func (d *Docker) CanRun(ctx context.Context, name, image, platform string) error {
-	if err := d.removeLeftover(ctx, name); err != nil {
-		return err
-	}
-	q := "name=" + url.QueryEscape(name)
-	if platform != "" {
-		q += "&platform=" + url.QueryEscape(platform)
-	}
 	body := map[string]any{"Image": image, "Entrypoint": []string{"/bin/true"}, "Cmd": []string{}, "HostConfig": map[string]any{"NetworkMode": "none"}}
-	var created struct{ Id string }
-	if _, err := d.call(ctx, "POST", "/containers/create?"+q, body, &created); err != nil {
+	id, err := d.create(ctx, name, platform, body)
+	if err != nil {
 		return err
 	}
-	defer d.Remove(context.Background(), created.Id)
-	if _, err := d.call(ctx, "POST", "/containers/"+created.Id+"/start", nil, nil); err != nil {
+	defer d.Remove(context.Background(), id)
+	if _, err := d.call(ctx, "POST", "/containers/"+id+"/start", nil, nil); err != nil {
 		return err
 	}
-	return d.exited(ctx, created.Id)
+	return d.exited(ctx, id)
 }
 
 // exited waits for a container to stop and returns an error unless it exited 0, with its output.
@@ -398,35 +384,67 @@ func (d *Docker) Remove(ctx context.Context, id string) error {
 	return err
 }
 
-// leftoverGrace is how long removeLeftover tries again after a first refusal.
+// leftoverGrace is how long create tries again after a container left under its name first got in
+// its way.
 var leftoverGrace = 10 * time.Second
 
-// removeLeftover removes what an earlier start left under a name about to be used. The engine goes
-// on with a create whose caller is gone (a twin interrupted as it started), and while it does it
-// can refuse the removal: Podman with "refusing to remove ... as it exists in libpod", Docker while
-// another removal is in progress. That passes, so a refusal is tried again for leftoverGrace.
-func (d *Docker) removeLeftover(ctx context.Context, name string) error {
-	err := d.Remove(ctx, name)
-	if err == nil {
-		return nil
+// create creates a container, removing one an earlier start left under its name first, and returns
+// its id.
+//
+// The engine goes on with a create whose caller is gone (a twin interrupted as it started). While
+// it does, it can refuse to remove that container (Podman: "refusing to remove ... as it exists in
+// libpod", Docker: a removal is in progress), or have none to remove yet and then refuse the new
+// create (nameInUse). Both pass, so both are tried again, removal and create, for leftoverGrace.
+func (d *Docker) create(ctx context.Context, name, platform string, body any) (string, error) {
+	q := "name=" + url.QueryEscape(name)
+	if platform != "" {
+		q += "&platform=" + url.QueryEscape(platform)
 	}
-	rctx, cancel := context.WithTimeout(ctx, leftoverGrace)
-	defer cancel()
+	within := ctx // from the first refusal, bounded
+	var refusal error
 	for wait := 100 * time.Millisecond; ; wait = min(2*wait, time.Second) {
-		select {
-		case <-rctx.Done():
-			if ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
-				return fmt.Errorf("remove the container %s an earlier start left: %w (the engine's last answer: %w)", name, ctx.Err(), err)
+		err := d.Remove(within, name)
+		if err == nil {
+			// not cut short by the bound: the engine would go on with it, and leave one more
+			var created struct{ Id string }
+			if _, err = d.call(ctx, "POST", "/containers/create?"+q, body, &created); err == nil {
+				return created.Id, nil
 			}
-			return fmt.Errorf("remove the container %s an earlier start left: %w", name, err)
+			if !nameInUse(err) {
+				return "", err
+			}
+		}
+		if refusal == nil {
+			var cancel context.CancelFunc
+			within, cancel = context.WithTimeout(ctx, leftoverGrace)
+			defer cancel()
+			refusal = err
+		} else if within.Err() == nil {
+			refusal = err // not the end of the wait itself, which says nothing of why
+		}
+		select {
+		case <-within.Done():
+			if ctx.Err() != nil && !errors.Is(refusal, ctx.Err()) {
+				refusal = fmt.Errorf("%w (the engine's last answer: %w)", ctx.Err(), refusal)
+			}
+			return "", fmt.Errorf("the container %s an earlier start left is in the way: %w", name, refusal)
 		case <-time.After(wait):
 		}
-		again := d.Remove(rctx, name)
-		if again == nil {
-			return nil
-		}
-		if rctx.Err() == nil {
-			err = again // not the end of the wait itself, which says nothing of why
-		}
 	}
+}
+
+// nameInUse reports whether the engine refused a create because a container has its name. Docker
+// answers 409. Podman 4.9 answers 500, with one of
+//
+//	container create: creating container storage: the container name "N" is already in use by ID. You have to remove that container to be able to reuse that name: that name is already in use
+//	container create: name "N" is in use: container already exists
+//
+// the first also with " by an external entity" at its end.
+func nameInUse(err error) bool {
+	var ae *APIError
+	if !errors.As(err, &ae) {
+		return false
+	}
+	return ae.Status == http.StatusConflict || ae.Status == http.StatusInternalServerError &&
+		(strings.Contains(ae.Message, "that name is already in use") || strings.Contains(ae.Message, "is in use: container already exists"))
 }
