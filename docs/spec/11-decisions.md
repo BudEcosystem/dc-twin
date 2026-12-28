@@ -435,7 +435,7 @@ registry (it is then pinned by digest like the switch).
 ### D45 — The TAP is the switch port; a cable is its carrier
 On the TAP substrate (D20) each BMC's management port is one TAP whose file descriptor is a NIC of
 the twin's userspace stack (gVisor's netstack) with the model's MAC, and whose network device is
-the switch port: a port of the segment's bridge, or moved into the real NOS's network namespace
+the switch port: a port of the segment's bridge, or made in the real NOS's network namespace
 and named as the model names the port, with the switch port's MAC. There is no veth between them.
 A pulled cable, a port forced down by a fault or a BMC without power turns the TAP's carrier off
 (TUNSETCARRIER), so the switch sees its port lose its link with its admin state untouched; a fabric

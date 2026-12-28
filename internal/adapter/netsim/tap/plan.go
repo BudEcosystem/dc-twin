@@ -81,9 +81,8 @@ type EndpointPlan struct {
 	Peer    *model.Port
 	Port    *model.Port
 	Dev     *model.Device
-	// TapIf is the TAP's name when the twin creates it in its namespace; SwitchIf the name it
-	// has as the switch port: the same, as a bridge port, or the model port's name inside a real
-	// NOS.
+	// TapIf is the TAP's name to the twin, and in the twin's namespace; SwitchIf the name it has as
+	// the switch port: the same, as a bridge port, or the model port's name inside a real NOS.
 	TapIf, SwitchIf string
 	Bridge          *BridgePlan // model switch
 	Switch          *SwitchPlan // real NOS
