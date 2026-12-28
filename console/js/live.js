@@ -14,6 +14,7 @@ TC.Live = (() => {
   const CROWDED_POLL = 2000; // ms between asks for events by a window that is refused a stream
   const STALL = 20000; // ms without a byte after which a refresh is given up
   const WHOLE = 300000; // ms between full rereads: should what is held ever differ from the twin's, it does not last
+  const LASTED = 5000; // ms after which an event stream that ends was a stream, not a failed try
 
   // What the console draws of the devices and the cabling, and with &since= only what changed. A twin
   // from before versions reads only select, and answers with the whole list.
@@ -370,7 +371,8 @@ TC.Live = (() => {
     markAll() { this.mark('devices', 'faults', 'domains', 'facility', 'links', 'storage'); }
     // The event stream (server-sent events) is read with fetch, so the token goes in a header and
     // never in a URL a proxy in front would log. It reconnects when it drops, a second later and
-    // then twice as long each time it fails, up to 15 s, so a twin that is down is not hammered.
+    // then twice as long each time it fails, up to 15 s, so a twin that is down is not hammered. One
+    // that ends as soon as it opens, as behind a proxy that will not carry it, has failed too.
     openStream() {
       this.closeStream();
       if (this.crowded && document.hidden) { this.stream = 'paused'; return; }
@@ -378,6 +380,7 @@ TC.Live = (() => {
       const q = new URLSearchParams(); if (!this.reads) q.set('reads', 'false');
       let wait = 1000;
       const run = async () => {
+        let opened = 0;
         // read each time: windows opened together settle on one name. The rest is for when it is refused
         const gen = this.gen, from = this.from(), name = browserName(); if (name) for (const [k, v] of Object.entries({ client: name, page: this.page, since: from, limit: STREAM_LIMIT })) q.set(k, v);
         try {
@@ -401,7 +404,7 @@ TC.Live = (() => {
           // waits meanwhile: as many as the log holds, what is left out would have been dropped by now.
           if (this.crowded && !await missed) { r.body.cancel(); throw new Error('the events were not read'); }
           if (ctl.signal.aborted) return;
-          this.stream = 'open'; wait = 1000;
+          this.stream = 'open'; opened = Date.now();
           // nothing is lost while the stream is open, but what happened while it was not is known only
           // from the twin's state: some of it has no event left to backfill, and backfill marks nothing
           this.markAll();
@@ -423,6 +426,7 @@ TC.Live = (() => {
           }
         } catch (x) { /* dropped or refused: reconnect below */ }
         if (ctl.signal.aborted) return;
+        if (opened && Date.now() - opened > LASTED) wait = 1000;
         this.stream = 'reconnecting'; this.changed();
         this.markAll(); // tried each second until the twin is back, which is before the stream is
         setTimeout(() => { if (!ctl.signal.aborted) run(); }, wait);
