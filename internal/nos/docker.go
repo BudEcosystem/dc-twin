@@ -89,6 +89,7 @@ func NewDocker() (*Docker, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if _, err := d.call(ctx, "GET", "/_ping", nil, nil); err != nil {
+		d.Close()
 		return nil, fmt.Errorf("the Docker Engine at %s does not answer: %w", sock, err)
 	}
 	var v struct{ Components []struct{ Name string } }
@@ -99,6 +100,10 @@ func NewDocker() (*Docker, error) {
 	}
 	return d, nil
 }
+
+// Close closes the connections to the Engine kept open between calls. Nothing else does: the Engine
+// never times one out, and each holds two goroutines. d still serves calls after it.
+func (d *Docker) Close() { d.c.CloseIdleConnections() }
 
 func (d *Docker) call(ctx context.Context, method, path string, body, out any) ([]byte, error) {
 	return d.callWith(ctx, method, path, nil, body, out)
