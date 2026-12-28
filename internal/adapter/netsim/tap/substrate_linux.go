@@ -2594,6 +2594,7 @@ func (s *Substrate) Close() error {
 			}
 		}
 		cancel()
+		s.docker.Close() // an apply builds another Substrate, with connections of its own
 	}
 	if s.h != nil {
 		s.h.Close()
