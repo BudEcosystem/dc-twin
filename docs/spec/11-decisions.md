@@ -2052,3 +2052,26 @@ Clearing another log, such as the manager's maintenance log, leaves the twin's e
 
 **Reversed if:** a client is shown to need the vendor's own message text, for example
 Supermicro's `[SYS-xxxx]` codes, in place of the OpenBMC registry's.
+
+### D111 — One twin of an estate on a container engine
+
+**Context:** real switches' containers are named by the estate, and a start removes any of those
+names it finds (a crashed run's leftovers). Two twins of one estate on one engine so removed each
+other's switches: started together, one or both failed, and a second started beside a running one
+left the first up with no switches and nothing said.
+
+**Decision:** before it writes or starts anything, a twin of an estate with real switches takes the
+estate's name on its engine, and is refused, with the holder's pid and state directory, while
+another twin has it.
+- The name is an abstract unix socket the twin listens on. The kernel drops it with the process,
+  however that ends, and a guest's QEMU that outlives the twin does not have it.
+- The engine is its socket file's device and inode, so another engine's or another user's twin of
+  the same estate is not refused.
+- A twin that is stopping says so and is waited for, so `up` straight after a stop is not refused.
+  An apply keeps the name from the old estate to the new.
+- `/run/netns/dctwin-<estate>` is not part of the name: two starts of one estate at the same moment
+  on two engines, in one mount namespace, can still fail on it, as before.
+- An abstract socket is seen within one network namespace. Two twins that share an engine from two
+  network namespaces, or through two sockets, are not refused and still collide.
+
+**Reversed if:** an engine offers names of its own that end with their holder.

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/BudEcosystem/dc-twin/internal/accessor"
 	"github.com/BudEcosystem/dc-twin/internal/adapter"
@@ -75,6 +76,38 @@ func RegisterNetworkPlan(name string, f NetworkPlan) {
 	netPlans[name] = f
 }
 
+// NetworkHold takes what a network substrate has outside the state directory (the real switches'
+// container names on their engine) for this process, before anything is started: its error is that
+// another twin has it. A nil Hold is an estate with nothing to hold.
+type NetworkHold func(m *model.Model, est *schema.Estate, stateDir string, log *slog.Logger) (Hold, error)
+
+// Hold is what NetworkHold took. It ends with the process, however that ends.
+type Hold interface {
+	// Keep holds it once more, for one more Release.
+	Keep()
+	Release()
+}
+
+var (
+	netHolds = map[string]NetworkHold{}
+	leaving  atomic.Bool
+)
+
+// Leave says that this process is on its way out, so that a twin of the same estate being started
+// waits for it rather than be refused. It is the process's and not a Twin's: a stop may come in the
+// middle of an apply, which has no twin to ask until it is over.
+func Leave() { leaving.Store(true) }
+
+// Leaving is whether Leave was called.
+func Leaving() bool { return leaving.Load() }
+
+// RegisterNetworkHold adds a network substrate's hold under the substrate's name.
+func RegisterNetworkHold(name string, f NetworkHold) {
+	regMu.Lock()
+	defer regMu.Unlock()
+	netHolds[name] = f
+}
+
 // NOSSwitches are the switches a real NOS serves: those a fabric with a real nos generated, and
 // those with a port cabled in such a fabric (a rack's management switch on a real-NOS OOB
 // fabric). Their `vm` fidelity is the NOS's (D21), not a QEMU machine's.
@@ -130,6 +163,8 @@ type Twin struct {
 	Warnings []string
 	Runtime  *adapter.Runtime
 	cancel   context.CancelFunc
+	hold     Hold // nil when there is nothing to hold
+	release  sync.Once
 }
 
 // Up compiles an estate and starts it.
@@ -170,6 +205,22 @@ func UpEstate(est *schema.Estate, file string, reg *pack.Registry, opt Options) 
 	if opt.StateDir == "" {
 		opt.StateDir = filepath.Join(os.TempDir(), "dc-twin", est.Metadata.Name)
 	}
+	// before the state directory, whose event log a running twin of this estate may be writing
+	regMu.Lock()
+	take := netHolds[substrate]
+	regMu.Unlock()
+	var hold Hold
+	if take != nil {
+		if hold, err = take(res.Model, est, opt.StateDir, opt.Log); err != nil {
+			return nil, err
+		}
+	}
+	up := false
+	defer func() {
+		if !up && hold != nil {
+			hold.Release()
+		}
+	}()
 	if err := os.MkdirAll(opt.StateDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -261,6 +312,7 @@ func UpEstate(est *schema.Estate, file string, reg *pack.Registry, opt Options) 
 	eng.Start()
 	_ = n.Write()
 	_ = writeStackInputs(t)
+	t.hold, up = hold, true
 	return t, nil
 }
 
@@ -375,6 +427,19 @@ func (t *Twin) Down() {
 	if t.Net != nil {
 		t.Net.Close()
 	}
+	if t.hold != nil {
+		t.release.Do(t.hold.Release)
+	}
+}
+
+// Keep keeps the estate held from this twin's Down to the start of the one that takes its place in
+// this process, until the function it returns is called.
+func (t *Twin) Keep() (release func()) {
+	if t.hold == nil {
+		return func() {}
+	}
+	t.hold.Keep()
+	return t.hold.Release
 }
 
 // Adapter returns a running adapter by name.

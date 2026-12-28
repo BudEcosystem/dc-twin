@@ -299,6 +299,7 @@ func up(args []string) error {
 	case <-srv.Down:
 	}
 	fmt.Println("estate going down")
+	twin.Leave() // a start of this estate waits from now on
 	srv.Close()
 	srv.Twin().Down()
 	return nil
@@ -316,6 +317,7 @@ func restarter(opts twin.Options) control.Restarter {
 		}
 		fmt.Printf("applying %s: estate going down to restart\n", file)
 		gw := old.Net.Gateway
+		defer old.Keep()()
 		old.Down()
 		logPath := filepath.Join(old.Runtime.StateDir, "events.jsonl")
 		_ = os.Rename(logPath, filepath.Join(old.Runtime.StateDir, fmt.Sprintf("events.%s.jsonl", time.Now().UTC().Format("20060102T150405"))))
